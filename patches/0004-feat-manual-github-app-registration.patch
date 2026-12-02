@@ -1,7 +1,7 @@
-From fd2a3b7f48342a3324601cc33846a1c489632147 Mon Sep 17 00:00:00 2001
+From fb014c20bc630f194e2d3a7c57542f8a69f3f732 Mon Sep 17 00:00:00 2001
 From: OpenCode Agent <opencode@localhost>
 Date: Tue, 17 Nov 2026 12:00:00 +0100
-Subject: [PATCH 4/7] feat(github): add manual app registration endpoint
+Subject: [PATCH] feat(github): add manual app registration endpoint
 
 Adds POST /api/v1/workspaces/{workspace_id}/github/manual-registration
 for manually registering a GitHub App when the manifest flow is not
@@ -21,10 +21,10 @@ encryption and validation.
  1 file changed, 142 insertions(+)
 
 diff --git a/apps/server/src/integration_routes.rs b/apps/server/src/integration_routes.rs
-index ac6bc929..70bb6521 100644
+index 0a2473f8..15dbfd2c 100644
 --- a/apps/server/src/integration_routes.rs
 +++ b/apps/server/src/integration_routes.rs
-@@ -175,6 +175,10 @@ pub fn integration_router(state: IntegrationState) -> Router {
+@@ -257,6 +257,10 @@ pub fn integration_router(state: IntegrationState) -> Router {
              "/api/v1/workspaces/{workspace_id}/github/manifest",
              post(start_github_manifest),
          )
@@ -32,10 +32,10 @@ index ac6bc929..70bb6521 100644
 +            "/api/v1/workspaces/{workspace_id}/github/manual-registration",
 +            post(register_github_app_manually),
 +        )
-         .with_state(state)
- }
- 
-@@ -224,6 +228,22 @@ pub struct GithubProjectConnectionBody {
+         .route(
+             "/api/v1/workspaces/{workspace_id}/github/client",
+             axum::routing::put(save_github_app_client),
+@@ -402,6 +406,22 @@ pub struct GithubProjectConnectionBody {
      label: String,
  }
  
@@ -58,8 +58,8 @@ index ac6bc929..70bb6521 100644
  #[derive(Deserialize)]
  pub(crate) struct GithubManifestCallbackQuery {
      code: String,
-@@ -696,6 +716,128 @@ pub(crate) async fn start_github_manifest(
-     }))
+@@ -958,6 +978,128 @@ pub(crate) async fn save_github_app_client(
+     Ok(StatusCode::NO_CONTENT)
  }
  
 +#[utoipa::path(
@@ -187,3 +187,6 @@ index ac6bc929..70bb6521 100644
  #[derive(Deserialize)]
  struct GithubManifestConversion {
      id: i64,
+-- 
+2.56.1.windows.1
+

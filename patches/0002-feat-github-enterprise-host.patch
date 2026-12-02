@@ -1,24 +1,23 @@
-From 4fb3711f770c9b19a4b298c453cbad667d4400e6 Mon Sep 17 00:00:00 2001
+From e7ac21a6758426510fc80a3aca572ec7b394687e Mon Sep 17 00:00:00 2001
 From: Torben Haack <t128n@ipv4.8shield.net>
 Date: Wed, 11 Nov 2026 21:51:39 +0100
-Subject: [PATCH 2/7] feat(github): support configurable GitHub Enterprise
- hosts
+Subject: [PATCH] feat(github): support configurable GitHub Enterprise hosts
 
 Adds ORBIT_GITHUB_URL for GHES and GHEC, derives the REST, GraphQL, OAuth, manifest, installation and link URLs from the configured host, and threads the host through sign-in, integrations, link previews, CSP and task links. The host binding lives in an unmanaged worbit_github_host_binding table so the main Orbit schema version stays stock.
 ---
- apps/server/src/app.rs                        |  35 +-
+ apps/server/src/app.rs                        |  37 +-
  apps/server/src/auth_routes.rs                |  18 +-
  apps/server/src/auth_routes/providers.rs      |  28 +-
  apps/server/src/auth_routes/two_factor.rs     | 203 +++++++-
  apps/server/src/github_binding.rs             | 450 ++++++++++++++++++
- apps/server/src/integration_routes.rs         | 103 +++-
+ apps/server/src/integration_routes.rs         |  97 +++-
  apps/server/src/lib.rs                        |   1 +
  .../src/repositories/sign_in_providers.rs     |  36 ++
  apps/server/src/repositories/tasks.rs         |  50 +-
+ .../src/repositories/tasks/github_links.rs    |  47 +-
  apps/server/src/repositories/two_factor.rs    |  22 +-
  apps/server/src/router.rs                     |   3 +
  apps/server/src/sign_in_providers.rs          |  41 ++
- apps/server/src/task_routes.rs                |  64 ++-
  apps/server/src/workspace_routes.rs           |  11 +
  apps/server/tests/github_upgrade_handoff.rs   | 176 +++++++
  apps/server/tests/integrations_api.rs         |  66 +++
@@ -27,8 +26,8 @@ Adds ORBIT_GITHUB_URL for GHES and GHEC, derives the REST, GraphQL, OAuth, manif
  apps/server/tests/two_factor_api.rs           |   3 +
  crates/platform/src/config.rs                 |  28 ++
  crates/platform/src/github.rs                 | 269 +++++++++++
- crates/platform/src/http/mod.rs               |  33 +-
- crates/platform/src/http/security.rs          |   7 +-
+ crates/platform/src/http/mod.rs               |   6 +
+ crates/platform/src/http/security.rs          |  26 +-
  crates/platform/src/lib.rs                    |   2 +
  crates/platform/tests/database.rs             |   1 +
  crates/platform/tests/http_security.rs        |  24 +
@@ -37,16 +36,16 @@ Adds ORBIT_GITHUB_URL for GHES and GHEC, derives the REST, GraphQL, OAuth, manif
  deploy/compose.yaml                           |   1 +
  docs/github.md                                |  20 +-
  docs/operations.md                            |   5 +-
- 31 files changed, 1970 insertions(+), 66 deletions(-)
+ 31 files changed, 1946 insertions(+), 61 deletions(-)
  create mode 100644 apps/server/src/github_binding.rs
  create mode 100644 apps/server/tests/github_upgrade_handoff.rs
  create mode 100644 crates/platform/src/github.rs
 
 diff --git a/apps/server/src/app.rs b/apps/server/src/app.rs
-index f9e54673..9f967f4a 100644
+index a8f1f359..fb843f8a 100644
 --- a/apps/server/src/app.rs
 +++ b/apps/server/src/app.rs
-@@ -190,6 +190,10 @@ impl App {
+@@ -198,6 +198,10 @@ impl App {
              .await
              .map_err(|error| AppError::Migration(error.to_string()))?;
  
@@ -57,7 +56,7 @@ index f9e54673..9f967f4a 100644
          let integrity = IntegrityService::new(database.clone());
          integrity
              .quick()
-@@ -209,6 +213,7 @@ impl App {
+@@ -217,6 +221,7 @@ impl App {
          }
  
          TaskRepository::new(database.clone())
@@ -65,8 +64,8 @@ index f9e54673..9f967f4a 100644
              .reconcile_github_attribution(orbit_platform::TimestampMillis::now())
              .await
              .map_err(|error| AppError::Database(error.to_string()))?;
-@@ -515,11 +520,15 @@ impl App {
-         );
+@@ -588,11 +593,15 @@ impl App {
+         let image_proxy = Arc::new(crate::mail_image_proxy::ImageProxy::new());
          let router = metrics.instrument(production_router(
              ApiRoutes {
 +                github_host: config.github.clone(),
@@ -82,7 +81,7 @@ index f9e54673..9f967f4a 100644
                      )
                      .with_content(
                          Arc::new(crate::repositories::pages::PageRepository::new(
-@@ -536,7 +545,10 @@ impl App {
+@@ -611,7 +620,10 @@ impl App {
                  public_api: crate::public_api::router(
                      crate::public_api::PublicApiState::new(
                          Arc::new(ApiTokenRepository::new(database.clone())),
@@ -94,7 +93,7 @@ index f9e54673..9f967f4a 100644
                          &config.http.public_origin,
                      )
                      .with_pages(Arc::new(crate::repositories::pages::PageRepository::new(
-@@ -547,6 +559,7 @@ impl App {
+@@ -628,6 +640,7 @@ impl App {
                  oauth: crate::oauth::router(oauth),
                  auth: {
                      let auth = auth
@@ -102,20 +101,21 @@ index f9e54673..9f967f4a 100644
                          .with_mailer(mailer.clone())
                          .with_rate_limits(config.rate_limits)
                          .with_uploads(attachment_state.uploads.clone())
-@@ -564,6 +577,7 @@ impl App {
+@@ -645,6 +658,7 @@ impl App {
                      cookie_mode,
                      backups.clone(),
                  )
 +                .with_github_host(config.github.clone())
                  .with_mailer(mailer)
-                 .with_rate_limits(config.rate_limits)
-                 .with_object_storage(object_storage.clone(), blob_store.clone())
-@@ -580,8 +594,15 @@ impl App {
+                 // Orbit Cloud runs the newest build: only a self-hosted server asks for updates
+                 .with_update_check((!config.no_update_check && billing.is_none()).then(|| {
+@@ -665,9 +679,16 @@ impl App {
                      attachment_state.uploads.clone(),
                      cookie_mode,
                  ),
 -                tasks: TaskState::new(Arc::clone(&identity), cookie_mode)
--                    .with_socket_tickets(app_key.as_ref().map(SocketTickets::new)),
+-                    .with_socket_tickets(app_key.as_ref().map(SocketTickets::new))
+-                    .with_uploads(attachment_state.uploads.clone()),
 +                tasks: TaskState::with_repository(
 +                    Arc::clone(&identity),
 +                    Arc::new(
@@ -124,11 +124,12 @@ index f9e54673..9f967f4a 100644
 +                    ),
 +                    cookie_mode,
 +                )
-+                .with_socket_tickets(app_key.as_ref().map(SocketTickets::new)),
++                .with_socket_tickets(app_key.as_ref().map(SocketTickets::new))
++                .with_uploads(attachment_state.uploads.clone()),
                  pages: PageState::new(Arc::clone(&identity), cookie_mode)
                      .with_socket_tickets(app_key.as_ref().map(SocketTickets::new)),
                  page_comments: PageCommentState::new(Arc::clone(&identity), cookie_mode),
-@@ -605,8 +626,12 @@ impl App {
+@@ -696,8 +717,12 @@ impl App {
                  attachments: attachment_state.clone(),
                  integrations: IntegrationState::new(
                      Arc::new(ApiTokenRepository::new(database.clone())),
@@ -143,7 +144,7 @@ index f9e54673..9f967f4a 100644
                      Arc::clone(&identity),
                      cookie_mode,
 diff --git a/apps/server/src/auth_routes.rs b/apps/server/src/auth_routes.rs
-index fca63fb7..2f3cb7a1 100644
+index 112277b0..70414f96 100644
 --- a/apps/server/src/auth_routes.rs
 +++ b/apps/server/src/auth_routes.rs
 @@ -186,11 +186,23 @@ pub struct AuthState {
@@ -191,7 +192,7 @@ index fca63fb7..2f3cb7a1 100644
          }
      }
 diff --git a/apps/server/src/auth_routes/providers.rs b/apps/server/src/auth_routes/providers.rs
-index 1a788027..80b150cd 100644
+index 48906eca..85a7da5e 100644
 --- a/apps/server/src/auth_routes/providers.rs
 +++ b/apps/server/src/auth_routes/providers.rs
 @@ -65,7 +65,7 @@ pub(super) enum ProviderRedirect {
@@ -203,7 +204,7 @@ index 1a788027..80b150cd 100644
      intent: ProviderIntent,
      /// S256 of the verifier the starting client keeps; the exchange must bring the verifier.
      client_challenge: String,
-@@ -206,6 +206,11 @@ pub(super) async fn start_provider_sign_in(
+@@ -194,6 +194,11 @@ pub(super) async fn start_provider_sign_in(
  ) -> Result<Json<StartProviderResponse>, ApiError> {
      let rid = request_id.as_ref();
      let provider = Provider::parse(&provider).ok_or_else(|| not_configured(START, rid))?;
@@ -215,7 +216,7 @@ index 1a788027..80b150cd 100644
      let credentials = credentials(&state, provider)
          .await
          .map_err(|error| ApiError::internal(START, rid).cause(error))?
-@@ -375,6 +380,13 @@ pub(super) async fn provider_callback(
+@@ -363,6 +368,13 @@ pub(super) async fn provider_callback(
      if Provider::parse(&provider) != Some(flow.provider) {
          return expired();
      }
@@ -229,7 +230,7 @@ index 1a788027..80b150cd 100644
      let outcome = match (query.error, query.code) {
          (None, Some(code)) => match credentials(&state, flow.provider).await {
              Ok(Some(credentials)) => {
-@@ -572,6 +584,9 @@ pub(super) async fn exchange_provider_sign_in(
+@@ -583,6 +595,9 @@ pub(super) async fn exchange_provider_sign_in(
              ));
          }
      };
@@ -239,7 +240,7 @@ index 1a788027..80b150cd 100644
      match flow.intent {
          ProviderIntent::SignIn => sign_in(&state, &headers, profile, rid).await,
          ProviderIntent::Connect {
-@@ -584,6 +599,7 @@ pub(super) async fn exchange_provider_sign_in(
+@@ -595,6 +610,7 @@ pub(super) async fn exchange_provider_sign_in(
                  .connect_identity(
                      user_id,
                      &profile,
@@ -247,7 +248,7 @@ index 1a788027..80b150cd 100644
                      request_id_value(rid),
                      TimestampMillis::now(),
                  )
-@@ -602,6 +618,7 @@ pub(super) async fn exchange_provider_sign_in(
+@@ -613,6 +629,7 @@ pub(super) async fn exchange_provider_sign_in(
                      session_id,
                      user_id,
                      &profile,
@@ -255,7 +256,7 @@ index 1a788027..80b150cd 100644
                      request_id_value(rid),
                      TimestampMillis::now(),
                  )
-@@ -625,7 +642,12 @@ async fn sign_in(
+@@ -636,7 +653,12 @@ async fn sign_in(
      };
      let account = match state
          .repository
@@ -269,7 +270,7 @@ index 1a788027..80b150cd 100644
          .await
      {
          Ok(account) => account,
-@@ -671,6 +693,7 @@ async fn finish_sign_in(
+@@ -682,6 +704,7 @@ async fn finish_sign_in(
          .create_provider_session_audited(
              &user,
              &profile,
@@ -277,7 +278,7 @@ index 1a788027..80b150cd 100644
              link,
              request_id_value(rid),
              TimestampMillis::now(),
-@@ -990,6 +1013,7 @@ pub(super) async fn disconnect_connected_account(
+@@ -1001,6 +1024,7 @@ pub(super) async fn disconnect_connected_account(
          .disconnect_identity(
              session.user.id,
              provider,
@@ -286,10 +287,10 @@ index 1a788027..80b150cd 100644
              TimestampMillis::now(),
          )
 diff --git a/apps/server/src/auth_routes/two_factor.rs b/apps/server/src/auth_routes/two_factor.rs
-index 2a3d6860..894a85bb 100644
+index 2c14786b..8798fe7e 100644
 --- a/apps/server/src/auth_routes/two_factor.rs
 +++ b/apps/server/src/auth_routes/two_factor.rs
-@@ -28,7 +28,7 @@ use crate::repositories::identity::{AuthenticatedSession, IdentityError};
+@@ -29,7 +29,7 @@ use crate::repositories::identity::{AuthenticatedSession, IdentityError};
  use crate::repositories::sign_in_providers::ProviderSignInError;
  use crate::repositories::two_factor::{RecoveryCodeKey, TwoFactorStatus};
  use crate::secret_box::{decrypt_secret, encrypt_secret};
@@ -298,7 +299,7 @@ index 2a3d6860..894a85bb 100644
  
  /// How long a sign-in waits for its second factor, and a passkey ceremony for the browser.
  const PENDING_LIFETIME_MILLIS: i64 = 5 * 60 * 1_000;
-@@ -94,6 +94,21 @@ pub(super) enum FirstFactor {
+@@ -105,6 +105,21 @@ pub(super) enum FirstFactor {
  }
  
  impl Pending {
@@ -320,7 +321,7 @@ index 2a3d6860..894a85bb 100644
      /// The serde tag, which [`encode`] writes first in the payload.
      fn kind(&self) -> &'static str {
          match self {
-@@ -107,6 +122,13 @@ impl Pending {
+@@ -120,6 +135,13 @@ impl Pending {
      }
  }
  
@@ -334,7 +335,7 @@ index 2a3d6860..894a85bb 100644
  /// A `LIKE` pattern for the stored payloads of one kind.
  fn kind_pattern(kind: &str) -> String {
      format!("{{\"kind\":\"{kind}\"%")
-@@ -114,6 +136,7 @@ fn kind_pattern(kind: &str) -> String {
+@@ -127,6 +149,7 @@ fn kind_pattern(kind: &str) -> String {
  
  pub(super) struct PendingStore {
      database: Database,
@@ -342,7 +343,7 @@ index 2a3d6860..894a85bb 100644
  }
  
  fn token_hash(token: &str) -> String {
-@@ -125,8 +148,24 @@ fn encode(pending: &Pending) -> Result<String, sqlx::Error> {
+@@ -138,8 +161,24 @@ fn encode(pending: &Pending) -> Result<String, sqlx::Error> {
  }
  
  impl PendingStore {
@@ -369,7 +370,7 @@ index 2a3d6860..894a85bb 100644
      }
  
      /// Keeps `pending` under a new random token for five minutes. `None` when the store is full.
-@@ -143,6 +182,7 @@ impl PendingStore {
+@@ -156,6 +195,7 @@ impl PendingStore {
          let payload = encode(&pending)?;
          let now = TimestampMillis::now();
          let mut transaction = self.database.immediate_transaction().await?;
@@ -377,7 +378,7 @@ index 2a3d6860..894a85bb 100644
          sqlx::query("DELETE FROM auth_pending WHERE expires_at <= $1")
              .bind(now.as_millis())
              .execute(&mut *transaction)
-@@ -181,18 +221,25 @@ impl PendingStore {
+@@ -194,18 +234,25 @@ impl PendingStore {
          .bind(token_hash(token))
          .fetch_optional(&mut *transaction)
          .await?;
@@ -407,7 +408,7 @@ index 2a3d6860..894a85bb 100644
      }
  
      /// Puts an entry back under its token with its first expiry, for another try.
-@@ -204,6 +251,7 @@ impl PendingStore {
+@@ -217,6 +264,7 @@ impl PendingStore {
      ) -> Result<(), sqlx::Error> {
          let payload = encode(&pending)?;
          let mut transaction = self.database.immediate_transaction().await?;
@@ -415,7 +416,7 @@ index 2a3d6860..894a85bb 100644
          sqlx::query(
              "INSERT INTO auth_pending (token_hash, expires_at, payload_json) VALUES ($1, $2, $3) \
               ON CONFLICT (token_hash) DO NOTHING",
-@@ -338,6 +386,7 @@ pub(super) async fn login_second_factor(
+@@ -351,6 +399,7 @@ pub(super) async fn login_second_factor(
          &state,
          &user,
          &body.code,
@@ -423,7 +424,7 @@ index 2a3d6860..894a85bb 100644
          request_id_value(request_id.as_ref()),
      )
      .await
-@@ -412,7 +461,14 @@ pub(super) async fn login_second_factor(
+@@ -425,7 +474,14 @@ pub(super) async fn login_second_factor(
              })?,
          FirstFactor::Provider { profile, link } => state
              .repository
@@ -439,7 +440,7 @@ index 2a3d6860..894a85bb 100644
              .await
              .map_err(|error| match error {
                  ProviderSignInError::Refused(_) => expired(),
-@@ -435,6 +491,7 @@ async fn check_code(
+@@ -448,6 +504,7 @@ async fn check_code(
      state: &AuthState,
      user: &AuthenticatedUser,
      code: &str,
@@ -447,7 +448,7 @@ index 2a3d6860..894a85bb 100644
      request_id: &str,
  ) -> Result<bool, IdentityError> {
      let code = code.trim().replace(' ', "");
-@@ -442,7 +499,10 @@ async fn check_code(
+@@ -455,7 +512,10 @@ async fn check_code(
          let Some(step) = totp_step(state, user, &code).await? else {
              return Ok(false);
          };
@@ -459,7 +460,7 @@ index 2a3d6860..894a85bb 100644
      }
      let Some(codes_key) = recovery_code_key(state) else {
          return Ok(false);
-@@ -453,6 +513,7 @@ async fn check_code(
+@@ -466,6 +526,7 @@ async fn check_code(
              user.id,
              &code,
              &codes_key,
@@ -467,7 +468,7 @@ index 2a3d6860..894a85bb 100644
              request_id,
              TimestampMillis::now(),
          )
-@@ -844,3 +905,127 @@ pub(super) async fn confirm_identity(
+@@ -857,3 +918,127 @@ pub(super) async fn confirm_identity(
          request_id,
      ))
  }
@@ -597,7 +598,7 @@ index 2a3d6860..894a85bb 100644
 +}
 diff --git a/apps/server/src/github_binding.rs b/apps/server/src/github_binding.rs
 new file mode 100644
-index 00000000..a34eeacb
+index 00000000..d7044336
 --- /dev/null
 +++ b/apps/server/src/github_binding.rs
 @@ -0,0 +1,450 @@
@@ -1052,10 +1053,10 @@ index 00000000..a34eeacb
 +    }
 +}
 diff --git a/apps/server/src/integration_routes.rs b/apps/server/src/integration_routes.rs
-index 6810cb1b..ac6bc929 100644
+index 5505f16e..0a2473f8 100644
 --- a/apps/server/src/integration_routes.rs
 +++ b/apps/server/src/integration_routes.rs
-@@ -9,7 +9,9 @@ use axum::routing::{get, post};
+@@ -10,7 +10,9 @@ use axum::routing::{get, post};
  use axum::{Json, Router};
  use hmac::{Hmac, Mac};
  use orbit_domain::Permission;
@@ -1066,42 +1067,54 @@ index 6810cb1b..ac6bc929 100644
  use serde::de::DeserializeOwned;
  use serde::{Deserialize, Serialize};
  use serde_json::Value;
-@@ -68,6 +70,7 @@ pub struct IntegrationState {
-     tokens: Arc<ApiTokenRepository>,
-     tasks: Arc<TaskRepository>,
+@@ -80,6 +82,7 @@ pub struct IntegrationState {
      github_settings: Option<GithubSettings>,
+     native_redirects: Arc<NativeRedirects>,
+     refresh_locks: RefreshLocks,
 +    github_host: GitHubHost,
  }
  
  #[derive(Clone)]
-@@ -87,6 +90,7 @@ impl IntegrationState {
-             tokens,
-             tasks,
+@@ -101,6 +104,7 @@ impl IntegrationState {
              github_settings: None,
+             native_redirects: Arc::default(),
+             refresh_locks: RefreshLocks::default(),
 +            github_host: GitHubHost::default(),
          }
      }
  
-@@ -105,10 +109,48 @@ impl IntegrationState {
+@@ -119,11 +123,26 @@ impl IntegrationState {
              public_origin,
              allow_request_origin,
              encryption_key,
--            client: reqwest::Client::new(),
-+            client: reqwest::Client::builder()
-+                .redirect(reqwest::redirect::Policy::none())
-+                .build()
-+                .expect("valid GitHub HTTP client"),
+-            github: GithubClient::default(),
++            github: GithubClient::new(GithubEndpoints {
++                web: Url::parse(&format!("{}/", self.github_host.web_origin())).expect("valid web origin"),
++                api: Url::parse(&self.github_host.rest_base()).expect("valid REST base"),
++            }),
          });
          self
      }
-+
+ 
 +    #[must_use]
 +    pub fn with_github_host(mut self, host: GitHubHost) -> Self {
-+        self.github_host = host;
++        self.github_host = host.clone();
++        if let Some(settings) = self.github_settings.as_mut() {
++            settings.github = GithubClient::new(GithubEndpoints {
++                web: Url::parse(&format!("{}/", host.web_origin())).expect("valid web origin"),
++                api: Url::parse(&host.rest_base()).expect("valid REST base"),
++            });
++        }
 +        self
 +    }
-+}
 +
+     /// Points GitHub at other URLs (tests). Call after [`Self::with_github_settings`].
+     #[must_use]
+     pub fn with_github_endpoints(mut self, endpoints: GithubEndpoints) -> Self {
+@@ -187,6 +206,35 @@ impl IntegrationState {
+     }
+ }
+ 
 +fn github_binding_error(id: Option<&RequestId>) -> ApiError {
 +    ApiError::new(
 +        StatusCode::SERVICE_UNAVAILABLE,
@@ -1129,19 +1142,21 @@ index 6810cb1b..ac6bc929 100644
 +    crate::github_binding::check_in_transaction(tx, &state.github_host)
 +        .await
 +        .map_err(|_| github_binding_error(id))
- }
- 
++}
++
  pub fn integration_router(state: IntegrationState) -> Router {
-@@ -351,6 +393,7 @@ pub(crate) async fn github_workspace_settings(
+     Router::new()
+         .route(INSTANCE, post(create_discord_event))
+@@ -523,6 +571,7 @@ pub(crate) async fn github_workspace_settings(
  ) -> Result<Json<GithubWorkspaceSettings>, ApiError> {
      let id = request_id.as_ref().map(|Extension(id)| id);
      let (_, can_manage) = github_workspace_access(&state, &headers, &workspace, id).await?;
 +    check_github_binding(&state, id).await?;
-     let app: Option<String> =
-         sqlx::query_scalar("SELECT slug FROM github_apps WHERE workspace_id = $1")
-             .bind(&workspace)
-@@ -360,7 +403,7 @@ pub(crate) async fn github_workspace_settings(
-     Ok(Json(GithubWorkspaceSettings {
+     let user = github_session_user(&state, &headers, id).await?;
+     let (app, needs_recreate) = github_app_slug(&state, &workspace, id).await?;
+     let connected_projects: Vec<String> = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+@@ -540,7 +589,7 @@ pub(crate) async fn github_workspace_settings(
+         needs_recreate,
          install_url: app
              .as_ref()
 -            .map(|slug| format!("https://github.com/apps/{slug}/installations/new")),
@@ -1149,16 +1164,16 @@ index 6810cb1b..ac6bc929 100644
          app_slug: app,
          repositories: github_repositories(&state, &workspace, id).await?,
          can_manage,
-@@ -381,6 +424,7 @@ pub(crate) async fn github_project_settings(
+@@ -561,6 +610,7 @@ pub(crate) async fn github_project_settings(
      let request_id = request_id.as_ref().map(|Extension(id)| id);
      let (_, _, can_manage) =
          github_project_access(&state, &headers, &workspace, &project, request_id).await?;
 +    check_github_binding(&state, request_id).await?;
-     let app: Option<String> =
-         sqlx::query_scalar("SELECT slug FROM github_apps WHERE workspace_id = $1")
-             .bind(&workspace)
-@@ -392,7 +436,7 @@ pub(crate) async fn github_project_settings(
-     Ok(Json(GithubProjectSettings {
+     let (app, needs_recreate) = github_app_slug(&state, &workspace, request_id).await?;
+     let connection = sqlx::query("SELECT repository, label FROM github_project_connections WHERE workspace_id = $1 AND project_id = $2")
+         .bind(&workspace).bind(&project).fetch_optional(state.tasks.database().pool()).await.map_err(|error| ApiError::internal(request_id).cause(error))?;
+@@ -568,7 +618,7 @@ pub(crate) async fn github_project_settings(
+         needs_recreate,
          install_url: app
              .as_ref()
 -            .map(|slug| format!("https://github.com/apps/{slug}/installations/new")),
@@ -1166,7 +1181,7 @@ index 6810cb1b..ac6bc929 100644
          app_slug: app,
          repository: connection.as_ref().map(|row| row.get("repository")),
          label: connection.as_ref().map(|row| row.get("label")),
-@@ -433,6 +477,7 @@ pub(crate) async fn save_github_project_connection(
+@@ -626,6 +676,7 @@ pub(crate) async fn save_github_project_connection(
      let (_, _, can_manage) =
          github_project_access(&state, &headers, &workspace, &project, id).await?;
      require_github_manager(can_manage, id)?;
@@ -1174,7 +1189,7 @@ index 6810cb1b..ac6bc929 100644
      let label = body.label.trim();
      if !valid_repository(&body.repository) || label.is_empty() || label.chars().count() > 50 {
          return Err(ApiError::new(
-@@ -460,6 +505,7 @@ pub(crate) async fn save_github_project_connection(
+@@ -653,6 +704,7 @@ pub(crate) async fn save_github_project_connection(
          .immediate_transaction()
          .await
          .map_err(|error| ApiError::internal(id).cause(error))?;
@@ -1182,7 +1197,7 @@ index 6810cb1b..ac6bc929 100644
      let changed = sqlx::query("INSERT INTO github_project_connections (workspace_id, project_id, installation_id, repository, label) VALUES ($1, $2, $3, $4, $5) ON CONFLICT(project_id) DO UPDATE SET installation_id = excluded.installation_id, repository = excluded.repository, label = excluded.label WHERE github_project_connections.installation_id != excluded.installation_id OR github_project_connections.repository != excluded.repository OR github_project_connections.label != excluded.label")
          .bind(&workspace).bind(&project).bind(body.installation_id).bind(&body.repository).bind(label).execute(&mut *tx).await;
      match changed {
-@@ -501,12 +547,14 @@ pub(crate) async fn delete_github_project_connection(
+@@ -694,12 +746,14 @@ pub(crate) async fn delete_github_project_connection(
      let (_, _, can_manage) =
          github_project_access(&state, &headers, &workspace, &project, id).await?;
      require_github_manager(can_manage, id)?;
@@ -1197,7 +1212,7 @@ index 6810cb1b..ac6bc929 100644
      let removed = sqlx::query(
          "DELETE FROM github_project_connections WHERE workspace_id = $1 AND project_id = $2",
      )
-@@ -576,6 +624,7 @@ pub(crate) async fn start_github_manifest(
+@@ -769,6 +823,7 @@ pub(crate) async fn start_github_manifest(
      app_key(settings, id)?;
      let (_, can_manage) = github_workspace_access(&state, &headers, &workspace, id).await?;
      require_github_manager(can_manage, id)?;
@@ -1205,7 +1220,7 @@ index 6810cb1b..ac6bc929 100644
      let origin = github_registration_origin(settings, &headers, id)?;
      let organization = body.organization.as_deref().unwrap_or("").trim();
      if !organization.is_empty()
-@@ -611,22 +660,29 @@ pub(crate) async fn start_github_manifest(
+@@ -799,22 +854,29 @@ pub(crate) async fn start_github_manifest(
      }
      let token = generate_opaque_token();
      let hash: [u8; 32] = Sha256::digest(token.as_bytes()).into();
@@ -1244,36 +1259,15 @@ index 6810cb1b..ac6bc929 100644
          manifest: serde_json::json!({
              "name": "Orbit",
              "url": origin,
-@@ -666,6 +722,7 @@ pub(crate) async fn github_manifest_callback(
+@@ -926,6 +988,7 @@ pub(crate) async fn github_manifest_callback(
      })?;
      let settings = github_settings_context(&state, id)?;
      let key = app_key(settings, id)?;
 +    check_github_binding(&state, id).await?;
-     if query.state.len() > 200 || query.code.len() > 200 || query.code.is_empty() {
-         return Err(ApiError::new(
-             StatusCode::BAD_REQUEST,
-@@ -695,12 +752,16 @@ pub(crate) async fn github_manifest_callback(
-     })?;
-     let workspace: String = pending.get("workspace_id");
-     let registered_origin: String = pending.get("public_origin");
-+    let mut conversion_url =
-+        reqwest::Url::parse(&state.github_host.rest_base()).map_err(|_| ApiError::internal(id))?;
-+    conversion_url
-+        .path_segments_mut()
-+        .map_err(|_| ApiError::internal(id))?
-+        .pop_if_empty()
-+        .extend(["app-manifests", query.code.as_str(), "conversions"]);
-     let response = settings
-         .client
--        .post(format!(
--            "https://api.github.com/app-manifests/{}/conversions",
--            query.code
--        ))
-+        .post(conversion_url)
-         .header("User-Agent", "Orbit")
-         .header("Accept", "application/vnd.github+json")
-         .header("X-GitHub-Api-Version", "2022-11-28")
-@@ -766,6 +827,7 @@ async fn store_github_app(
+     if query.state.len() > 200
+         || query.code.len() > 200
+         || query.code.is_empty()
+@@ -1025,6 +1088,7 @@ async fn store_github_app(
          .immediate_transaction()
          .await
          .map_err(|error| ApiError::internal(id).cause(error))?;
@@ -1281,7 +1275,7 @@ index 6810cb1b..ac6bc929 100644
      let consumed = sqlx::query("DELETE FROM github_app_registrations WHERE state_hash = $1 AND workspace_id = $2 AND expires_at > $3")
          .bind(hash.to_vec()).bind(workspace).bind(TimestampMillis::now().as_millis())
          .execute(&mut *tx).await.map_err(|error| ApiError::internal(id).cause(error))?;
-@@ -823,6 +885,7 @@ async fn github_webhook_from_database(
+@@ -1091,6 +1155,7 @@ async fn github_webhook_from_database(
  ) -> Result<StatusCode, ApiError> {
      let request_id = request.extensions().get::<RequestId>().cloned();
      let id = request_id.as_ref();
@@ -1289,7 +1283,7 @@ index 6810cb1b..ac6bc929 100644
      if request
          .headers()
          .get("x-github-event")
-@@ -1029,6 +1092,7 @@ async fn github_webhook_from_database(
+@@ -1309,6 +1374,7 @@ async fn github_webhook_from_database(
                  .immediate_transaction()
                  .await
                  .map_err(|error| ApiError::internal(id).cause(error))?;
@@ -1297,7 +1291,7 @@ index 6810cb1b..ac6bc929 100644
              let paused = sqlx::query("UPDATE github_issue_links SET sync_paused = 1 WHERE workspace_id = $1 AND repository = $2 AND issue_number = $3 AND kind = $4 AND sync_paused = 0")
                  .bind(&workspace).bind(repository).bind(number).bind(kind)
                  .execute(&mut *tx).await.map_err(|error| ApiError::internal(id).cause(error))?;
-@@ -1094,6 +1158,7 @@ async fn github_webhook_from_database(
+@@ -1374,6 +1440,7 @@ async fn github_webhook_from_database(
      } else {
          "open"
      };
@@ -1305,7 +1299,7 @@ index 6810cb1b..ac6bc929 100644
      let synced = state
          .tasks
          .sync_github_work_item(
-@@ -1176,6 +1241,7 @@ async fn update_github_installation(
+@@ -1456,6 +1523,7 @@ async fn update_github_installation(
          .immediate_transaction()
          .await
          .map_err(|error| ApiError::internal(request_id).cause(error))?;
@@ -1313,7 +1307,7 @@ index 6810cb1b..ac6bc929 100644
      let mut changed = false;
      if event == "installation" && action == "deleted" {
          changed |= sqlx::query(
-@@ -1714,6 +1780,9 @@ mod tests {
+@@ -1995,6 +2063,9 @@ mod tests {
              Arc::new(ApiTokenRepository::new((*database).clone())),
              Arc::new(TaskRepository::new((*database).clone())),
          );
@@ -1324,10 +1318,10 @@ index 6810cb1b..ac6bc929 100644
          sqlx::query("INSERT INTO github_app_registrations (state_hash, workspace_id, expires_at) VALUES ($1, $2, $3)")
               .bind(hash.to_vec()).bind(setup.workspace_id.to_string())
 diff --git a/apps/server/src/lib.rs b/apps/server/src/lib.rs
-index 75f967df..96a419bd 100644
+index 9f464b60..ac43b0ab 100644
 --- a/apps/server/src/lib.rs
 +++ b/apps/server/src/lib.rs
-@@ -13,6 +13,7 @@ pub mod database_routes;
+@@ -18,6 +18,7 @@ mod dev_mail_seed;
  mod email_quota;
  pub mod export;
  pub mod export_routes;
@@ -1336,10 +1330,10 @@ index 75f967df..96a419bd 100644
  pub mod import_notice;
  pub mod import_people;
 diff --git a/apps/server/src/repositories/sign_in_providers.rs b/apps/server/src/repositories/sign_in_providers.rs
-index fbef56d5..877aefc7 100644
+index 2c70e015..0e07a98b 100644
 --- a/apps/server/src/repositories/sign_in_providers.rs
 +++ b/apps/server/src/repositories/sign_in_providers.rs
-@@ -179,6 +179,19 @@ async fn identity_owner(
+@@ -208,6 +208,19 @@ async fn identity_owner(
          .transpose()
  }
  
@@ -1359,7 +1353,7 @@ index fbef56d5..877aefc7 100644
  async fn has_provider(
      transaction: &mut Transaction<'_, Any>,
      user_id: Id,
-@@ -234,10 +247,12 @@ impl IdentityRepository {
+@@ -263,10 +276,12 @@ impl IdentityRepository {
      pub async fn provider_account(
          &self,
          profile: &ProviderProfile,
@@ -1372,7 +1366,7 @@ index fbef56d5..877aefc7 100644
          let owner = identity_owner(&mut transaction, profile.provider, &profile.subject).await?;
          let email_account = match (&owner, &profile.verified_email) {
              (None, Some(email)) => {
-@@ -345,11 +360,13 @@ impl IdentityRepository {
+@@ -382,11 +397,13 @@ impl IdentityRepository {
          &self,
          user: &AuthenticatedUser,
          profile: &ProviderProfile,
@@ -1386,7 +1380,7 @@ index fbef56d5..877aefc7 100644
          let active = sqlx::query_scalar::<_, i64>(
              "SELECT COUNT(*) FROM users WHERE id = $1 AND suspended_at IS NULL",
          )
-@@ -410,10 +427,12 @@ impl IdentityRepository {
+@@ -447,10 +464,12 @@ impl IdentityRepository {
          &self,
          user_id: Id,
          profile: &ProviderProfile,
@@ -1399,7 +1393,7 @@ index fbef56d5..877aefc7 100644
          match identity_owner(&mut transaction, profile.provider, &profile.subject).await? {
              Some(owner) if owner == user_id => return Ok(()),
              Some(_) => return Err(IdentityChangeError::InUse),
-@@ -442,10 +461,12 @@ impl IdentityRepository {
+@@ -479,10 +498,12 @@ impl IdentityRepository {
          session_id: Id,
          user_id: Id,
          profile: &ProviderProfile,
@@ -1412,7 +1406,7 @@ index fbef56d5..877aefc7 100644
          if identity_owner(&mut transaction, profile.provider, &profile.subject).await?
              != Some(user_id)
          {
-@@ -502,10 +523,12 @@ impl IdentityRepository {
+@@ -539,10 +560,12 @@ impl IdentityRepository {
          &self,
          user_id: Id,
          provider: Provider,
@@ -1425,10 +1419,10 @@ index fbef56d5..877aefc7 100644
          let deleted =
              sqlx::query("DELETE FROM user_identities WHERE user_id = $1 AND provider = $2")
                  .bind(user_id.to_string())
-@@ -602,16 +625,23 @@ impl InstanceSettingsRepository {
-     }
+@@ -632,10 +655,12 @@ impl InstanceSettingsRepository {
  
-     /// Saves the OAuth client. `client_secret: None` keeps the saved secret.
+     /// Saves the OAuth client. `client_secret: None` keeps the saved secret. `oidc` is set for
+     /// [`Provider::Oidc`] only.
 +    #[allow(clippy::too_many_arguments)]
      pub async fn save_sign_in_provider(
          &self,
@@ -1437,9 +1431,10 @@ index fbef56d5..877aefc7 100644
 +        github_host: &orbit_platform::GitHubHost,
          client_id: &str,
          client_secret: Option<Vec<u8>>,
-         request_id: &str,
-         now: TimestampMillis,
-     ) -> Result<(), SaveSignInProviderError> {
+         oidc: Option<&OidcSettings>,
+@@ -645,6 +670,11 @@ impl InstanceSettingsRepository {
+         let issuer = oidc.map(|oidc| oidc.issuer.as_str().trim_end_matches('/').to_owned());
+         let display_name = oidc.map(|oidc| oidc.display_name.clone());
          let mut transaction = self.database.immediate_transaction().await?;
 +        if provider == Provider::Github {
 +            crate::github_binding::check_in_transaction(&mut transaction, github_host)
@@ -1449,7 +1444,7 @@ index fbef56d5..877aefc7 100644
          match client_secret {
              Some(secret) => {
                  sqlx::query(
-@@ -663,10 +693,16 @@ impl InstanceSettingsRepository {
+@@ -702,10 +732,16 @@ impl InstanceSettingsRepository {
          &self,
          actor_id: Id,
          provider: Provider,
@@ -1467,7 +1462,7 @@ index fbef56d5..877aefc7 100644
              .bind(provider.as_str())
              .execute(&mut *transaction)
 diff --git a/apps/server/src/repositories/tasks.rs b/apps/server/src/repositories/tasks.rs
-index 4aaee13e..c5e4347a 100644
+index 5a4b1660..80e66616 100644
 --- a/apps/server/src/repositories/tasks.rs
 +++ b/apps/server/src/repositories/tasks.rs
 @@ -1,6 +1,8 @@
@@ -1480,7 +1475,7 @@ index 4aaee13e..c5e4347a 100644
  use serde::{Deserialize, Serialize};
  use serde_json::{Value, json};
  use sha2::{Digest, Sha256};
-@@ -568,6 +570,10 @@ pub enum TaskError {
+@@ -611,6 +613,10 @@ pub enum TaskError {
      TrialLimit(TrialLimitReached),
  }
  
@@ -1491,7 +1486,7 @@ index 4aaee13e..c5e4347a 100644
  impl From<TrialCapacityError> for TaskError {
      fn from(error: TrialCapacityError) -> Self {
          match error {
-@@ -613,6 +619,7 @@ pub struct TokenActor {
+@@ -656,6 +662,7 @@ pub struct TokenActor {
  #[derive(Clone)]
  pub struct TaskRepository {
      database: Database,
@@ -1499,7 +1494,7 @@ index 4aaee13e..c5e4347a 100644
      project_grant: Option<Vec<Id>>,
      token: Option<TokenActor>,
      /// `expected_version` of task updates and deletes is the task's [`revision`].
-@@ -622,6 +629,17 @@ pub struct TaskRepository {
+@@ -665,6 +672,17 @@ pub struct TaskRepository {
  }
  
  impl TaskRepository {
@@ -1517,7 +1512,7 @@ index 4aaee13e..c5e4347a 100644
      pub fn with_project_grant(&self, projects: Vec<Id>) -> Self {
          Self {
              project_grant: Some(projects),
-@@ -825,6 +843,7 @@ impl TaskRepository {
+@@ -868,6 +886,7 @@ impl TaskRepository {
      pub fn new(database: Database) -> Self {
          Self {
              database,
@@ -1525,7 +1520,7 @@ index 4aaee13e..c5e4347a 100644
              project_grant: None,
              token: None,
              revisions: false,
-@@ -2302,6 +2321,9 @@ impl TaskRepository {
+@@ -2430,6 +2449,9 @@ impl TaskRepository {
          request_id: &str,
          now: TimestampMillis,
      ) -> Result<Id, TaskError> {
@@ -1535,7 +1530,7 @@ index 4aaee13e..c5e4347a 100644
          // A linked task's live description is replaced with the issue body in the transaction
          // below; its room is locked first.
          let linked: Option<String> = sqlx::query_scalar(
-@@ -2322,6 +2344,9 @@ impl TaskRepository {
+@@ -2450,6 +2472,9 @@ impl TaskRepository {
              None => None,
          };
          let mut tx = self.database.immediate_transaction().await?;
@@ -1545,7 +1540,7 @@ index 4aaee13e..c5e4347a 100644
          require_access_tx(&mut tx, workspace_id, actor_id).await?;
          // The repository's connection chose the project; the sync runs for it, not for a reader.
          let scope = ProjectScope::All;
-@@ -2333,24 +2358,31 @@ impl TaskRepository {
+@@ -2461,24 +2486,31 @@ impl TaskRepository {
                  .bind(workspace_id.to_string()).bind(&issue.repository).bind(issue.number)
                  .execute(&mut *tx).await?;
          }
@@ -1585,6 +1580,68 @@ index 4aaee13e..c5e4347a 100644
              let was_deleted = row.get::<Option<i64>, _>("deleted_at").is_some();
              let task_id = parse_id(row.get("task_id"))?;
              if was_deleted {
+diff --git a/apps/server/src/repositories/tasks/github_links.rs b/apps/server/src/repositories/tasks/github_links.rs
+index 2a64b9c5..50b9872c 100644
+--- a/apps/server/src/repositories/tasks/github_links.rs
++++ b/apps/server/src/repositories/tasks/github_links.rs
+@@ -24,19 +24,48 @@ impl TaskRepository {
+         workspace_id: Id,
+         task_id: Id,
+     ) -> Result<Vec<GithubLink>, TaskError> {
+-        let rows = sqlx::query("SELECT kind, repository || '#' || issue_number AS title, 'https://github.com/' || repository || CASE kind WHEN 'pull_request' THEN '/pull/' ELSE '/issues/' END || issue_number AS url, CASE WHEN sync_paused = 1 THEN 'paused' WHEN kind = 'pull_request' THEN pull_state ELSE 'active' END AS state, 1 AS source FROM github_issue_links WHERE workspace_id = $1 AND task_id = $2 UNION ALL SELECT 'pull_request' AS kind, title, url, state, 0 AS source FROM github_pull_links WHERE workspace_id = $3 AND task_id = $4 ORDER BY kind, title")
++        let rows = sqlx::query("SELECT kind, repository || '#' || issue_number AS title, repository, issue_number, NULL AS url, CASE WHEN sync_paused = 1 THEN 'paused' WHEN kind = 'pull_request' THEN pull_state ELSE 'active' END AS state, 1 AS source FROM github_issue_links WHERE workspace_id = $1 AND task_id = $2 UNION ALL SELECT 'pull_request' AS kind, title, NULL AS repository, NULL AS issue_number, url, state, 0 AS source FROM github_pull_links WHERE workspace_id = $3 AND task_id = $4 ORDER BY kind, title")
+             .bind(workspace_id.to_string()).bind(task_id.to_string())
+             .bind(workspace_id.to_string()).bind(task_id.to_string())
+             .fetch_all(self.database().pool()).await?;
+-        Ok(rows
+-            .into_iter()
+-            .map(|row| GithubLink {
+-                kind: row.get("kind"),
++        if !rows.is_empty() {
++            crate::github_binding::check(self.database(), &self.github_host)
++                .await
++                .map_err(super::github_binding_error)?;
++        }
++        let mut links = Vec::with_capacity(rows.len());
++        for row in rows {
++            let kind: String = row.get("kind");
++            let source = row.get::<i64, _>("source") != 0;
++            let url = if source {
++                let repository: String = row.get("repository");
++                let (owner, repo) = repository
++                    .split_once('/')
++                    .filter(|(owner, repo)| {
++                        !owner.is_empty() && !repo.is_empty() && !repo.contains('/')
++                    })
++                    .ok_or_else(|| {
++                        TaskError::Unavailable(sqlx::Error::Protocol(
++                            "invalid GitHub repository".into(),
++                        ))
++                    })?;
++                let number: i64 = row.get("issue_number");
++                if kind == "pull_request" {
++                    self.github_host.pull_url(owner, repo, number)
++                } else {
++                    self.github_host.issue_url(owner, repo, number)
++                }
++            } else {
++                row.get("url")
++            };
++            links.push(GithubLink {
++                kind,
+                 title: row.get("title"),
+-                url: row.get("url"),
++                url,
+                 state: row.get("state"),
+-                source: row.get::<i64, _>("source") != 0,
+-            })
+-            .collect())
++                source,
++            });
++        }
++        Ok(links)
+     }
+ }
 diff --git a/apps/server/src/repositories/two_factor.rs b/apps/server/src/repositories/two_factor.rs
 index f7c45359..d653f80a 100644
 --- a/apps/server/src/repositories/two_factor.rs
@@ -1639,10 +1696,10 @@ index f7c45359..d653f80a 100644
          // replaced, so nobody loses their codes. Drop the second hash once no such rows are left.
          let used = sqlx::query(
 diff --git a/apps/server/src/router.rs b/apps/server/src/router.rs
-index 3d487d4e..39b36c2b 100644
+index 2df38a07..7f7519dd 100644
 --- a/apps/server/src/router.rs
 +++ b/apps/server/src/router.rs
-@@ -35,6 +35,7 @@ use crate::workspace_export_routes::{WorkspaceExportState, workspace_export_rout
+@@ -36,6 +36,7 @@ use crate::workspace_export_routes::{WorkspaceExportState, workspace_export_rout
  use crate::workspace_routes::{WorkspaceState, workspace_router};
  
  pub struct ApiRoutes {
@@ -1650,22 +1707,22 @@ index 3d487d4e..39b36c2b 100644
      /// Orbit Cloud billing: its routes and the read-only guard. `None` on a self-hosted server.
      pub billing: Option<crate::billing::Billing>,
      pub mcp: Router,
-@@ -74,6 +75,7 @@ pub fn production_router(
+@@ -76,6 +77,7 @@ pub fn production_router(
      rate_limits: RateLimitConfig,
      require_secure_transport: bool,
  ) -> Router {
 +    let github_host = api.github_host.clone();
      let csp_script_hash = assets.csp_script_hash().to_owned();
+     let mail_content_origin = api.mail.content_origin.clone();
      let session_cookie = api.auth.cookie_mode().session_cookie_name();
-     let database = api.auth.database().clone();
-@@ -141,6 +143,7 @@ pub fn production_router(
+@@ -149,6 +151,7 @@ pub fn production_router(
              .with_rate_limits(rate_limits)
              .with_session_cookie(session_cookie)
              .with_shared_rate_limits(database)
 +            .with_csp_github_host(github_host)
              .with_csp_script_hash(csp_script_hash);
-         if require_secure_transport {
-             layer.require_secure_transport()
+         let layer = match mail_content_origin {
+             Some(origin) => layer.with_csp_frame_source(origin),
 diff --git a/apps/server/src/sign_in_providers.rs b/apps/server/src/sign_in_providers.rs
 index a4d6f71e..c0d7c80f 100644
 --- a/apps/server/src/sign_in_providers.rs
@@ -1732,108 +1789,30 @@ index a4d6f71e..c0d7c80f 100644
      #[test]
      fn pkce_challenge_matches_the_rfc_7636_example() {
          assert_eq!(
-diff --git a/apps/server/src/task_routes.rs b/apps/server/src/task_routes.rs
-index e7a3f5df..4612e1e8 100644
---- a/apps/server/src/task_routes.rs
-+++ b/apps/server/src/task_routes.rs
-@@ -1922,22 +1922,60 @@ pub(crate) async fn list_github_links(
-         .get_task(workspace_id, task_id, actor_id)
-         .await
-         .map_err(|error| task_problem(error, instance.clone(), request_id.as_ref()))?;
--    let rows = sqlx::query("SELECT kind, repository || '#' || issue_number AS title, 'https://github.com/' || repository || CASE kind WHEN 'pull_request' THEN '/pull/' ELSE '/issues/' END || issue_number AS url, CASE WHEN sync_paused = 1 THEN 'paused' WHEN kind = 'pull_request' THEN pull_state ELSE 'active' END AS state, 1 AS source FROM github_issue_links WHERE workspace_id = $1 AND task_id = $2 UNION ALL SELECT 'pull_request' AS kind, title, url, state, 0 AS source FROM github_pull_links WHERE workspace_id = $3 AND task_id = $4 ORDER BY kind, title")
-+    let rows = sqlx::query("SELECT kind, repository || '#' || issue_number AS title, repository, issue_number, NULL AS url, CASE WHEN sync_paused = 1 THEN 'paused' WHEN kind = 'pull_request' THEN pull_state ELSE 'active' END AS state, 1 AS source FROM github_issue_links WHERE workspace_id = $1 AND task_id = $2 UNION ALL SELECT 'pull_request' AS kind, title, NULL AS repository, NULL AS issue_number, url, state, 0 AS source FROM github_pull_links WHERE workspace_id = $3 AND task_id = $4 ORDER BY kind, title")
-         .bind(workspace_id.to_string()).bind(task_id.to_string())
-         .bind(workspace_id.to_string()).bind(task_id.to_string())
-         .fetch_all(state.tasks.database().pool()).await
--        .map_err(|error| task_problem(TaskError::Unavailable(error), instance, request_id.as_ref()))?;
--    Ok(Json(
--        rows.into_iter()
--            .map(|row| GithubLink {
--                kind: row.get("kind"),
--                title: row.get("title"),
--                url: row.get("url"),
--                state: row.get("state"),
--                source: row.get::<i64, _>("source") != 0,
--            })
--            .collect(),
--    ))
-+        .map_err(|error| task_problem(TaskError::Unavailable(error), instance.clone(), request_id.as_ref()))?;
-+    if !rows.is_empty() {
-+        crate::github_binding::check(state.tasks.database(), state.tasks.github_host())
-+            .await
-+            .map_err(|error| {
-+                task_problem(
-+                    crate::repositories::tasks::github_binding_error(error),
-+                    instance.clone(),
-+                    request_id.as_ref(),
-+                )
-+            })?;
-+    }
-+    let mut links = Vec::with_capacity(rows.len());
-+    for row in rows {
-+        let kind: String = row.get("kind");
-+        let source = row.get::<i64, _>("source") != 0;
-+        let url = if source {
-+            let repository: String = row.get("repository");
-+            let (owner, repo) = repository
-+                .split_once('/')
-+                .filter(|(owner, repo)| {
-+                    !owner.is_empty() && !repo.is_empty() && !repo.contains('/')
-+                })
-+                .ok_or_else(|| {
-+                    task_problem(
-+                        TaskError::Unavailable(sqlx::Error::Protocol(
-+                            "invalid GitHub repository".into(),
-+                        )),
-+                        instance.clone(),
-+                        request_id.as_ref(),
-+                    )
-+                })?;
-+            let number: i64 = row.get("issue_number");
-+            if kind == "pull_request" {
-+                state.tasks.github_host().pull_url(owner, repo, number)
-+            } else {
-+                state.tasks.github_host().issue_url(owner, repo, number)
-+            }
-+        } else {
-+            row.get("url")
-+        };
-+        links.push(GithubLink {
-+            kind,
-+            title: row.get("title"),
-+            url,
-+            state: row.get("state"),
-+            source,
-+        });
-+    }
-+    Ok(Json(links))
- }
- 
- #[utoipa::path(get, path = "/api/v1/workspaces/{workspace_id}/tasks/{task_id}/activity", params(PageQuery, ("workspace_id" = String, Path), ("task_id" = String, Path)), responses((status = 200, body = Page<crate::audit::AuditEvent>)))]
 diff --git a/apps/server/src/workspace_routes.rs b/apps/server/src/workspace_routes.rs
-index 89715659..68e8c14b 100644
+index 29f9f9d1..45a7e9e3 100644
 --- a/apps/server/src/workspace_routes.rs
 +++ b/apps/server/src/workspace_routes.rs
-@@ -66,6 +66,7 @@ pub struct WorkspaceState {
-     image_compressor: Option<ImageCompressor>,
-     /// Deletes stored files for workspace admins; `None` refuses to.
+@@ -69,6 +69,7 @@ pub struct WorkspaceState {
      uploads: Option<UploadService>,
+     /// Asks the CDN for the latest Orbit release; `None` when the check is off.
+     update_check: Option<Arc<crate::update_check::UpdateCheck>>,
 +    github_host: orbit_platform::GitHubHost,
  }
  
  /// Open registration is throttled like sign-in, on every server of the database.
-@@ -99,6 +100,7 @@ impl WorkspaceState {
-             object_storage: None,
+@@ -103,6 +104,7 @@ impl WorkspaceState {
              image_compressor: None,
              uploads: None,
+             update_check: None,
 +            github_host: orbit_platform::GitHubHost::default(),
          }
      }
  
-@@ -126,9 +128,16 @@ impl WorkspaceState {
-             object_storage: None,
+@@ -131,9 +133,16 @@ impl WorkspaceState {
              image_compressor: None,
              uploads: None,
+             update_check: None,
 +            github_host: orbit_platform::GitHubHost::default(),
          }
      }
@@ -1847,15 +1826,15 @@ index 89715659..68e8c14b 100644
      #[must_use]
      pub fn with_mailer(mut self, mailer: Mailer) -> Self {
          self.mailer = Some(mailer);
-@@ -2883,6 +2892,7 @@ async fn save_sign_in_provider(
+@@ -3230,6 +3239,7 @@ async fn save_sign_in_provider(
          .save_sign_in_provider(
              session.user.id,
              provider,
 +            &state.github_host,
              client_id,
              encrypted,
-             request_id_value(rid),
-@@ -2916,6 +2926,7 @@ async fn remove_sign_in_provider(
+             oidc.as_ref(),
+@@ -3264,6 +3274,7 @@ async fn remove_sign_in_provider(
          .remove_sign_in_provider(
              session.user.id,
              provider,
@@ -2046,7 +2025,7 @@ index 00000000..c2d2591e
 +    }
 +}
 diff --git a/apps/server/tests/integrations_api.rs b/apps/server/tests/integrations_api.rs
-index 1264c490..5f8fbbe7 100644
+index 51f553e3..8e844c8d 100644
 --- a/apps/server/tests/integrations_api.rs
 +++ b/apps/server/tests/integrations_api.rs
 @@ -19,6 +19,69 @@ use serde_json::{Value, json};
@@ -2119,7 +2098,7 @@ index 1264c490..5f8fbbe7 100644
  #[tokio::test]
  async fn database_github_app_routes_issues_without_orbit_tokens() {
      let fixture = fixture().await;
-@@ -1777,6 +1840,9 @@ struct Fixture {
+@@ -1780,6 +1843,9 @@ struct Fixture {
  
  async fn fixture() -> Fixture {
      let database = TestDatabase::new().await.unwrap();
@@ -2130,7 +2109,7 @@ index 1264c490..5f8fbbe7 100644
      let now = TimestampMillis::now();
      identity
 diff --git a/apps/server/tests/sign_in_providers_api.rs b/apps/server/tests/sign_in_providers_api.rs
-index e7a00477..ced5dd51 100644
+index 94ac2c4c..697a3d28 100644
 --- a/apps/server/tests/sign_in_providers_api.rs
 +++ b/apps/server/tests/sign_in_providers_api.rs
 @@ -272,6 +272,9 @@ struct Fixture {
@@ -2143,7 +2122,7 @@ index e7a00477..ced5dd51 100644
          let identity = Arc::new(IdentityRepository::new((*database).clone()));
          let now = TimestampMillis::now();
          identity
-@@ -483,6 +486,218 @@ fn web_handoff(location: &str) -> String {
+@@ -517,6 +520,218 @@ fn web_handoff(location: &str) -> String {
          .into_owned()
  }
  
@@ -2363,7 +2342,7 @@ index e7a00477..ced5dd51 100644
  async fn admin_saves_providers_with_an_encrypted_secret_that_an_empty_save_keeps() {
      let fixture = Fixture::new().await;
 diff --git a/apps/server/tests/tasks_api.rs b/apps/server/tests/tasks_api.rs
-index 3292d796..5e51eb09 100644
+index 0bf5dde5..f315da84 100644
 --- a/apps/server/tests/tasks_api.rs
 +++ b/apps/server/tests/tasks_api.rs
 @@ -30,6 +30,9 @@ struct Fixture {
@@ -2512,10 +2491,10 @@ index 65a42333..9b0aff02 100644
          let now = TimestampMillis::now();
          identity
 diff --git a/crates/platform/src/config.rs b/crates/platform/src/config.rs
-index 80b9962b..304dca75 100644
+index 574fc85a..d6aa9737 100644
 --- a/crates/platform/src/config.rs
 +++ b/crates/platform/src/config.rs
-@@ -18,6 +18,7 @@ pub use instance::{
+@@ -19,6 +19,7 @@ pub use instance::{
  
  const MAX_SECRET_FILE_BYTES: u64 = 64 * 1024;
  const HTTP_PORT_ENV: &str = "ORBIT_PORT";
@@ -2523,7 +2502,7 @@ index 80b9962b..304dca75 100644
  const HTTP_BIND_ENV: &str = "ORBIT_BIND";
  const HTTP_PUBLIC_ORIGIN_ENV: &str = "ORBIT_PUBLIC_ORIGIN";
  const HTTP_TRUSTED_PROXIES_ENV: &str = "ORBIT_TRUSTED_PROXIES";
-@@ -77,6 +78,7 @@ const IGNORED_ENV_PREFIXES: [&str; 2] = ["ORBIT_DEV_", "ORBIT_TEST_"];
+@@ -85,6 +86,7 @@ const IGNORED_ENV_PREFIXES: [&str; 2] = ["ORBIT_DEV_", "ORBIT_TEST_"];
  
  #[derive(Clone, Debug, Default, Eq, PartialEq)]
  pub struct Config {
@@ -2531,7 +2510,7 @@ index 80b9962b..304dca75 100644
      pub environment: EnvironmentMode,
      pub http: HttpConfig,
      pub data: DataConfig,
-@@ -1146,6 +1148,13 @@ fn apply_environment(
+@@ -1183,6 +1185,13 @@ fn apply_environment(
      for (key, value) in environment {
          if key == ENVIRONMENT_ENV {
              config.environment = parse_environment(key, value)?;
@@ -2545,7 +2524,7 @@ index 80b9962b..304dca75 100644
          } else if key == HTTP_PORT_ENV {
              config.http.port = value.parse().map_err(|_| ConfigError::InvalidEnvironment {
                  key: key.clone(),
-@@ -1471,6 +1480,25 @@ mod tests {
+@@ -1533,6 +1542,25 @@ mod tests {
          assert!(error.to_string().contains("torbit.env:2"));
      }
  
@@ -2847,186 +2826,35 @@ index 00000000..6b5c7165
 +    }
 +}
 diff --git a/crates/platform/src/http/mod.rs b/crates/platform/src/http/mod.rs
-index 77b39801..a47402e8 100644
+index a5fa3bbd..5ea9311c 100644
 --- a/crates/platform/src/http/mod.rs
 +++ b/crates/platform/src/http/mod.rs
-@@ -17,7 +17,7 @@ use axum::response::Response as AxumResponse;
- use tower::{Layer, Service};
- use tracing::Instrument;
- 
--use crate::{Database, Problem, RateLimitConfig};
-+use crate::{Database, GitHubHost, Problem, RateLimitConfig};
- use rate_limit::RateLimiter;
- 
- pub use limits::{HttpLimits, LargeUpload};
-@@ -37,6 +37,7 @@ pub struct HttpPlatformLayer {
-     limits: HttpLimits,
-     contract_id: Option<String>,
-     csp_script_hash: Option<String>,
-+    csp_github_host: GitHubHost,
-     rate_limiter: RateLimiter,
-     secure_transport_required: bool,
- }
-@@ -49,6 +50,7 @@ impl HttpPlatformLayer {
-             limits: HttpLimits::default(),
-             contract_id: None,
-             csp_script_hash: None,
-+            csp_github_host: GitHubHost::default(),
-             rate_limiter: RateLimiter::default(),
-             secure_transport_required: false,
-         }
-@@ -72,6 +74,13 @@ impl HttpPlatformLayer {
+@@ -80,6 +80,12 @@ impl HttpPlatformLayer {
          self
      }
  
-+    /// Allows GitHub App registration forms to submit to this validated GitHub host.
 +    #[must_use]
-+    pub fn with_csp_github_host(mut self, host: GitHubHost) -> Self {
-+        self.csp_github_host = host;
++    pub fn with_github_host(mut self, host: GitHubHost) -> Self {
++        self.csp.github_host = host;
 +        self
 +    }
 +
      #[must_use]
      pub fn with_rate_limits(mut self, config: RateLimitConfig) -> Self {
          self.rate_limiter = self.rate_limiter.with_config(config);
-@@ -110,6 +119,7 @@ impl<S> Layer<S> for HttpPlatformLayer {
-             limits: self.limits,
-             contract_id: self.contract_id.clone(),
-             csp_script_hash: self.csp_script_hash.clone(),
-+            csp_github_host: self.csp_github_host.clone(),
-             rate_limiter: self.rate_limiter.clone(),
-             secure_transport_required: self.secure_transport_required,
-             readiness: InnerReadiness::Checking,
-@@ -131,6 +141,7 @@ pub struct HttpPlatformService<S> {
-     limits: HttpLimits,
-     contract_id: Option<String>,
-     csp_script_hash: Option<String>,
-+    csp_github_host: GitHubHost,
-     rate_limiter: RateLimiter,
-     secure_transport_required: bool,
-     readiness: InnerReadiness,
-@@ -144,6 +155,7 @@ impl<S: Clone> Clone for HttpPlatformService<S> {
-             limits: self.limits,
-             contract_id: self.contract_id.clone(),
-             csp_script_hash: self.csp_script_hash.clone(),
-+            csp_github_host: self.csp_github_host.clone(),
-             rate_limiter: self.rate_limiter.clone(),
-             secure_transport_required: self.secure_transport_required,
-             readiness: InnerReadiness::Checking,
-@@ -186,6 +198,7 @@ where
-         let limits = self.limits;
-         let contract_id = self.contract_id.clone();
-         let csp_script_hash = self.csp_script_hash.clone();
-+        let csp_github_host = self.csp_github_host.clone();
-         let rate_limiter = self.rate_limiter.clone();
-         let secure_transport_required = self.secure_transport_required;
- 
-@@ -211,6 +224,7 @@ where
-                         &request_id,
-                         false,
-                         csp_script_hash.as_deref(),
-+                        &csp_github_host,
-                     ));
-                 }
-             };
-@@ -228,6 +242,7 @@ where
-                     &request_id,
-                     false,
-                     csp_script_hash.as_deref(),
-+                    &csp_github_host,
-                 ));
-             }
- 
-@@ -244,6 +259,7 @@ where
-                     &request_id,
-                     transport.is_secure(),
-                     csp_script_hash.as_deref(),
-+                    &csp_github_host,
-                 ));
-             }
- 
-@@ -265,6 +281,7 @@ where
-                     &request_id,
-                     transport.is_secure(),
-                     csp_script_hash.as_deref(),
-+                    &csp_github_host,
-                 ));
-             }
- 
-@@ -296,6 +313,7 @@ where
-                         &request_id,
-                         transport.is_secure(),
-                         csp_script_hash.as_deref(),
-+                        &csp_github_host,
-                     ));
-                 }
-             };
-@@ -306,6 +324,7 @@ where
-                     &request_id,
-                     transport.is_secure(),
-                     csp_script_hash.as_deref(),
-+                    &csp_github_host,
-                 ));
-             }
- 
-@@ -320,6 +339,7 @@ where
-                     &request_id,
-                     transport.is_secure(),
-                     csp_script_hash.as_deref(),
-+                    &csp_github_host,
-                 ));
-             }
- 
-@@ -375,6 +395,7 @@ where
-                             &request_id,
-                             transport.is_secure(),
-                             csp_script_hash.as_deref(),
-+                            &csp_github_host,
-                         ));
-                     }
-                 },
-@@ -395,6 +416,7 @@ where
-                         &request_id,
-                         transport.is_secure(),
-                         csp_script_hash.as_deref(),
-+                        &csp_github_host,
-                     ));
-                 }
-             };
-@@ -441,6 +463,7 @@ where
-                 &request_id,
-                 transport.is_secure(),
-                 csp_script_hash.as_deref(),
-+                &csp_github_host,
-             ))
-         })
-     }
-@@ -504,13 +527,19 @@ fn finish_response(
-     request_id: &RequestId,
-     secure: bool,
-     csp_script_hash: Option<&str>,
-+    csp_github_host: &GitHubHost,
- ) -> AxumResponse {
-     let request_id = HeaderValue::from_str(request_id.as_str())
-         .expect("validated request IDs are valid header values");
-     response
-         .headers_mut()
-         .insert(HeaderName::from_static("x-request-id"), request_id);
--    add_security_headers(response.headers_mut(), secure, csp_script_hash);
-+    add_security_headers(
-+        response.headers_mut(),
-+        secure,
-+        csp_script_hash,
-+        csp_github_host,
-+    );
-     response
- }
- 
 diff --git a/crates/platform/src/http/security.rs b/crates/platform/src/http/security.rs
-index c271995b..28f5b62d 100644
+index fea0c073..6e094faf 100644
 --- a/crates/platform/src/http/security.rs
 +++ b/crates/platform/src/http/security.rs
-@@ -9,6 +9,7 @@ use axum::http::{HeaderMap, Method, Uri};
+@@ -2,13 +2,14 @@ use std::collections::BTreeSet;
+ use std::net::{IpAddr, Ipv4Addr};
+ 
+ use axum::http::header::{
+-    CONTENT_SECURITY_POLICY, HeaderName, HeaderValue, REFERRER_POLICY, X_CONTENT_TYPE_OPTIONS,
++    HeaderName, HeaderValue, CONTENT_SECURITY_POLICY, REFERRER_POLICY, X_CONTENT_TYPE_OPTIONS,
+     X_FRAME_OPTIONS,
+ };
+ use axum::http::{HeaderMap, Method, Uri};
  use ipnet::IpNet;
  
  use super::RequestId;
@@ -3034,56 +2862,87 @@ index c271995b..28f5b62d 100644
  
  const X_FORWARDED_FOR: &str = "x-forwarded-for";
  const X_FORWARDED_PROTO: &str = "x-forwarded-proto";
-@@ -284,6 +285,7 @@ pub(crate) fn add_security_headers(
-     headers: &mut HeaderMap,
-     secure: bool,
-     csp_script_hash: Option<&str>,
-+    github_host: &GitHubHost,
- ) {
-     let script_source = csp_script_hash
-         .map(|hash| format!("script-src 'self' '{hash}'; "))
-@@ -292,8 +294,9 @@ pub(crate) fn add_security_headers(
-     // plugin creates and then fills through the CSSOM (`insertRule`), which CSP does not restrict.
-     // `frame-src` `blob:` is the PDF preview (the file URL itself cannot be framed). Vimeo joins YouTube.
+@@ -306,6 +307,7 @@ fn forwarded_transport(headers: &HeaderMap) -> Result<Option<RequestTransport>,
+ pub(crate) struct CspSources {
+     pub(crate) script_hash: Option<String>,
+     pub(crate) frame_sources: Vec<String>,
++    pub(crate) github_host: crate::GitHubHost,
+ }
+ 
+ /// Most bytes that custom page origins ([`crate::CspFrameSources`]) add to `frame-src`. A workspace admin chooses
+@@ -333,7 +335,10 @@ pub(crate) fn add_security_headers(
+         .map(|origin| format!(" {origin}"))
+         .collect();
+     let mut custom_bytes = 0;
+-    for origin in custom.iter().filter_map(|origin| crate::frame_origin(origin)) {
++    for origin in custom
++        .iter()
++        .filter_map(|origin| crate::frame_origin(origin))
++    {
+         custom_bytes += origin.len() + 1;
+         if custom_bytes > MAX_CUSTOM_FRAME_SOURCE_BYTES {
+             break;
+@@ -342,8 +347,9 @@ pub(crate) fn add_security_headers(
+         frame_source.push_str(&origin);
+     }
      // `media-src` `https:` lets a document play an audio or video file the page links to.
-+    let github_origin = github_host.web_origin();
++    let github_origin = csp.github_host.web_origin();
      let policy = format!(
--        "default-src 'self'; {script_source}style-src 'self' 'sha256-47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU='; style-src-attr 'unsafe-inline'; img-src 'self' data: blob: https:; frame-src blob: https://www.youtube-nocookie.com https://player.vimeo.com; media-src 'self' https:; frame-ancestors 'none'; object-src 'none'; base-uri 'none'; form-action 'self' https://github.com"
-+        "default-src 'self'; {script_source}style-src 'self' 'sha256-47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU='; style-src-attr 'unsafe-inline'; img-src 'self' data: blob: https:; frame-src blob: https://www.youtube-nocookie.com https://player.vimeo.com; media-src 'self' https:; frame-ancestors 'none'; object-src 'none'; base-uri 'none'; form-action 'self' {github_origin}"
+-        "default-src 'self'; {script_source}style-src 'self' 'sha256-47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU='; style-src-attr 'unsafe-inline'; img-src 'self' data: blob: https:; frame-src 'self'{frame_source} blob: https://www.youtube-nocookie.com https://player.vimeo.com; media-src 'self' https:; frame-ancestors 'none'; object-src 'none'; base-uri 'none'; form-action 'self' https://github.com"
++        "default-src 'self'; {script_source}style-src 'self' 'sha256-47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU='; style-src-attr 'unsafe-inline'; img-src 'self' data: blob: https:; frame-src 'self'{frame_source} blob: https://www.youtube-nocookie.com https://player.vimeo.com; media-src 'self' https:; frame-ancestors 'none'; object-src 'none'; base-uri 'none'; form-action 'self' {github_origin}"
      );
      // A handler that sets its own policy keeps it (the sandboxed mail view document).
      let handler_policy = headers.contains_key(CONTENT_SECURITY_POLICY);
-@@ -361,7 +364,7 @@ mod tests {
+@@ -406,7 +412,7 @@ mod tests {
+     use axum::http::header::{AUTHORIZATION, COOKIE, ORIGIN, UPGRADE};
+     use axum::http::{HeaderMap, Method, Uri};
+ 
+-    use super::{CspSources, OriginPolicy, add_security_headers, bearer_token};
++    use super::{add_security_headers, bearer_token, CspSources, OriginPolicy};
+ 
      #[test]
      fn responses_refuse_framing_and_isolate_the_opener() {
-         let mut headers = HeaderMap::new();
--        add_security_headers(&mut headers, true, None);
-+        add_security_headers(&mut headers, true, None, &crate::GitHubHost::default());
-         assert_eq!(headers["x-frame-options"], "DENY");
-         assert_eq!(headers["cross-origin-opener-policy"], "same-origin");
+@@ -432,8 +438,16 @@ mod tests {
+ 
+     #[test]
+     fn mail_webhooks_without_origin_are_allowed() {
+-        assert!(permits(Method::POST, "/api/v1/mail/inbound/postshiba/x", &[]));
+-        assert!(permits(Method::POST, "/api/v1/mail/events/postshiba/x", &[]));
++        assert!(permits(
++            Method::POST,
++            "/api/v1/mail/inbound/postshiba/x",
++            &[]
++        ));
++        assert!(permits(
++            Method::POST,
++            "/api/v1/mail/events/postshiba/x",
++            &[]
++        ));
      }
+ 
+     #[test]
 diff --git a/crates/platform/src/lib.rs b/crates/platform/src/lib.rs
-index 02bea49f..a9954b73 100644
+index d7a38e30..db90d861 100644
 --- a/crates/platform/src/lib.rs
 +++ b/crates/platform/src/lib.rs
-@@ -5,6 +5,7 @@ mod backup;
- mod config;
+@@ -6,6 +6,7 @@ mod config;
  mod db;
  mod files;
+ mod frame_origins;
 +mod github;
  mod health;
  mod http;
  mod id;
-@@ -52,6 +53,7 @@ pub use files::{
-     StoredObject, TieredBlobStore, UploadError, UploadFinalization, UploadLimitError, UploadLimits,
-     UploadService, WORKSPACE_STORAGE_USED, WorkspaceBucket, shrink_image,
+@@ -54,6 +55,7 @@ pub use files::{
+     WorkspaceBucket, shrink_image, sigv4_authorization,
  };
+ pub use frame_origins::{CspFrameSources, FramePolicy, frame_origin, frame_origin_list};
 +pub use github::{GitHubHost, GitHubHostKind, InvalidGitHubHost};
  pub use health::{HealthCheck, HealthCheckResult, HealthRegistry, ReadinessReport};
  pub use http::{
      ClientIp, ErrorCause, HttpLimits, HttpPlatformLayer, LargeUpload, OriginPolicy, RequestId,
 diff --git a/crates/platform/tests/database.rs b/crates/platform/tests/database.rs
-index cf40fffe..8ef4e9fa 100644
+index f5461efe..7e690d9e 100644
 --- a/crates/platform/tests/database.rs
 +++ b/crates/platform/tests/database.rs
 @@ -5,6 +5,7 @@ use orbit_platform::{
@@ -3095,11 +2954,11 @@ index cf40fffe..8ef4e9fa 100644
  static PROCESS_OWNERSHIP_TEST_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
  
 diff --git a/crates/platform/tests/http_security.rs b/crates/platform/tests/http_security.rs
-index 192460ff..04a9c4e7 100644
+index 351e1ba4..d4cd3127 100644
 --- a/crates/platform/tests/http_security.rs
 +++ b/crates/platform/tests/http_security.rs
-@@ -845,6 +845,30 @@ async fn csp_allows_only_the_verified_bootstrap_hash_and_local_image_variants()
-     );
+@@ -904,6 +904,30 @@ async fn csp_frames_the_mail_content_origin_and_the_document_custom_page_origins
+     assert!(!many.contains("page-070"), "{many}");
  }
  
 +#[tokio::test]
@@ -3130,7 +2989,7 @@ index 192460ff..04a9c4e7 100644
  async fn production_boundary_rejects_requests_without_verified_https_transport() {
      let app = Router::new()
 diff --git a/deploy/.env.example b/deploy/.env.example
-index 1ba5ce9b..fe152bb9 100644
+index 1a111b5c..a89bcd31 100644
 --- a/deploy/.env.example
 +++ b/deploy/.env.example
 @@ -2,5 +2,7 @@ ORBIT_DOMAIN=orbit.example.com
@@ -3139,8 +2998,8 @@ index 1ba5ce9b..fe152bb9 100644
  ORBIT_APP_KEY=
 +# Optional GitHub web origin (default: https://github.com). See docs/github.md before changing it.
 +# ORBIT_GITHUB_URL=https://github.example.com
- # To deploy a published release, set this and use `up -d --no-build`:
- # ORBIT_IMAGE=ghcr.io/OWNER/REPOSITORY:v0.1.0
+ # To deploy a published release instead of building from source, set this and use `up -d --no-build` (tags: latest, a minor such as 0.4, or an exact version):
+ # ORBIT_IMAGE=ghcr.io/coollabsio/orbit:latest
 diff --git a/deploy/README.md b/deploy/README.md
 index 59c98556..ccedae72 100644
 --- a/deploy/README.md
@@ -3155,7 +3014,7 @@ index 59c98556..ccedae72 100644
  
  On first startup, retrieve the one-time setup URL locally:
 diff --git a/deploy/compose.yaml b/deploy/compose.yaml
-index cdef7da7..55ddd7e5 100644
+index 463e2db3..9980f595 100644
 --- a/deploy/compose.yaml
 +++ b/deploy/compose.yaml
 @@ -15,6 +15,7 @@ services:
@@ -3163,9 +3022,9 @@ index cdef7da7..55ddd7e5 100644
        ORBIT_TRUSTED_PROXIES: 127.0.0.1/32,172.30.0.2/32
        ORBIT_APP_KEY: ${ORBIT_APP_KEY:?Set ORBIT_APP_KEY in deploy/.env}
 +      ORBIT_GITHUB_URL: ${ORBIT_GITHUB_URL:-https://github.com}
-       # Mail (see docs/operations.md#mail). Uncomment these lines, the mail port and the certificate volume.
+       # Mail (see docs/operations.md#mail). Uncomment these lines and the mail port. Get the certificate in
+       # Admin → Mail, or set the certificate files and their volume.
        # ORBIT_MAIL_ENABLED: 'true'
-       # ORBIT_MAIL_HOSTNAME: mx.example.com
 diff --git a/docs/github.md b/docs/github.md
 index 2b5b8505..05654cf6 100644
 --- a/docs/github.md
@@ -3208,10 +3067,10 @@ index 2b5b8505..05654cf6 100644
  4. Open **Tasks → Project settings → GitHub** and refresh after installation. Select a repository and enter a GitHub label, then save. Create the same label in GitHub. You can connect more projects to the same repository if each project uses a different label. A project has one repository connection.
  5. Add that label to an issue or pull request. Orbit creates one task in the selected project. Later GitHub edits update its title and body; close and reopen events update its status. A merged pull request completes its task. A pull request closed without a merge cancels its task. Reopening it moves the task to unstarted. Removing the label pauses updates, keeps the task, and shows a **GitHub sync paused** badge. Adding the label again resumes updates on the same task. Do not put two configured project labels on one issue or pull request.
 diff --git a/docs/operations.md b/docs/operations.md
-index 48c75c72..99209e52 100644
+index da9e85dc..554674d2 100644
 --- a/docs/operations.md
 +++ b/docs/operations.md
-@@ -31,6 +31,7 @@ Orbit reads its configuration only from environment variables that start with `O
+@@ -32,6 +32,7 @@ Orbit reads its configuration only from environment variables that start with `O
  | `ORBIT_MAIL_*` | mail off | The SMTP listener that receives mail. See [Mail](#mail). |
  | `ORBIT_APP_KEY` | none | **Required.** The key for saved secrets: base64 of 32 random bytes. |
  | `ORBIT_APP_KEY_FILE` | none | The path of a file that contains the app key, instead of `ORBIT_APP_KEY`. Do not set both. |
@@ -3219,7 +3078,7 @@ index 48c75c72..99209e52 100644
  | `ORBIT_CLOUD` | `false` | `true` turns on Stripe billing for Orbit Cloud and requires the three Stripe variables below. See [Billing (Orbit Cloud)](#billing-orbit-cloud). |
  | `ORBIT_STRIPE_SECRET_KEY` | none | The Stripe secret key (`sk_live_…`, or `sk_test_…` for test mode). Only with `ORBIT_CLOUD=true`. |
  | `ORBIT_STRIPE_SECRET_KEY_FILE` | none | The path of a file that contains the Stripe secret key, instead of `ORBIT_STRIPE_SECRET_KEY`. Do not set both. |
-@@ -224,7 +225,7 @@ To create the Google client:
+@@ -277,7 +278,7 @@ To create the Google client:
  
  To create the GitHub client:
  
@@ -3228,7 +3087,7 @@ index 48c75c72..99209e52 100644
  2. Set **Homepage URL** to the public origin. Set **Authorization callback URL** to the GitHub callback URL.
  3. Register the app. Generate a client secret.
  4. Copy the client ID and the client secret.
-@@ -281,7 +282,7 @@ A request, a live socket or a co-editing socket can go to any server; sticky ses
+@@ -358,7 +359,7 @@ A request, a live socket or a co-editing socket can go to any server; sticky ses
  ### Deployment
  
  - **Postgres:** one database with failover (a managed service, or Patroni). Connect directly or through a pooler in session mode: Orbit uses advisory locks and `LISTEN`/`NOTIFY`, which a pooler in transaction mode (PgBouncer `pool_mode = transaction`) breaks. Give each server its share of the Postgres `max_connections`. Set the pool size with `ORBIT_DATABASE_MAX_CONNECTIONS` (default 20). Each server uses up to two times this value, plus one connection for the ownership lock. The cluster listener uses a connection from a pool. A write waits at most 30 seconds for another write to finish. Then it fails, and a background task tries again on its next round.
@@ -3237,3 +3096,6 @@ index 48c75c72..99209e52 100644
  - **Storage:** save a bucket in **Admin → Storage** and turn on attachments and backups in S3 before the second server starts. The local disk of a server then holds only temporary files (upload staging, backup downloads), so it can be an ephemeral volume. While other servers run, Orbit refuses to move attachments back to local disks (409 `storage_shared`), and a server that hears other servers while attachments are local logs a warning.
  - **Load balancer:** check `/health/ready` and remove a server on 503. Keep WebSockets open for a long time (idle timeout of 1 hour or more) for `/api/v1/workspaces/{id}/events`, the live socket (`/api/v1/workspaces/{id}/live`) and the co-editing socket of a page.
  - **Stopping a server:** set `ORBIT_SHUTDOWN_DELAY_SECONDS` (0 to 300, default 0) to a little more than the load balancer's health check interval. After SIGTERM, `/health/ready` reports 503 (`accepting`) at once and the server still serves for that long, then drains for up to 30 s. Give the orchestrator a stop timeout of at least the delay plus 30 s.
+-- 
+2.56.1.windows.1
+

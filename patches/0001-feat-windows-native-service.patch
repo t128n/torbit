@@ -1,27 +1,27 @@
-From 295b38f893a990d3d48592c5b4121e92a36a8928 Mon Sep 17 00:00:00 2001
+From 71844680f245b18df93c394849d78b261d745ce7 Mon Sep 17 00:00:00 2001
 From: Torben Haack <t128n@ipv4.8shield.net>
 Date: Wed, 11 Nov 2026 19:21:12 +0100
-Subject: [PATCH 1/7] feat(windows): add native Windows Service support
+Subject: [PATCH] feat(windows): add native Windows Service support
 
 Adds 'orbit service install' and 'orbit service uninstall' with --name and --env-file, an SCM control handler wired to the existing graceful-shutdown token, and ORBIT_LOG_FILE for services without a console. Fixes Windows backup restore renames with FILE_SHARE_DELETE and retries on transient sharing violations.
 ---
  Cargo.lock                           |  12 +
  apps/server/Cargo.toml               |   3 +
- apps/server/src/cli.rs               |  46 +++
- apps/server/src/main.rs              |  30 +-
- apps/server/src/windows_service.rs   | 414 +++++++++++++++++++++++++++
+ apps/server/src/cli.rs               |  69 ++++-
+ apps/server/src/lib.rs               |   2 +
+ apps/server/src/windows_service.rs   | 421 +++++++++++++++++++++++++++
  crates/platform/src/backup.rs        |  73 ++++-
  crates/platform/src/config.rs        | 136 +++++++++
  crates/platform/src/db/write_lock.rs |   4 +-
  crates/platform/src/observability.rs |  41 ++-
- 9 files changed, 738 insertions(+), 21 deletions(-)
+ 9 files changed, 740 insertions(+), 21 deletions(-)
  create mode 100644 apps/server/src/windows_service.rs
 
 diff --git a/Cargo.lock b/Cargo.lock
-index d45039b0..633065fd 100644
+index a2931226..ead33136 100644
 --- a/Cargo.lock
 +++ b/Cargo.lock
-@@ -2948,6 +2948,7 @@ dependencies = [
+@@ -2977,6 +2977,7 @@ dependencies = [
   "url",
   "utoipa",
   "webauthn-rs",
@@ -29,7 +29,7 @@ index d45039b0..633065fd 100644
   "yrs",
   "zip",
   "zstd",
-@@ -5539,6 +5540,17 @@ dependencies = [
+@@ -5570,6 +5571,17 @@ dependencies = [
   "windows-link",
  ]
  
@@ -48,10 +48,10 @@ index d45039b0..633065fd 100644
  name = "windows-strings"
  version = "0.5.1"
 diff --git a/apps/server/Cargo.toml b/apps/server/Cargo.toml
-index 9cc04c3d..7a5d7249 100644
+index 85b3fe71..6df339c3 100644
 --- a/apps/server/Cargo.toml
 +++ b/apps/server/Cargo.toml
-@@ -69,3 +69,6 @@ sqlx = { version = "0.9", default-features = false, features = ["postgres"] }
+@@ -79,3 +79,6 @@ sqlx = { version = "0.9", default-features = false, features = ["postgres"] }
  tempfile = "3"
  zstd = "0.14"
  tokio-tungstenite = "0.29"
@@ -59,10 +59,10 @@ index 9cc04c3d..7a5d7249 100644
 +[target."cfg(windows)".dependencies]
 +windows-service = "0.8.1"
 diff --git a/apps/server/src/cli.rs b/apps/server/src/cli.rs
-index 6f87e09c..06469efc 100644
+index 855a0c1e..64bed87c 100644
 --- a/apps/server/src/cli.rs
 +++ b/apps/server/src/cli.rs
-@@ -90,6 +90,34 @@ pub enum Command {
+@@ -94,6 +94,34 @@ pub enum Command {
          #[command(subcommand)]
          command: SetupTokenCommand,
      },
@@ -97,7 +97,48 @@ index 6f87e09c..06469efc 100644
  }
  
  #[derive(Debug, Subcommand)]
-@@ -197,6 +225,20 @@ pub async fn run(cli: Cli, env: BTreeMap<String, String>) -> Result<String, CliE
+@@ -185,6 +213,13 @@ pub enum CliError {
+ 
+ /// The `orbit` process: parses the arguments and runs the command on its own Tokio runtime.
+ pub fn main(frontend: Frontend) -> ExitCode {
++    #[cfg(windows)]
++    {
++        let args: Vec<_> = std::env::args_os().skip(1).collect();
++        if crate::windows_service::is_dispatch_invocation(&args) {
++            return crate::windows_service::dispatch(&args, frontend);
++        }
++    }
+     run_with_bounded_runtime(run_process(frontend))
+ }
+ 
+@@ -204,13 +239,23 @@ where
+ }
+ 
+ async fn run_process(frontend: Frontend) -> ExitCode {
+-    let format = if std::env::var("ORBIT_ENV").as_deref() == Ok("development") {
++    let environment = match orbit_platform::Config::environment_with_file(None) {
++        Ok(environment) => environment,
++        Err(error) => {
++            eprintln!("reading the Orbit environment: {error}");
++            return ExitCode::FAILURE;
++        }
++    };
++    let format = if environment.get("ORBIT_ENV").map(String::as_str) == Some("development") {
+         orbit_platform::TracingFormat::Compact
+     } else {
+         orbit_platform::TracingFormat::Json
+     };
+-    let _ = orbit_platform::init_tracing(format);
+-    match run(Cli::parse(), std::env::vars().collect(), frontend).await {
++    let log_file = environment
++        .get("ORBIT_LOG_FILE")
++        .map(std::path::PathBuf::from);
++    let _ = orbit_platform::init_tracing(format, log_file.as_deref());
++    match run(Cli::parse(), environment, frontend).await {
+         Ok(output) => {
+             if !output.is_empty() {
+                 println!("{output}");
+@@ -268,6 +313,20 @@ pub async fn run(
          Command::Root { command } => root(config()?, command).await,
          Command::Openapi { output } => write_openapi(output),
          Command::SetupToken { command } => setup_token(config()?, command).await,
@@ -118,9 +159,9 @@ index 6f87e09c..06469efc 100644
      }
  }
  
-@@ -1413,6 +1455,10 @@ pub fn redacted_config(config: &Config) -> String {
-         None => lines.push("# ORBIT_METRICS_LISTEN is not set: metrics are disabled".to_owned()),
+@@ -1526,6 +1585,10 @@ pub fn redacted_config(config: &Config) -> String {
      }
+     lines.push(format!("ORBIT_UPDATE_CHECK={}", !config.no_update_check));
      lines.extend(redacted_mail_config(&config.mail));
 +    match &config.log_file {
 +        Some(path) => lines.push(format!("ORBIT_LOG_FILE={}", path.display())),
@@ -129,69 +170,25 @@ index 6f87e09c..06469efc 100644
      if config.app_key.is_some() {
          lines.push("ORBIT_APP_KEY=[REDACTED]".to_owned());
      }
-diff --git a/apps/server/src/main.rs b/apps/server/src/main.rs
-index 7a905304..9f9461f9 100644
---- a/apps/server/src/main.rs
-+++ b/apps/server/src/main.rs
-@@ -1,4 +1,6 @@
- mod cli;
+diff --git a/apps/server/src/lib.rs b/apps/server/src/lib.rs
+index ea904b31..9f464b60 100644
+--- a/apps/server/src/lib.rs
++++ b/apps/server/src/lib.rs
+@@ -9,6 +9,8 @@ pub mod backup_item_routes;
+ pub mod billing;
+ pub mod chat_routes;
+ pub mod cli;
 +#[cfg(windows)]
-+mod windows_service;
- 
- use std::future::Future;
- use std::process::ExitCode;
-@@ -7,6 +9,18 @@ use std::time::Duration;
- use clap::Parser;
- 
- fn main() -> ExitCode {
-+    // The Service Control Manager starts Orbit with `__service-run` plus the service name and
-+    // optional env file (set at `orbit service install` time). It must dispatch on a plain
-+    // thread, before Tokio or clap exist: `windows_service::dispatch` blocks this thread for the
-+    // life of the service and builds its own Tokio runtime once the Service Control Manager
-+    // hands control back to us.
-+    #[cfg(windows)]
-+    {
-+        let args: Vec<_> = std::env::args_os().skip(1).collect();
-+        if windows_service::is_dispatch_invocation(&args) {
-+            return windows_service::dispatch(&args);
-+        }
-+    }
-     run_with_bounded_runtime(run())
- }
- 
-@@ -26,13 +40,23 @@ where
- }
- 
- async fn run() -> ExitCode {
--    let format = if std::env::var("ORBIT_ENV").as_deref() == Ok("development") {
-+    let environment = match orbit_platform::Config::environment_with_file(None) {
-+        Ok(environment) => environment,
-+        Err(error) => {
-+            eprintln!("reading the Orbit environment: {error}");
-+            return ExitCode::FAILURE;
-+        }
-+    };
-+    let format = if environment.get("ORBIT_ENV").map(String::as_str) == Some("development") {
-         orbit_platform::TracingFormat::Compact
-     } else {
-         orbit_platform::TracingFormat::Json
-     };
--    let _ = orbit_platform::init_tracing(format);
--    match cli::run(cli::Cli::parse(), std::env::vars().collect()).await {
-+    let log_file = environment
-+        .get("ORBIT_LOG_FILE")
-+        .map(std::path::PathBuf::from);
-+    let _ = orbit_platform::init_tracing(format, log_file.as_deref());
-+    match cli::run(cli::Cli::parse(), environment).await {
-         Ok(output) => {
-             if !output.is_empty() {
-                 println!("{output}");
++pub mod windows_service;
+ pub mod cluster;
+ pub mod collab;
+ pub mod database_routes;
 diff --git a/apps/server/src/windows_service.rs b/apps/server/src/windows_service.rs
 new file mode 100644
-index 00000000..9bbb70ab
+index 00000000..c5e82ce6
 --- /dev/null
 +++ b/apps/server/src/windows_service.rs
-@@ -0,0 +1,414 @@
+@@ -0,0 +1,421 @@
 +//! Runs Orbit as a native Windows Service and manages its registration with the Service
 +//! Control Manager (SCM). Compiled only on Windows (`main.rs` gates this module on
 +//! `#[cfg(windows)]`), so every item here can assume a real SCM is available.
@@ -411,11 +408,14 @@ index 00000000..9bbb70ab
 +    ))
 +}
 +
++static FRONTEND_CELL: std::sync::OnceLock<crate::cli::Frontend> = std::sync::OnceLock::new();
++
 +/// Blocks this thread for the life of the service, dispatching Service Control Manager events
 +/// to [`service_main`]. Returns only once the service has stopped. An `Err` here means Orbit
 +/// was not actually started by the Service Control Manager (for example, `orbit __service-run`
 +/// typed directly at a prompt).
-+pub fn dispatch(arguments: &[OsString]) -> ExitCode {
++pub fn dispatch(arguments: &[OsString], frontend: crate::cli::Frontend) -> ExitCode {
++    let _ = FRONTEND_CELL.set(frontend);
 +    let options = ServiceOptions::parse(arguments);
 +    match service_dispatcher::start(&options.name, ffi_service_main) {
 +        Ok(()) => ExitCode::SUCCESS,
@@ -505,6 +505,10 @@ index 00000000..9bbb70ab
 +    shutdown: CancellationToken,
 +    status_handle: &windows_service::service_control_handler::ServiceStatusHandle,
 +) -> Result<(), String> {
++    let frontend = FRONTEND_CELL
++        .get()
++        .copied()
++        .ok_or_else(|| "frontend directory was not initialized".to_string())?;
 +    let runtime = tokio::runtime::Builder::new_multi_thread()
 +        .enable_all()
 +        .build()
@@ -515,7 +519,7 @@ index 00000000..9bbb70ab
 +        config
 +            .validate()
 +            .map_err(|error| format!("invalid configuration: {error}"))?;
-+        let app = App::build(config)
++        let app = App::build(config, frontend)
 +            .await
 +            .map_err(|error| format!("starting Orbit: {error}"))?;
 +        if let Some(url) = app.setup_url() {
@@ -751,19 +755,19 @@ index 90b6b3e2..5b1d39ef 100644
  /// they would push back on reconnect. Every document therefore gets a new epoch (clients with the
  /// old one are told to reset), and so does the generation of not yet opened pages.
 diff --git a/crates/platform/src/config.rs b/crates/platform/src/config.rs
-index 8aff3052..80b9962b 100644
+index 59fdae2e..574fc85a 100644
 --- a/crates/platform/src/config.rs
 +++ b/crates/platform/src/config.rs
-@@ -34,6 +34,8 @@ const JOBS_CONCURRENCY_ENV: &str = "ORBIT_JOBS_CONCURRENCY";
- const UPLOADS_MAX_FILE_BYTES_ENV: &str = "ORBIT_UPLOAD_MAX_FILE_BYTES";
+@@ -36,6 +36,8 @@ const UPLOADS_MAX_FILE_BYTES_ENV: &str = "ORBIT_UPLOAD_MAX_FILE_BYTES";
  const UPLOADS_MAX_REQUEST_BYTES_ENV: &str = "ORBIT_UPLOAD_MAX_REQUEST_BYTES";
  const METRICS_LISTEN_ENV: &str = "ORBIT_METRICS_LISTEN";
+ const UPDATE_CHECK_ENV: &str = "ORBIT_UPDATE_CHECK";
 +const LOG_FILE_ENV: &str = "ORBIT_LOG_FILE";
 +const ENV_FILE_ENV: &str = "ORBIT_ENV_FILE";
  const RATE_LIMITS_ENV_PREFIX: &str = "ORBIT_RATE_LIMIT_";
  const APP_KEY_ENV: &str = "ORBIT_APP_KEY";
  const APP_KEY_FILE_ENV: &str = "ORBIT_APP_KEY_FILE";
-@@ -83,6 +85,9 @@ pub struct Config {
+@@ -91,6 +93,9 @@ pub struct Config {
      pub metrics: MetricsConfig,
      pub rate_limits: RateLimitConfig,
      pub mail: MailConfig,
@@ -773,7 +777,7 @@ index 8aff3052..80b9962b 100644
      /// The key for secrets saved in the database (`ORBIT_APP_KEY`). Required: [`Config::validate`]
      /// refuses a configuration without it.
      pub app_key: Option<AppKey>,
-@@ -895,6 +900,33 @@ impl Config {
+@@ -922,6 +927,33 @@ impl Config {
          Ok(config)
      }
  
@@ -807,7 +811,7 @@ index 8aff3052..80b9962b 100644
      /// Settings that are valid but unsafe on most networks. `orbit serve` logs each one at startup.
      #[must_use]
      pub fn warnings(&self) -> Vec<String> {
-@@ -1041,6 +1073,57 @@ fn is_http_origin(value: &str) -> bool {
+@@ -1077,6 +1109,57 @@ fn is_http_origin(value: &str) -> bool {
      })
  }
  
@@ -865,17 +869,17 @@ index 8aff3052..80b9962b 100644
  fn apply_environment(
      config: &mut Config,
      environment: &BTreeMap<String, String>,
-@@ -1103,6 +1186,8 @@ fn apply_environment(
-             config.uploads.max_request_bytes = parse_environment(key, value)?;
-         } else if key == METRICS_LISTEN_ENV {
+@@ -1142,6 +1225,8 @@ fn apply_environment(
              config.metrics.listen = Some(parse_environment(key, value)?);
+         } else if key == UPDATE_CHECK_ENV {
+             config.no_update_check = !parse_environment::<bool>(key, value)?;
 +        } else if key == LOG_FILE_ENV {
 +            config.log_file = Some(PathBuf::from(value));
          } else if let Some(setting) = key
              .strip_prefix(RATE_LIMITS_ENV_PREFIX)
              .and_then(|name| config.rate_limits.setting_mut(&name.to_ascii_lowercase()))
-@@ -1335,6 +1420,57 @@ mod tests {
-         ));
+@@ -1397,6 +1482,57 @@ mod tests {
+         assert_eq!(fcm.service_account.expose(), "{}");
      }
  
 +    #[test]
@@ -1018,3 +1022,6 @@ index 04c977f6..8bffc7c8 100644
 +    }
 +    OpenOptions::new().create(true).append(true).open(path).ok()
 +}
+-- 
+2.56.1.windows.1
+

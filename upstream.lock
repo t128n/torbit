@@ -1,5 +1,5 @@
 [upstream]
 repository = "https://github.com/coollabsio/orbit.git"
-tag = "v0.4.1"
-commit = "17ed06ae5dcba8056c6fcec1ce4a40b1c978bed3"
-verified = "2026-11-20"
+tag = "v0.5.0"
+commit = "596f7b665caa2175e11b08b385e0e64ac24a4edf"
+verified = "2026-12-02"

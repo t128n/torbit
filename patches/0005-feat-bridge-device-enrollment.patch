@@ -1,7 +1,7 @@
-From 8c31f5156bb62712f6a6370e107a4f0f4ba9240d Mon Sep 17 00:00:00 2001
+From 53d58e0ba19005c53acccebc727e4a3b201db23d Mon Sep 17 00:00:00 2001
 From: Torben <x@x.invalid>
 Date: Sat, 21 Nov 2026 17:18:34 +0100
-Subject: [PATCH 5/7] feat(mail): add Torbit bridge device enrollment
+Subject: [PATCH] feat(mail): add Torbit bridge device enrollment
 
 ---
  apps/server/src/app.rs                |   9 +-
@@ -10,27 +10,27 @@ Subject: [PATCH 5/7] feat(mail): add Torbit bridge device enrollment
  apps/server/src/mail_bridge.rs        | 384 +++++++++++++++++
  apps/server/src/mail_dns.rs           |   4 +
  apps/server/src/mail_routes/bridge.rs | 256 +++++++++++
- apps/server/src/mail_routes/mod.rs    |  28 ++
+ apps/server/src/mail_routes/mod.rs    |  27 ++
  apps/server/src/openapi.rs            |   3 +
  apps/server/tests/mail_bridge.rs      | 598 ++++++++++++++++++++++++++
- apps/server/tests/openapi_contract.rs |   4 +-
+ apps/server/tests/openapi_contract.rs | 316 ++++++--------
  crates/platform/src/config.rs         |   6 +
  crates/platform/tests/config.rs       |   5 +
- 12 files changed, 1301 insertions(+), 3 deletions(-)
+ 12 files changed, 1432 insertions(+), 183 deletions(-)
  create mode 100644 apps/server/src/mail_bridge.rs
  create mode 100644 apps/server/src/mail_routes/bridge.rs
  create mode 100644 apps/server/tests/mail_bridge.rs
 
 diff --git a/apps/server/src/app.rs b/apps/server/src/app.rs
-index 9f967f4a..e9e73002 100644
+index fb843f8a..37338f77 100644
 --- a/apps/server/src/app.rs
 +++ b/apps/server/src/app.rs
-@@ -691,7 +691,14 @@ impl App {
-                     config.mail.content_origin.clone(),
-                 )
+@@ -788,7 +788,14 @@ impl App {
                  .with_health(Arc::clone(&mail_status), mail_dns)
--                .with_inbound_opt(provider_intake),
-+                .with_inbound_opt(provider_intake)
+                 .with_certificates(Arc::clone(&mail_certificates))
+                 .with_inbound_opt(provider_intake)
+-                .with_image_proxy(Arc::clone(&image_proxy)),
++                .with_image_proxy(Arc::clone(&image_proxy))
 +                .with_bridge_opt(
 +                    config
 +                        .mail
@@ -42,13 +42,13 @@ index 9f967f4a..e9e73002 100644
                      Arc::clone(&identity),
                      cookie_mode,
 diff --git a/apps/server/src/cli.rs b/apps/server/src/cli.rs
-index 06469efc..1ff27ff9 100644
+index 64bed87c..219c7df2 100644
 --- a/apps/server/src/cli.rs
 +++ b/apps/server/src/cli.rs
-@@ -1538,6 +1538,12 @@ fn redacted_mail_config(mail: &orbit_platform::MailConfig) -> Vec<String> {
-             mail.dns_resolver.map(|address| address.to_string()),
+@@ -1680,6 +1680,12 @@ fn redacted_mail_config(mail: &orbit_platform::MailConfig) -> Vec<String> {
+                 .as_ref()
+                 .map(|path| path.display().to_string()),
          ),
-         ("ORBIT_MAIL_CONTENT_ORIGIN", mail.content_origin.clone()),
 +        (
 +            "ORBIT_MAIL_BRIDGE_REGISTRY_PATH",
 +            mail.bridge_registry_path
@@ -59,20 +59,20 @@ index 06469efc..1ff27ff9 100644
      lines.extend(
          optional
 diff --git a/apps/server/src/lib.rs b/apps/server/src/lib.rs
-index 96a419bd..c8b1cbac 100644
+index ac43b0ab..619b9320 100644
 --- a/apps/server/src/lib.rs
 +++ b/apps/server/src/lib.rs
-@@ -25,6 +25,7 @@ pub mod linear_import_routes;
+@@ -33,6 +33,7 @@ pub mod linear_import_routes;
  pub mod link_preview;
  pub mod live;
  pub mod mail;
 +pub mod mail_bridge;
+ pub mod mail_certificate;
  pub mod mail_delivery;
  pub mod mail_dns;
- pub mod mail_image_proxy;
 diff --git a/apps/server/src/mail_bridge.rs b/apps/server/src/mail_bridge.rs
 new file mode 100644
-index 00000000..b4737000
+index 00000000..a39dc77b
 --- /dev/null
 +++ b/apps/server/src/mail_bridge.rs
 @@ -0,0 +1,384 @@
@@ -461,10 +461,10 @@ index 00000000..b4737000
 +        .map_err(|error| sqlx::Error::Decode(Box::new(error)))
 +}
 diff --git a/apps/server/src/mail_dns.rs b/apps/server/src/mail_dns.rs
-index 4fd7b07a..3e5d184c 100644
+index fe5c76d4..9dc902fe 100644
 --- a/apps/server/src/mail_dns.rs
 +++ b/apps/server/src/mail_dns.rs
-@@ -827,6 +827,10 @@ impl DnsChecker {
+@@ -1069,6 +1069,10 @@ impl DnsChecker {
          let Some(domain) = self.repository.domain_for_check(domain_id).await? else {
              return Ok(None);
          };
@@ -477,7 +477,7 @@ index 4fd7b07a..3e5d184c 100644
              &domain,
 diff --git a/apps/server/src/mail_routes/bridge.rs b/apps/server/src/mail_routes/bridge.rs
 new file mode 100644
-index 00000000..37711961
+index 00000000..c53f7796
 --- /dev/null
 +++ b/apps/server/src/mail_routes/bridge.rs
 @@ -0,0 +1,256 @@
@@ -738,7 +738,7 @@ index 00000000..37711961
 +    Ok(StatusCode::NO_CONTENT)
 +}
 diff --git a/apps/server/src/mail_routes/mod.rs b/apps/server/src/mail_routes/mod.rs
-index af7868bd..a1f33ee5 100644
+index ad538882..d5230bf9 100644
 --- a/apps/server/src/mail_routes/mod.rs
 +++ b/apps/server/src/mail_routes/mod.rs
 @@ -3,6 +3,7 @@
@@ -746,27 +746,30 @@ index af7868bd..a1f33ee5 100644
  
  pub(crate) mod admin;
 +pub(crate) mod bridge;
+ pub(crate) mod certificate;
+ pub(crate) mod compose;
  pub(crate) mod content;
- pub(crate) mod domains;
- pub(crate) mod inbound;
-@@ -60,6 +61,8 @@ pub struct MailState {
-     pub(crate) dns: Arc<dyn DnsLookup>,
-     /// Mail from providers' webhooks; `None`: the route answers 503.
+@@ -71,6 +72,8 @@ pub struct MailState {
      pub(crate) inbound: Option<Arc<ProviderIntake>>,
+     /// The listener's certificate from Admin → Mail; `None`: its routes answer 404.
+     pub(crate) certificates: Option<Arc<MailCertificates>>,
 +    /// Torbit bridge devices; `None`: the bridge routes answer 404.
 +    pub(crate) bridge: Option<Arc<crate::mail_bridge::BridgeRegistry>>,
  }
  
  impl MailState {
-@@ -82,9 +85,26 @@ impl MailState {
-             listener: Arc::default(),
+@@ -94,6 +97,7 @@ impl MailState {
              dns: Arc::new(HickoryDns::new(None)),
              inbound: None,
+             certificates: None,
 +            bridge: None,
          }
      }
  
-+    #[must_use]
+@@ -103,6 +107,21 @@ impl MailState {
+         self
+     }
+ 
 +    pub(crate) fn with_bridge_opt(
 +        mut self,
 +        registry: Option<Arc<crate::mail_bridge::BridgeRegistry>>,
@@ -785,9 +788,9 @@ index af7868bd..a1f33ee5 100644
      /// Receives mail from providers' webhooks.
      #[must_use]
      pub fn with_inbound(mut self, inbound: Arc<ProviderIntake>) -> Self {
-@@ -166,6 +186,14 @@ pub fn mail_router(state: MailState) -> Router {
-             "/api/v1/mail/inbound/{kind}/{provider_id}/mime",
-             post(inbound::post_inbound),
+@@ -189,6 +208,14 @@ pub fn mail_router(state: MailState) -> Router {
+             "/api/v1/mail/events/{kind}/{route_id}",
+             post(events::post_mail_events),
          )
 +        .route(
 +            "/api/v1/workspaces/{workspace_id}/mail/bridge/devices",
@@ -801,10 +804,10 @@ index af7868bd..a1f33ee5 100644
              "/api/v1/workspaces/{workspace_id}/mail/domains",
              get(domains::list_mail_domains).post(domains::create_mail_domain),
 diff --git a/apps/server/src/openapi.rs b/apps/server/src/openapi.rs
-index fcd50078..c3cd2d94 100644
+index 5f2448a6..fb1253b5 100644
 --- a/apps/server/src/openapi.rs
 +++ b/apps/server/src/openapi.rs
-@@ -427,6 +427,9 @@ pub const CONTRACT_ID: &str = "orbit-api-v1";
+@@ -627,6 +627,9 @@ pub const CONTRACT_ID: &str = "orbit-api-v1";
          crate::chat_routes::stickers::create_chat_sticker,
          crate::chat_routes::stickers::delete_chat_sticker,
          crate::chat_routes::stickers::get_chat_sticker_image,
@@ -816,7 +819,7 @@ index fcd50078..c3cd2d94 100644
          crate::mail_routes::domains::get_mail_domain,
 diff --git a/apps/server/tests/mail_bridge.rs b/apps/server/tests/mail_bridge.rs
 new file mode 100644
-index 00000000..b5648f9e
+index 00000000..205029d3
 --- /dev/null
 +++ b/apps/server/tests/mail_bridge.rs
 @@ -0,0 +1,598 @@
@@ -1419,15 +1422,23 @@ index 00000000..b5648f9e
 +    assert_eq!(suspended_at, None);
 +}
 diff --git a/apps/server/tests/openapi_contract.rs b/apps/server/tests/openapi_contract.rs
-index f4ecee2d..37ecd93e 100644
+index 5be44cec..520bc26b 100644
 --- a/apps/server/tests/openapi_contract.rs
 +++ b/apps/server/tests/openapi_contract.rs
+@@ -1,6 +1,6 @@
+ use std::collections::BTreeSet;
+ 
+-use orbit_server::openapi::{CONTRACT_ID, openapi_json};
++use orbit_server::openapi::{openapi_json, CONTRACT_ID};
+ use serde_json::Value;
+ 
+ fn operation<'a>(document: &'a Value, path: &str, method: &str) -> &'a Value {
 @@ -27,7 +27,7 @@ fn openapi_generation_is_byte_stable_and_covers_public_routes() {
  
      let document: serde_json::Value = serde_json::from_str(&first).unwrap();
      assert_eq!(document["info"]["version"], CONTRACT_ID);
--    assert_eq!(document["paths"].as_object().unwrap().len(), 370);
-+    assert_eq!(document["paths"].as_object().unwrap().len(), 372);
+-    assert_eq!(document["paths"].as_object().unwrap().len(), 553);
++    assert_eq!(document["paths"].as_object().unwrap().len(), 555);
      let operation_count: usize = document["paths"]
          .as_object()
          .unwrap()
@@ -1435,24 +1446,517 @@ index f4ecee2d..37ecd93e 100644
                  .count()
          })
          .sum();
--    assert_eq!(operation_count, 479);
-+    assert_eq!(operation_count, 482);
+-    assert_eq!(operation_count, 739);
++    assert_eq!(operation_count, 742);
      for path in [
          "/api/v1/setup/status",
          "/api/v1/auth/me",
+@@ -126,12 +126,10 @@ fn openapi_generation_is_byte_stable_and_covers_public_routes() {
+         "post",
+     );
+     assert_eq!(discord["security"], serde_json::json!([{"bearerAuth": []}]));
+-    assert!(
+-        discord["responses"]["401"]["description"]
+-            .as_str()
+-            .unwrap()
+-            .contains("invalid_api_token")
+-    );
++    assert!(discord["responses"]["401"]["description"]
++        .as_str()
++        .unwrap()
++        .contains("invalid_api_token"));
+ 
+     let preview = operation(&document, "/api/v1/workspaces/invitations/preview", "post");
+     assert_eq!(preview["operationId"], "preview_invitation");
+@@ -140,12 +138,10 @@ fn openapi_generation_is_byte_stable_and_covers_public_routes() {
+         preview["responses"]["200"]["content"]["application/json"]["schema"]["$ref"],
+         "#/components/schemas/InvitationPreview"
+     );
+-    assert!(
+-        preview["responses"]["404"]["description"]
+-            .as_str()
+-            .unwrap()
+-            .contains("invitation_not_found")
+-    );
++    assert!(preview["responses"]["404"]["description"]
++        .as_str()
++        .unwrap()
++        .contains("invitation_not_found"));
+     assert!(preview["responses"].get("401").is_none());
+ 
+     let tasks = operation(&document, "/api/v1/workspaces/{workspace_id}/tasks", "get");
+@@ -173,15 +169,13 @@ fn openapi_generation_is_byte_stable_and_covers_public_routes() {
+         "delete",
+     );
+     assert_eq!(parameter_names(delete_task, "query"), ["expected_version"]);
+-    assert!(
+-        delete_task["parameters"]
+-            .as_array()
+-            .unwrap()
+-            .iter()
+-            .any(|parameter| {
+-                parameter["name"] == "expected_version" && parameter["required"] == true
+-            })
+-    );
++    assert!(delete_task["parameters"]
++        .as_array()
++        .unwrap()
++        .iter()
++        .any(|parameter| {
++            parameter["name"] == "expected_version" && parameter["required"] == true
++        }));
+ 
+     for (path, method, expected) in [
+         (
+@@ -296,16 +290,14 @@ fn openapi_generation_is_byte_stable_and_covers_public_routes() {
+         "/api/v1/workspaces/{workspace_id}/tasks/{task_id}/attachments",
+         "post",
+     );
+-    assert!(
+-        operation(
+-            &document,
+-            "/api/v1/workspaces/{workspace_id}/tasks/{task_id}/attachments",
+-            "get",
+-        )["responses"]["400"]["description"]
+-            .as_str()
+-            .unwrap()
+-            .contains("invalid_request")
+-    );
++    assert!(operation(
++        &document,
++        "/api/v1/workspaces/{workspace_id}/tasks/{task_id}/attachments",
++        "get",
++    )["responses"]["400"]["description"]
++        .as_str()
++        .unwrap()
++        .contains("invalid_request"));
+     assert_eq!(
+         upload["requestBody"]["content"]["multipart/form-data"]["schema"]["$ref"],
+         "#/components/schemas/AttachmentUploadBody"
+@@ -353,18 +345,18 @@ fn openapi_generation_is_byte_stable_and_covers_public_routes() {
+     );
+ 
+     assert_eq!(
+-        operation(&document, "/api/v1/setup/complete", "post")["responses"]["201"]["content"]["application/json"]
+-            ["schema"]["$ref"],
++        operation(&document, "/api/v1/setup/complete", "post")["responses"]["201"]["content"]
++            ["application/json"]["schema"]["$ref"],
+         "#/components/schemas/SetupResponse"
+     );
+     assert_eq!(
+-        operation(&document, "/api/v1/auth/recovery/request", "post")["responses"]["202"]["content"]
+-            ["application/json"]["schema"]["$ref"],
++        operation(&document, "/api/v1/auth/recovery/request", "post")["responses"]["202"]
++            ["content"]["application/json"]["schema"]["$ref"],
+         "#/components/schemas/RecoveryRequestResponse"
+     );
+     assert_eq!(
+-        operation(&document, "/api/v1/auth/sessions", "get")["responses"]["200"]["content"]["application/json"]
+-            ["schema"]["type"],
++        operation(&document, "/api/v1/auth/sessions", "get")["responses"]["200"]["content"]
++            ["application/json"]["schema"]["type"],
+         "array"
+     );
+     for (path, method, schema) in [
+@@ -385,19 +377,17 @@ fn openapi_generation_is_byte_stable_and_covers_public_routes() {
+         ),
+     ] {
+         assert_eq!(
+-            operation(&document, path, method)["responses"]["200"]["content"]["application/json"]["schema"]
+-                ["$ref"],
++            operation(&document, path, method)["responses"]["200"]["content"]["application/json"]
++                ["schema"]["$ref"],
+             format!("#/components/schemas/{schema}")
+         );
+     }
+     let login_unauthorized =
+         &operation(&document, "/api/v1/auth/login", "post")["responses"]["401"];
+-    assert!(
+-        login_unauthorized["description"]
+-            .as_str()
+-            .unwrap()
+-            .contains("invalid_credentials")
+-    );
++    assert!(login_unauthorized["description"]
++        .as_str()
++        .unwrap()
++        .contains("invalid_credentials"));
+     assert_eq!(
+         login_unauthorized["content"]["application/problem+json"]["schema"]["$ref"],
+         "#/components/schemas/AuthProblem"
+@@ -409,26 +399,22 @@ fn openapi_generation_is_byte_stable_and_covers_public_routes() {
+                 .is_some()
+         );
+     }
+-    assert!(
+-        tasks["responses"]["404"]["description"]
+-            .as_str()
+-            .unwrap()
+-            .contains("task_resource_not_found")
+-    );
++    assert!(tasks["responses"]["404"]["description"]
++        .as_str()
++        .unwrap()
++        .contains("task_resource_not_found"));
+     assert_eq!(
+         tasks["responses"]["409"]["description"],
+         "contract_mismatch"
+     );
+-    assert!(
+-        operation(
+-            &document,
+-            "/api/v1/workspaces/{workspace_id}/tasks/{task_id}",
+-            "patch",
+-        )["responses"]["409"]["description"]
+-            .as_str()
+-            .unwrap()
+-            .contains("task_conflict")
+-    );
++    assert!(operation(
++        &document,
++        "/api/v1/workspaces/{workspace_id}/tasks/{task_id}",
++        "patch",
++    )["responses"]["409"]["description"]
++        .as_str()
++        .unwrap()
++        .contains("task_conflict"));
+     assert!(
+         operation(&document, "/api/v1/setup/complete", "post")["responses"]["409"]["description"]
+             .as_str()
+@@ -451,11 +437,13 @@ fn openapi_generation_is_byte_stable_and_covers_public_routes() {
+             .collect::<Vec<_>>(),
+         ["200", "400", "409", "413", "500", "default"]
+     );
+-    assert!(!operation(&document, "/api/v1/admin/audit/export", "get")["responses"]
+-        ["403"]["description"]
+-        .as_str()
+-        .unwrap()
+-        .contains("origin_forbidden"));
++    assert!(
++        !operation(&document, "/api/v1/admin/audit/export", "get")["responses"]["403"]
++            ["description"]
++            .as_str()
++            .unwrap()
++            .contains("origin_forbidden")
++    );
+     for path in ["/api/v1/admin/audit", "/api/v1/admin/audit/export"] {
+         assert!(
+             operation(&document, path, "get")["responses"]
+@@ -471,35 +459,27 @@ fn openapi_generation_is_byte_stable_and_covers_public_routes() {
+             "#/components/schemas/AcceptanceRecord"
+         );
+     }
+-    assert!(
+-        accept["responses"]["403"]["description"]
+-            .as_str()
+-            .unwrap()
+-            .contains("invitation_email_mismatch")
+-    );
+-    assert!(
+-        !accept["responses"]["403"]["description"]
+-            .as_str()
+-            .unwrap()
+-            .contains("workspace_action_forbidden")
+-    );
++    assert!(accept["responses"]["403"]["description"]
++        .as_str()
++        .unwrap()
++        .contains("invitation_email_mismatch"));
++    assert!(!accept["responses"]["403"]["description"]
++        .as_str()
++        .unwrap()
++        .contains("workspace_action_forbidden"));
+     let membership_change = operation(
+         &document,
+         "/api/v1/workspaces/{workspace_id}/members/{membership_id}",
+         "patch",
+     );
+-    assert!(
+-        membership_change["responses"]["409"]["description"]
+-            .as_str()
+-            .unwrap()
+-            .contains("ownership_transfer_required")
+-    );
+-    assert!(
+-        !membership_change["responses"]["403"]["description"]
+-            .as_str()
+-            .unwrap()
+-            .contains("ownership_transfer_required")
+-    );
++    assert!(membership_change["responses"]["409"]["description"]
++        .as_str()
++        .unwrap()
++        .contains("ownership_transfer_required"));
++    assert!(!membership_change["responses"]["403"]["description"]
++        .as_str()
++        .unwrap()
++        .contains("ownership_transfer_required"));
+ 
+     let schemes = &document["components"]["securitySchemes"]["cookieAuth"];
+     assert_eq!(schemes["in"], "cookie");
+@@ -510,27 +490,21 @@ fn openapi_generation_is_byte_stable_and_covers_public_routes() {
+         serde_json::json!({})
+     );
+     for operation in [tasks, upload] {
+-        assert!(
+-            operation["parameters"]
+-                .as_array()
+-                .unwrap()
+-                .iter()
+-                .any(|parameter| {
+-                    parameter["name"] == "X-Orbit-Contract" && parameter["in"] == "header"
+-                })
+-        );
++        assert!(operation["parameters"]
++            .as_array()
++            .unwrap()
++            .iter()
++            .any(|parameter| {
++                parameter["name"] == "X-Orbit-Contract" && parameter["in"] == "header"
++            }));
+         let mismatch = &operation["responses"]["409"];
+-        assert!(
+-            mismatch["description"]
+-                .as_str()
+-                .unwrap()
+-                .contains("contract_mismatch")
+-        );
+-        assert!(
+-            mismatch["content"]
+-                .get("application/problem+json")
+-                .is_some()
+-        );
++        assert!(mismatch["description"]
++            .as_str()
++            .unwrap()
++            .contains("contract_mismatch"));
++        assert!(mismatch["content"]
++            .get("application/problem+json")
++            .is_some());
+     }
+ 
+     let description =
+@@ -551,11 +525,9 @@ fn openapi_generation_is_byte_stable_and_covers_public_routes() {
+             }
+             assert!(parameter_names(operation, "header").contains(&"X-Orbit-Contract".to_owned()));
+             assert!(operation["security"].is_array());
+-            assert!(
+-                operation["responses"]["default"]["content"]
+-                    .get("application/problem+json")
+-                    .is_some()
+-            );
++            assert!(operation["responses"]["default"]["content"]
++                .get("application/problem+json")
++                .is_some());
+         }
+     }
+ }
+@@ -669,12 +641,10 @@ fn task_updates_document_duplicate_of_id() {
+             body["properties"]["duplicate_of_id"].is_object(),
+             "{schema} lacks duplicate_of_id"
+         );
+-        assert!(
+-            !body["required"]
+-                .as_array()
+-                .unwrap()
+-                .contains(&serde_json::json!("duplicate_of_id"))
+-        );
++        assert!(!body["required"]
++            .as_array()
++            .unwrap()
++            .contains(&serde_json::json!("duplicate_of_id")));
+     }
+ }
+ 
+@@ -777,12 +747,10 @@ fn teamspace_routes_and_page_space_fields_are_documented() {
+         );
+     }
+     let schemas = &document["components"]["schemas"];
+-    assert!(
+-        schemas["Teamspace"]["required"]
+-            .as_array()
+-            .unwrap()
+-            .contains(&serde_json::json!("is_default"))
+-    );
++    assert!(schemas["Teamspace"]["required"]
++        .as_array()
++        .unwrap()
++        .contains(&serde_json::json!("is_default")));
+     for schema in ["Page", "PageSummary", "TrashedPage", "PageSearchResult"] {
+         let required = schemas[schema]["required"].as_array().unwrap();
+         for field in ["teamspace_id", "private"] {
+@@ -834,12 +802,10 @@ fn page_favorite_routes_are_documented() {
+         );
+     }
+     for operation_json in [add, remove] {
+-        assert!(
+-            operation_json["responses"]["404"]["description"]
+-                .as_str()
+-                .unwrap()
+-                .contains("page_not_found")
+-        );
++        assert!(operation_json["responses"]["404"]["description"]
++            .as_str()
++            .unwrap()
++            .contains("page_not_found"));
+     }
+     let schemas = &document["components"]["schemas"];
+     assert_eq!(
+@@ -997,12 +963,10 @@ fn notion_import_routes_are_documented() {
+     );
+     let start = operation(&document, &format!("{detail}/start"), "post");
+     assert_eq!(start["operationId"], "start_notion_import");
+-    assert!(
+-        start["responses"]["409"]["description"]
+-            .as_str()
+-            .unwrap()
+-            .contains("notion_import_state_conflict")
+-    );
++    assert!(start["responses"]["409"]["description"]
++        .as_str()
++        .unwrap()
++        .contains("notion_import_state_conflict"));
+     assert_eq!(
+         operation(&document, &format!("{detail}/cancel"), "post")["operationId"],
+         "cancel_notion_import"
+@@ -1226,12 +1190,10 @@ fn task_query_route_is_documented() {
+     );
+     let problem = &schemas["TaskProblem"];
+     assert!(problem["properties"]["path"].is_object());
+-    assert!(
+-        !problem["required"]
+-            .as_array()
+-            .unwrap()
+-            .contains(&serde_json::json!("path"))
+-    );
++    assert!(!problem["required"]
++        .as_array()
++        .unwrap()
++        .contains(&serde_json::json!("path")));
+ }
+ 
+ fn codes(operation: &Value, status: &str) -> Vec<String> {
+@@ -1258,7 +1220,8 @@ fn saved_view_routes_are_documented() {
+         let operation = operation(&document, path, method);
+         assert_eq!(operation["operationId"], id);
+         assert_eq!(
+-            operation["responses"]["default"]["content"]["application/problem+json"]["schema"]["$ref"],
++            operation["responses"]["default"]["content"]["application/problem+json"]["schema"]
++                ["$ref"],
+             "#/components/schemas/TaskProblem"
+         );
+         assert!(codes(operation, "404").contains(&"task_resource_not_found".to_owned()));
+@@ -1274,13 +1237,11 @@ fn saved_view_routes_are_documented() {
+     let update = operation(&document, view, "patch");
+     assert!(codes(update, "409").contains(&"conflict".to_owned()));
+     assert!(codes(update, "403").contains(&"task_action_forbidden".to_owned()));
+-    assert!(
+-        codes(operation(&document, view, "delete"), "403")
+-            .contains(&"task_action_forbidden".to_owned())
+-    );
++    assert!(codes(operation(&document, view, "delete"), "403")
++        .contains(&"task_action_forbidden".to_owned()));
+     assert_eq!(
+-        operation(&document, views, "get")["responses"]["200"]["content"]["application/json"]["schema"]
+-            ["items"]["$ref"],
++        operation(&document, views, "get")["responses"]["200"]["content"]["application/json"]
++            ["schema"]["items"]["$ref"],
+         "#/components/schemas/SavedViewRecord"
+     );
+ 
+@@ -1329,7 +1290,8 @@ fn view_favorite_routes_are_documented() {
+         assert_eq!(operation["operationId"], id);
+         assert!(operation["responses"].get("204").is_some());
+         assert_eq!(
+-            operation["responses"]["default"]["content"]["application/problem+json"]["schema"]["$ref"],
++            operation["responses"]["default"]["content"]["application/problem+json"]["schema"]
++                ["$ref"],
+             "#/components/schemas/TaskProblem"
+         );
+         assert!(codes(operation, "404").contains(&"task_resource_not_found".to_owned()));
+@@ -1415,16 +1377,12 @@ fn sub_issue_contract_is_documented() {
+             "{schema}"
+         );
+     }
+-    assert!(
+-        schemas["TaskQueryBody"]["properties"]["sub_issues"]
+-            .to_string()
+-            .contains("SubIssuesDisplay")
+-    );
+-    assert!(
+-        schemas["DisplayOptions"]["properties"]["sub_issues"]
+-            .to_string()
+-            .contains("SubIssuesDisplay")
+-    );
++    assert!(schemas["TaskQueryBody"]["properties"]["sub_issues"]
++        .to_string()
++        .contains("SubIssuesDisplay"));
++    assert!(schemas["DisplayOptions"]["properties"]["sub_issues"]
++        .to_string()
++        .contains("SubIssuesDisplay"));
+     assert_eq!(
+         schemas["SubIssuesDisplay"]["enum"],
+         serde_json::json!(["nested", "flat", "hidden"])
+@@ -1432,12 +1390,10 @@ fn sub_issue_contract_is_documented() {
+     let fields = schemas["FilterField"]["enum"].as_array().unwrap();
+     assert!(fields.contains(&serde_json::json!("parent")));
+     assert!(fields.contains(&serde_json::json!("sub_issues")));
+-    assert!(
+-        schemas["TaskProperty"]["enum"]
+-            .as_array()
+-            .unwrap()
+-            .contains(&serde_json::json!("sub_issue_progress"))
+-    );
++    assert!(schemas["TaskProperty"]["enum"]
++        .as_array()
++        .unwrap()
++        .contains(&serde_json::json!("sub_issue_progress")));
+ 
+     let list = operation(&document, "/api/v1/workspaces/{workspace_id}/tasks", "get");
+     assert!(parameter_names(list, "query").contains(&"parent_task_id".to_owned()));
+@@ -1632,12 +1588,10 @@ fn every_public_api_route_is_documented() {
+             serde_json::json!([{"bearerAuth": []}]),
+             "{path}"
+         );
+-        assert!(
+-            operation["operationId"]
+-                .as_str()
+-                .unwrap()
+-                .starts_with("public_")
+-        );
++        assert!(operation["operationId"]
++            .as_str()
++            .unwrap()
++            .starts_with("public_"));
+         assert_eq!(codes(operation, "401"), ["unauthorized"], "{path}");
+         assert!(codes(operation, "429").contains(&"rate_limit_exceeded".to_owned()));
+         assert_eq!(
+@@ -1679,10 +1633,8 @@ fn every_public_api_route_is_documented() {
+         parameter_names(operation(&document, &task, "delete"), "query"),
+         ["expected_version", "permanent"]
+     );
+-    assert!(
+-        codes(operation(&document, &task, "delete"), "403")
+-            .contains(&"workspace_action_forbidden".to_owned())
+-    );
++    assert!(codes(operation(&document, &task, "delete"), "403")
++        .contains(&"workspace_action_forbidden".to_owned()));
+     assert!(codes(operation(&document, &task, "patch"), "409").contains(&"conflict".to_owned()));
+     // Deletes of versioned records take the version as a query parameter, as tasks and docs do.
+     for (path, method) in [
 diff --git a/crates/platform/src/config.rs b/crates/platform/src/config.rs
-index 304dca75..8f291ab2 100644
+index d6aa9737..fe32ca02 100644
 --- a/crates/platform/src/config.rs
 +++ b/crates/platform/src/config.rs
-@@ -53,6 +53,7 @@ const MAIL_TLS_KEY_ENV: &str = "ORBIT_MAIL_TLS_KEY";
- const MAIL_MAX_MESSAGE_BYTES_ENV: &str = "ORBIT_MAIL_MAX_MESSAGE_BYTES";
- const MAIL_DNS_RESOLVER_ENV: &str = "ORBIT_MAIL_DNS_RESOLVER";
- const MAIL_CONTENT_ORIGIN_ENV: &str = "ORBIT_MAIL_CONTENT_ORIGIN";
+@@ -59,6 +59,7 @@ const MAIL_ACME_DIRECTORY_ENV: &str = "ORBIT_MAIL_ACME_DIRECTORY";
+ const MAIL_ACME_ROOT_CA_ENV: &str = "ORBIT_MAIL_ACME_ROOT_CA";
+ /// Let's Encrypt production.
+ const DEFAULT_ACME_DIRECTORY: &str = "https://acme-v02.api.letsencrypt.org/directory";
 +const MAIL_BRIDGE_REGISTRY_PATH_ENV: &str = "ORBIT_MAIL_BRIDGE_REGISTRY_PATH";
  /// The default Docker bridge gateway: every container on the bridge seems to connect from it.
  const DOCKER_GATEWAY: IpAddr = IpAddr::V4(Ipv4Addr::new(172, 17, 0, 1));
  const CLOUD_ENV: &str = "ORBIT_CLOUD";
-@@ -332,6 +333,8 @@ pub struct MailConfig {
+@@ -357,6 +358,8 @@ pub struct MailConfig {
      pub dns_resolver: Option<SocketAddr>,
      /// A separate origin for HTML views and attachments.
      pub content_origin: Option<String>,
@@ -1461,7 +1965,7 @@ index 304dca75..8f291ab2 100644
  }
  
  impl Default for MailConfig {
-@@ -350,6 +353,7 @@ impl Default for MailConfig {
+@@ -377,6 +380,7 @@ impl Default for MailConfig {
              max_message_bytes: 50 * 1024 * 1024,
              dns_resolver: None,
              content_origin: None,
@@ -1469,17 +1973,17 @@ index 304dca75..8f291ab2 100644
          }
      }
  }
-@@ -1228,6 +1232,8 @@ fn apply_environment(
-             config.mail.dns_resolver = Some(parse_environment(key, value)?);
-         } else if key == MAIL_CONTENT_ORIGIN_ENV {
-             config.mail.content_origin = Some(value.clone());
+@@ -1273,6 +1277,8 @@ fn apply_environment(
+         } else if key == MAIL_ACME_ROOT_CA_ENV {
+             config.mail.acme_root_ca =
+                 Some(PathBuf::from(value)).filter(|path| !path.as_os_str().is_empty());
 +        } else if key == MAIL_BRIDGE_REGISTRY_PATH_ENV {
 +            config.mail.bridge_registry_path = Some(PathBuf::from(value));
          } else if key == APP_KEY_ENV {
              config.app_key = Some(parse_app_key(value)?);
          } else if key == APP_KEY_FILE_ENV {
 diff --git a/crates/platform/tests/config.rs b/crates/platform/tests/config.rs
-index b565afe6..ac2db185 100644
+index f273b12b..6c089542 100644
 --- a/crates/platform/tests/config.rs
 +++ b/crates/platform/tests/config.rs
 @@ -683,6 +683,7 @@ fn mail_relay_settings_are_read() {
@@ -1501,3 +2005,6 @@ index b565afe6..ac2db185 100644
      assert_eq!(
          mail.content_origin.as_deref(),
          Some("http://127.0.0.2:8080")
+-- 
+2.56.1.windows.1
+

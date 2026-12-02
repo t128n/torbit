@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.5.0+1
+
+- Rebase the patch series onto upstream Orbit `v0.5.0`.
+- Drop the chat GIF search and picker patch (`0010-feat-chat-gif-picker.patch`).
+
 ## 0.4.1+13
 
 - Allow client-side GIF search under Content Security Policy by adding

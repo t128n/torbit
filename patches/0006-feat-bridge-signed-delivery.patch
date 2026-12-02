@@ -1,7 +1,7 @@
-From 03c5c3cd14fe3fb0e2ae935549b5d5a3ea2d964b Mon Sep 17 00:00:00 2001
+From 13cc69796107554cca0fb881d7661800ab9eca3b Mon Sep 17 00:00:00 2001
 From: Torben Haack <t128n@ipv4.8shield.net>
 Date: Sat, 21 Nov 2026 17:30:58 +0100
-Subject: [PATCH 6/7] feat(mail): add signed Torbit bridge delivery endpoint
+Subject: [PATCH] feat(mail): add signed Torbit bridge delivery endpoint
 
 ---
  apps/server/src/mail_bridge.rs            | 216 ++++++
@@ -15,7 +15,7 @@ Subject: [PATCH 6/7] feat(mail): add signed Torbit bridge delivery endpoint
  create mode 100644 apps/server/tests/mail_bridge_delivery.rs
 
 diff --git a/apps/server/src/mail_bridge.rs b/apps/server/src/mail_bridge.rs
-index b4737000..82f26398 100644
+index a39dc77b..7f1bab92 100644
 --- a/apps/server/src/mail_bridge.rs
 +++ b/apps/server/src/mail_bridge.rs
 @@ -382,3 +382,219 @@ fn parse(value: &str) -> Result<Id, sqlx::Error> {
@@ -239,28 +239,28 @@ index b4737000..82f26398 100644
 +    }
 +}
 diff --git a/apps/server/src/mail_intake.rs b/apps/server/src/mail_intake.rs
-index 64c4d630..3afef63b 100644
+index 1faf0869..50437012 100644
 --- a/apps/server/src/mail_intake.rs
 +++ b/apps/server/src/mail_intake.rs
-@@ -31,6 +31,8 @@ pub type ReceiptId = Id;
- pub enum Source {
-     Smtp,
-     Provider(ProviderKind),
+@@ -37,6 +37,8 @@ pub enum Source {
+     /// Sent by a mailbox of this instance: no SMTP peer and no checks. The receipt's `auth` is
+     /// `{"local":true}` (shown as DKIM pass); `InboundMessage::auth` is not stored.
+     Local,
 +    /// A Torbit bridge device (signed HTTPS delivery).
 +    Bridge,
  }
  
  impl Source {
-@@ -39,6 +41,7 @@ impl Source {
-         match self {
+@@ -46,6 +48,7 @@ impl Source {
              Self::Smtp => "smtp",
              Self::Provider(kind) => kind.as_str(),
+             Self::Local => "local",
 +            Self::Bridge => "bridge",
          }
      }
  }
 diff --git a/apps/server/src/mail_routes/bridge.rs b/apps/server/src/mail_routes/bridge.rs
-index 37711961..b5f1ddcb 100644
+index c53f7796..297f4b45 100644
 --- a/apps/server/src/mail_routes/bridge.rs
 +++ b/apps/server/src/mail_routes/bridge.rs
 @@ -5,8 +5,10 @@
@@ -557,11 +557,11 @@ index 37711961..b5f1ddcb 100644
  /// owners and admins can revoke it; for anyone else the device does not exist. Revoking a revoked
  /// device succeeds.
 diff --git a/apps/server/src/mail_routes/mod.rs b/apps/server/src/mail_routes/mod.rs
-index a1f33ee5..f557e696 100644
+index d5230bf9..67924bd5 100644
 --- a/apps/server/src/mail_routes/mod.rs
 +++ b/apps/server/src/mail_routes/mod.rs
-@@ -63,6 +63,8 @@ pub struct MailState {
-     pub(crate) inbound: Option<Arc<ProviderIntake>>,
+@@ -74,6 +74,8 @@ pub struct MailState {
+     pub(crate) certificates: Option<Arc<MailCertificates>>,
      /// Torbit bridge devices; `None`: the bridge routes answer 404.
      pub(crate) bridge: Option<Arc<crate::mail_bridge::BridgeRegistry>>,
 +    /// The signed delivery of those devices: own intake, nonce memory.
@@ -569,15 +569,15 @@ index a1f33ee5..f557e696 100644
  }
  
  impl MailState {
-@@ -86,6 +88,7 @@ impl MailState {
-             dns: Arc::new(HickoryDns::new(None)),
+@@ -98,6 +100,7 @@ impl MailState {
              inbound: None,
+             certificates: None,
              bridge: None,
 +            bridge_delivery: None,
          }
      }
  
-@@ -94,14 +97,57 @@ impl MailState {
+@@ -111,14 +114,57 @@ impl MailState {
          mut self,
          registry: Option<Arc<crate::mail_bridge::BridgeRegistry>>,
      ) -> Self {
@@ -639,9 +639,9 @@ index a1f33ee5..f557e696 100644
          self
      }
  
-@@ -186,6 +232,11 @@ pub fn mail_router(state: MailState) -> Router {
-             "/api/v1/mail/inbound/{kind}/{provider_id}/mime",
-             post(inbound::post_inbound),
+@@ -208,6 +254,11 @@ pub fn mail_router(state: MailState) -> Router {
+             "/api/v1/mail/events/{kind}/{route_id}",
+             post(events::post_mail_events),
          )
 +        // a literal segment wins over `{kind}`: the bridge is not a provider
 +        .route(
@@ -652,10 +652,10 @@ index a1f33ee5..f557e696 100644
              "/api/v1/workspaces/{workspace_id}/mail/bridge/devices",
              get(bridge::list_bridge_devices).post(bridge::enroll_bridge_device),
 diff --git a/apps/server/src/openapi.rs b/apps/server/src/openapi.rs
-index c3cd2d94..e5d52440 100644
+index fb1253b5..1d008ce4 100644
 --- a/apps/server/src/openapi.rs
 +++ b/apps/server/src/openapi.rs
-@@ -430,6 +430,7 @@ pub const CONTRACT_ID: &str = "orbit-api-v1";
+@@ -630,6 +630,7 @@ pub const CONTRACT_ID: &str = "orbit-api-v1";
          crate::mail_routes::bridge::list_bridge_devices,
          crate::mail_routes::bridge::enroll_bridge_device,
          crate::mail_routes::bridge::revoke_bridge_device,
@@ -665,7 +665,7 @@ index c3cd2d94..e5d52440 100644
          crate::mail_routes::domains::get_mail_domain,
 diff --git a/apps/server/tests/mail_bridge_delivery.rs b/apps/server/tests/mail_bridge_delivery.rs
 new file mode 100644
-index 00000000..2156fa1a
+index 00000000..ce2e6e80
 --- /dev/null
 +++ b/apps/server/tests/mail_bridge_delivery.rs
 @@ -0,0 +1,773 @@
@@ -1443,15 +1443,15 @@ index 00000000..2156fa1a
 +    assert_eq!(rcpt, format!("bridge:{}", fixture.device));
 +}
 diff --git a/apps/server/tests/openapi_contract.rs b/apps/server/tests/openapi_contract.rs
-index 37ecd93e..5b12a602 100644
+index 520bc26b..5dfb75a7 100644
 --- a/apps/server/tests/openapi_contract.rs
 +++ b/apps/server/tests/openapi_contract.rs
 @@ -27,7 +27,7 @@ fn openapi_generation_is_byte_stable_and_covers_public_routes() {
  
      let document: serde_json::Value = serde_json::from_str(&first).unwrap();
      assert_eq!(document["info"]["version"], CONTRACT_ID);
--    assert_eq!(document["paths"].as_object().unwrap().len(), 372);
-+    assert_eq!(document["paths"].as_object().unwrap().len(), 373);
+-    assert_eq!(document["paths"].as_object().unwrap().len(), 555);
++    assert_eq!(document["paths"].as_object().unwrap().len(), 556);
      let operation_count: usize = document["paths"]
          .as_object()
          .unwrap()
@@ -1459,8 +1459,11 @@ index 37ecd93e..5b12a602 100644
                  .count()
          })
          .sum();
--    assert_eq!(operation_count, 482);
-+    assert_eq!(operation_count, 483);
+-    assert_eq!(operation_count, 742);
++    assert_eq!(operation_count, 743);
      for path in [
          "/api/v1/setup/status",
          "/api/v1/auth/me",
+-- 
+2.56.1.windows.1
+

@@ -1,4 +1,4 @@
-From 79522997bb4e6c77ca3fc1c87c0dca592434ffdd Mon Sep 17 00:00:00 2001
+From 03a5eb7137f0054d0e1e76355ba50398d6191fd6 Mon Sep 17 00:00:00 2001
 From: Torben Haack <t128n@ipv4.8shield.net>
 Date: Thu, 26 Nov 2026 18:13:25 +0100
 Subject: [PATCH] fix(mail): let the sandboxed view document out of the opener
@@ -25,12 +25,12 @@ content suite.
 Fixes t128n/torbit#23, t128n/torbit#29.
 ---
  apps/server/tests/mail_content.rs      | 17 +++++++++--
- crates/platform/src/http/security.rs   | 32 +++++++++++++++++---
- crates/platform/tests/http_security.rs | 42 +++++++++++++++++++++++++-
- 3 files changed, 83 insertions(+), 8 deletions(-)
+ crates/platform/src/http/security.rs   | 26 +++++++++++++++--
+ crates/platform/tests/http_security.rs | 40 ++++++++++++++++++++++++++
+ 3 files changed, 79 insertions(+), 4 deletions(-)
 
 diff --git a/apps/server/tests/mail_content.rs b/apps/server/tests/mail_content.rs
-index 5eaf4634..7bf276f5 100644
+index bf77248c..b47c524f 100644
 --- a/apps/server/tests/mail_content.rs
 +++ b/apps/server/tests/mail_content.rs
 @@ -13,8 +13,9 @@ use axum::http::{HeaderMap, Request, StatusCode, header};
@@ -65,28 +65,10 @@ index 5eaf4634..7bf276f5 100644
      assert_eq!(html.matches("<script").count(), 1, "{html}");
      assert!(html.contains(&format!("<script nonce=\"{nonce}\">")));
 diff --git a/crates/platform/src/http/security.rs b/crates/platform/src/http/security.rs
-index 28f5b62d..a1c36926 100644
+index 6e094faf..d23f5a87 100644
 --- a/crates/platform/src/http/security.rs
 +++ b/crates/platform/src/http/security.rs
-@@ -2,7 +2,7 @@ use std::collections::BTreeSet;
- use std::net::{IpAddr, Ipv4Addr};
- 
- use axum::http::header::{
--    CONTENT_SECURITY_POLICY, HeaderName, HeaderValue, REFERRER_POLICY, X_CONTENT_TYPE_OPTIONS,
-+    HeaderName, HeaderValue, CONTENT_SECURITY_POLICY, REFERRER_POLICY, X_CONTENT_TYPE_OPTIONS,
-     X_FRAME_OPTIONS,
- };
- use axum::http::{HeaderMap, Method, Uri};
-@@ -296,7 +296,7 @@ pub(crate) fn add_security_headers(
-     // `media-src` `https:` lets a document play an audio or video file the page links to.
-     let github_origin = github_host.web_origin();
-     let policy = format!(
--        "default-src 'self'; {script_source}style-src 'self' 'sha256-47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU='; style-src-attr 'unsafe-inline'; img-src 'self' data: blob: https:; frame-src blob: https://www.youtube-nocookie.com https://player.vimeo.com; media-src 'self' https:; frame-ancestors 'none'; object-src 'none'; base-uri 'none'; form-action 'self' {github_origin}"
-+        "default-src 'self'; {script_source}style-src 'self' 'sha256-47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU='; style-src-attr 'unsafe-inline'; img-src 'self' data: blob: https:; frame-src 'self' blob: https://www.youtube-nocookie.com https://player.vimeo.com; media-src 'self' https:; frame-ancestors 'none'; object-src 'none'; base-uri 'none'; form-action 'self' {github_origin}"
-     );
-     // A handler that sets its own policy keeps it (the sandboxed mail view document).
-     let handler_policy = headers.contains_key(CONTENT_SECURITY_POLICY);
-@@ -313,9 +313,16 @@ pub(crate) fn add_security_headers(
+@@ -366,9 +366,16 @@ pub(crate) fn add_security_headers(
      if !handler_policy {
          headers.insert(X_FRAME_OPTIONS, HeaderValue::from_static("DENY"));
      }
@@ -104,7 +86,7 @@ index 28f5b62d..a1c36926 100644
      );
      if !headers.contains_key(REFERRER_POLICY) {
          headers.insert(
-@@ -356,10 +363,10 @@ fn is_valid_http_origin(origin: &str) -> bool {
+@@ -409,7 +416,7 @@ fn is_valid_http_origin(origin: &str) -> bool {
  
  #[cfg(test)]
  mod tests {
@@ -112,17 +94,13 @@ index 28f5b62d..a1c36926 100644
 +    use axum::http::header::{AUTHORIZATION, CONTENT_SECURITY_POLICY, COOKIE, ORIGIN, UPGRADE};
      use axum::http::{HeaderMap, Method, Uri};
  
--    use super::{OriginPolicy, add_security_headers, bearer_token};
-+    use super::{add_security_headers, bearer_token, OriginPolicy};
- 
-     #[test]
-     fn responses_refuse_framing_and_isolate_the_opener() {
-@@ -367,6 +374,21 @@ mod tests {
-         add_security_headers(&mut headers, true, None, &crate::GitHubHost::default());
+     use super::{add_security_headers, bearer_token, CspSources, OriginPolicy};
+@@ -420,6 +427,21 @@ mod tests {
+         add_security_headers(&mut headers, true, &CspSources::default(), &[]);
          assert_eq!(headers["x-frame-options"], "DENY");
          assert_eq!(headers["cross-origin-opener-policy"], "same-origin");
 +        let csp = headers["content-security-policy"].to_str().unwrap();
-+        assert!(csp.contains("frame-src 'self' blob:"));
++        assert!(csp.contains("frame-src 'self'"));
 +    }
 +
 +    #[test]
@@ -131,7 +109,7 @@ index 28f5b62d..a1c36926 100644
 +        // `same-origin`, which forbids a nested browsing context from loading a response.
 +        let mut headers = HeaderMap::new();
 +        headers.insert(CONTENT_SECURITY_POLICY, "sandbox".parse().unwrap());
-+        add_security_headers(&mut headers, true, None, &crate::GitHubHost::default());
++        add_security_headers(&mut headers, true, &CspSources::default(), &[]);
 +        assert_eq!(headers["cross-origin-opener-policy"], "unsafe-none");
 +        assert_eq!(headers["content-security-policy"], "sandbox");
 +        assert_eq!(headers["x-content-type-options"], "nosniff");
@@ -140,10 +118,10 @@ index 28f5b62d..a1c36926 100644
  
      fn permits(method: Method, path: &str, headers: &[(axum::http::HeaderName, &str)]) -> bool {
 diff --git a/crates/platform/tests/http_security.rs b/crates/platform/tests/http_security.rs
-index 04a9c4e7..03c8a948 100644
+index d4cd3127..e8659209 100644
 --- a/crates/platform/tests/http_security.rs
 +++ b/crates/platform/tests/http_security.rs
-@@ -530,6 +530,7 @@ async fn security_headers_are_added_to_every_response() {
+@@ -531,6 +531,7 @@ async fn security_headers_are_added_to_every_response() {
          .to_str()
          .unwrap();
      assert!(csp.contains("default-src 'self'"));
@@ -151,7 +129,7 @@ index 04a9c4e7..03c8a948 100644
      assert!(csp.contains("frame-ancestors 'none'"));
      assert!(csp.contains("form-action 'self' https://github.com"));
      assert_eq!(response.headers()["x-content-type-options"], "nosniff");
-@@ -540,6 +541,45 @@ async fn security_headers_are_added_to_every_response() {
+@@ -541,6 +542,45 @@ async fn security_headers_are_added_to_every_response() {
      assert!(response.headers().contains_key("permissions-policy"));
  }
  
@@ -197,14 +175,6 @@ index 04a9c4e7..03c8a948 100644
  #[tokio::test]
  async fn internal_errors_are_replaced_with_safe_problem_details_and_the_request_id() {
      let app = test_app(OriginPolicy::new("https://orbit.test"));
-@@ -841,7 +881,7 @@ async fn csp_allows_only_the_verified_bootstrap_hash_and_local_image_variants()
-     assert!(!csp.contains("http:"));
-     assert_eq!(
-         csp,
--        "default-src 'self'; script-src 'self' 'sha256-YWJj'; style-src 'self' 'sha256-47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU='; style-src-attr 'unsafe-inline'; img-src 'self' data: blob: https:; frame-src blob: https://www.youtube-nocookie.com https://player.vimeo.com; media-src 'self' https:; frame-ancestors 'none'; object-src 'none'; base-uri 'none'; form-action 'self' https://github.com"
-+        "default-src 'self'; script-src 'self' 'sha256-YWJj'; style-src 'self' 'sha256-47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU='; style-src-attr 'unsafe-inline'; img-src 'self' data: blob: https:; frame-src 'self' blob: https://www.youtube-nocookie.com https://player.vimeo.com; media-src 'self' https:; frame-ancestors 'none'; object-src 'none'; base-uri 'none'; form-action 'self' https://github.com"
-     );
- }
- 
 -- 
 2.56.1.windows.1
+

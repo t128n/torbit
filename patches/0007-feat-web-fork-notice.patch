@@ -1,7 +1,7 @@
-From 471a44e85daff903bdb8bc3ffb72b9a3a28f56fb Mon Sep 17 00:00:00 2001
+From 186097493e9133cd1f9eb8ae8f80b7be461ff0a5 Mon Sep 17 00:00:00 2001
 From: Torben Haack <t@example.invalid>
 Date: Sat, 21 Nov 2026 19:45:39 +0100
-Subject: [PATCH 7/7] feat(web): show an unofficial-fork notice on first open
+Subject: [PATCH] feat(web): show an unofficial-fork notice on first open
 
 torbit is an unofficial fork. A dismissible toast says so when the app opens,
 links upstream Orbit and the torbit repository, and remembers the dismissal in
@@ -17,7 +17,7 @@ localStorage.
  create mode 100644 apps/web/src/app/forkNoticeState.ts
 
 diff --git a/apps/web/src/app/App.tsx b/apps/web/src/app/App.tsx
-index 5158795f..100db579 100644
+index cd7c2f05..d434be2d 100644
 --- a/apps/web/src/app/App.tsx
 +++ b/apps/web/src/app/App.tsx
 @@ -2,6 +2,7 @@ import { ConnectionScreen } from './ConnectionScreen'
@@ -28,7 +28,7 @@ index 5158795f..100db579 100644
  import { NewVersionNotice } from '@/app/NewVersionNotice'
  import { Navigate, Outlet, Route, Routes, useLocation, useNavigate } from 'react-router'
  import { setAppNavigate } from '@/lib/navigateBridge'
-@@ -94,6 +95,7 @@ export default function App() {
+@@ -108,6 +109,7 @@ export default function App() {
        <ConfirmationModalHost />
        <Toaster />
        <NewVersionNotice />
@@ -177,3 +177,6 @@ index 00000000..fcb7f1c7
 +    // Not persisted; the notice shows again on the next visit.
 +  }
 +}
+-- 
+2.56.1.windows.1
+

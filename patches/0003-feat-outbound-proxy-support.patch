@@ -1,7 +1,7 @@
-From cac3e25215b53df2f731b64a4db2f855f83c701a Mon Sep 17 00:00:00 2001
+From d37b14b754834dc64e65f5ef89f1a1b27685335d Mon Sep 17 00:00:00 2001
 From: OpenCode Agent <opencode@localhost>
 Date: Mon, 16 Nov 2026 18:47:56 +0100
-Subject: [PATCH 3/7] feat(proxy): support outbound system proxies
+Subject: [PATCH] feat(proxy): support outbound system proxies
 
 Enable Reqwest system proxy support for outbound clients, document the proxy context required for Windows services, and verify that the GitHub OAuth client sends HTTPS requests through HTTPS_PROXY.
 ---
@@ -14,10 +14,10 @@ Enable Reqwest system proxy support for outbound clients, document the proxy con
  create mode 100644 apps/server/tests/system_proxy.rs
 
 diff --git a/Cargo.lock b/Cargo.lock
-index 633065fd..280421b9 100644
+index ead33136..41b11f4f 100644
 --- a/Cargo.lock
 +++ b/Cargo.lock
-@@ -1972,9 +1972,11 @@ dependencies = [
+@@ -1974,9 +1974,11 @@ dependencies = [
   "percent-encoding",
   "pin-project-lite",
   "socket2",
@@ -30,10 +30,10 @@ index 633065fd..280421b9 100644
  
  [[package]]
 diff --git a/apps/server/Cargo.toml b/apps/server/Cargo.toml
-index 7a5d7249..9079a459 100644
+index 6df339c3..4e0c7cc3 100644
 --- a/apps/server/Cargo.toml
 +++ b/apps/server/Cargo.toml
-@@ -17,7 +17,7 @@ clap = { version = "4", features = ["derive"] }
+@@ -23,7 +23,7 @@ clap = { version = "4", features = ["derive"] }
  futures-util = "0.3"
  hmac = "0.12"
  lettre = { version = "0.11.23", default-features = false, features = ["builder", "hostname", "smtp-transport", "tokio1", "tokio1-rustls", "ring", "webpki-roots"] }
@@ -132,7 +132,7 @@ index 00000000..e7f909f1
 +    );
 +}
 diff --git a/crates/platform/Cargo.toml b/crates/platform/Cargo.toml
-index 2d439a1d..66a14948 100644
+index 09f56a0a..4479cbbc 100644
 --- a/crates/platform/Cargo.toml
 +++ b/crates/platform/Cargo.toml
 @@ -20,7 +20,7 @@ http-body-util = "0.1"
@@ -161,3 +161,6 @@ index 05654cf6..395c7840 100644
  ## Register the workspace App and connect a project
  
  1. Open **Settings → GitHub** as a workspace owner or admin.
+-- 
+2.56.1.windows.1
+

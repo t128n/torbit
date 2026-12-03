@@ -2834,7 +2834,7 @@ index a5fa3bbd..5ea9311c 100644
      }
  
 +    #[must_use]
-+    pub fn with_github_host(mut self, host: GitHubHost) -> Self {
++    pub fn with_github_host(mut self, host: crate::GitHubHost) -> Self {
 +        self.csp.github_host = host;
 +        self
 +    }
@@ -2846,7 +2846,7 @@ diff --git a/crates/platform/src/http/security.rs b/crates/platform/src/http/sec
 index fea0c073..6e094faf 100644
 --- a/crates/platform/src/http/security.rs
 +++ b/crates/platform/src/http/security.rs
-@@ -2,13 +2,14 @@ use std::collections::BTreeSet;
+@@ -2,13 +2,13 @@ use std::collections::BTreeSet;
  use std::net::{IpAddr, Ipv4Addr};
  
  use axum::http::header::{
@@ -2858,7 +2858,6 @@ index fea0c073..6e094faf 100644
  use ipnet::IpNet;
  
  use super::RequestId;
-+use crate::GitHubHost;
  
  const X_FORWARDED_FOR: &str = "x-forwarded-for";
  const X_FORWARDED_PROTO: &str = "x-forwarded-proto";

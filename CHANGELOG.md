@@ -1,5 +1,10 @@
 # Changelog
 
+## 0.5.1+1
+
+- Rebase onto upstream Orbit `v0.5.1`.
+- Fix release build: qualify `GitHubHost` in `HttpPlatformLayer::with_github_host` (patch 0002).
+
 ## 0.5.0+1
 
 - Rebase the patch series onto upstream Orbit `v0.5.0`.

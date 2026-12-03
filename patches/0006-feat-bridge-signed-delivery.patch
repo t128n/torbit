@@ -259,6 +259,14 @@ index 1faf0869..50437012 100644
          }
      }
  }
+@@ -182,6 +185,6 @@ impl MailIntake {
+             .transpose()?;
+         let auth = match message.source {
+             Source::Local => json!({ "local": true }).to_string(),
+-            Source::Smtp | Source::Provider(_) => serde_json::to_string(&message.auth)?,
++            Source::Smtp | Source::Provider(_) | Source::Bridge => serde_json::to_string(&message.auth)?,
+         };
+         let peer_ip = message.peer_ip.to_string();
 diff --git a/apps/server/src/mail_routes/bridge.rs b/apps/server/src/mail_routes/bridge.rs
 index c53f7796..297f4b45 100644
 --- a/apps/server/src/mail_routes/bridge.rs

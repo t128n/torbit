@@ -1089,8 +1089,8 @@ index 5505f16e..0a2473f8 100644
              encryption_key,
 -            github: GithubClient::default(),
 +            github: GithubClient::new(GithubEndpoints {
-+                web: Url::parse(&format!("{}/", self.github_host.web_origin())).expect("valid web origin"),
-+                api: Url::parse(&self.github_host.rest_base()).expect("valid REST base"),
++                web: url::Url::parse(&format!("{}/", self.github_host.web_origin())).expect("valid web origin"),
++                api: url::Url::parse(&self.github_host.rest_base()).expect("valid REST base"),
 +            }),
          });
          self
@@ -1101,8 +1101,8 @@ index 5505f16e..0a2473f8 100644
 +        self.github_host = host.clone();
 +        if let Some(settings) = self.github_settings.as_mut() {
 +            settings.github = GithubClient::new(GithubEndpoints {
-+                web: Url::parse(&format!("{}/", host.web_origin())).expect("valid web origin"),
-+                api: Url::parse(&host.rest_base()).expect("valid REST base"),
++                web: url::Url::parse(&format!("{}/", host.web_origin())).expect("valid web origin"),
++                api: url::Url::parse(&host.rest_base()).expect("valid REST base"),
 +            });
 +        }
 +        self
@@ -1719,7 +1719,7 @@ index 2df38a07..7f7519dd 100644
              .with_rate_limits(rate_limits)
              .with_session_cookie(session_cookie)
              .with_shared_rate_limits(database)
-+            .with_csp_github_host(github_host)
++            .with_github_host(github_host)
              .with_csp_script_hash(csp_script_hash);
          let layer = match mail_content_origin {
              Some(origin) => layer.with_csp_frame_source(origin),
@@ -2967,7 +2967,7 @@ index 351e1ba4..d4cd3127 100644
 +            .route("/", get(|| async { StatusCode::OK }))
 +            .layer(
 +                HttpPlatformLayer::new(OriginPolicy::new("https://orbit.test"))
-+                    .with_csp_github_host(origin.parse().unwrap()),
++                    .with_github_host(origin.parse().unwrap()),
 +            );
 +        for (method, status) in [("GET", StatusCode::OK), ("POST", StatusCode::FORBIDDEN)] {
 +            let response = app.clone().oneshot(request(method, "/")).await.unwrap();

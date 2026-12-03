@@ -199,8 +199,8 @@ index 00000000..c5e82ce6
 +use std::process::ExitCode;
 +use std::time::Duration;
 +
++use crate::app::App;
 +use orbit_platform::Config;
-+use orbit_server::app::App;
 +use tokio_util::sync::CancellationToken;
 +use windows_service::service::{
 +    ServiceAccess, ServiceControl, ServiceControlAccept, ServiceErrorControl, ServiceExitCode,
@@ -408,13 +408,13 @@ index 00000000..c5e82ce6
 +    ))
 +}
 +
-+static FRONTEND_CELL: std::sync::OnceLock<crate::cli::Frontend> = std::sync::OnceLock::new();
++static FRONTEND_CELL: std::sync::OnceLock<crate::static_assets::Frontend> = std::sync::OnceLock::new();
 +
 +/// Blocks this thread for the life of the service, dispatching Service Control Manager events
 +/// to [`service_main`]. Returns only once the service has stopped. An `Err` here means Orbit
 +/// was not actually started by the Service Control Manager (for example, `orbit __service-run`
 +/// typed directly at a prompt).
-+pub fn dispatch(arguments: &[OsString], frontend: crate::cli::Frontend) -> ExitCode {
++pub fn dispatch(arguments: &[OsString], frontend: crate::static_assets::Frontend) -> ExitCode {
 +    let _ = FRONTEND_CELL.set(frontend);
 +    let options = ServiceOptions::parse(arguments);
 +    match service_dispatcher::start(&options.name, ffi_service_main) {

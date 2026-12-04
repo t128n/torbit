@@ -12,6 +12,7 @@ use crate::mcp::McpOutlookAdapter;
 use crate::sign::FileKeyStore;
 use crate::state::{NOT_ENROLLED, logf, read_config, read_recent_logs};
 use crate::sweep::{Engine, get_status};
+use crate::upgrade::{UpdateCheckOutcome, UpgradeOptions, UpgradeOutcome, run_upgrade};
 
 pub fn is_cli_command(arg: Option<&str>) -> bool {
     matches!(
@@ -20,6 +21,7 @@ pub fn is_cli_command(arg: Option<&str>) -> bool {
             "setup"
                 | "install"
                 | "uninstall"
+                | "upgrade"
                 | "doctor"
                 | "status"
                 | "run"
@@ -45,6 +47,7 @@ fn usage() {
     println!("  setup      Enroll this PC with Orbit and verify msoutlook-mcp");
     println!("  install    Copy torbit-bridge to ~/.local/share/bin and register auto-start");
     println!("  uninstall  Remove auto-start registration and ~/.local/share/bin/torbit-bridge");
+    println!("  upgrade    Check for or install a torbit-bridge release from GitHub");
     println!("  doctor     Check msoutlook-mcp, Outlook auth, enrollment, key, Orbit, and clock");
     println!("  status     Show device, key, last run, and delivery counts");
     println!("  run        Deliver mail in the foreground on an interval");
@@ -351,6 +354,51 @@ async fn run_async_cli(cmd: &str, args: &[String]) -> i32 {
                         engine.close().await;
                         return 0;
                     }
+                }
+            }
+        }
+        "upgrade" => {
+            let opts = UpgradeOptions {
+                check: has_flag(args, "check"),
+                version: flag_val(args, "version"),
+                repo: flag_val(args, "repo"),
+            };
+            match run_upgrade(&http, &opts).await {
+                Ok(UpgradeOutcome::Checked(UpdateCheckOutcome::UpToDate { current, tag, .. })) => {
+                    println!("torbit-bridge {current} is up to date ({tag}).");
+                    0
+                }
+                Ok(UpgradeOutcome::Checked(UpdateCheckOutcome::UpdateAvailable { current, release })) => {
+                    println!(
+                        "Update available: {current} -> {} ({})",
+                        release.version, release.tag_name
+                    );
+                    if !release.html_url.is_empty() {
+                        println!("Release: {}", release.html_url);
+                    }
+                    0
+                }
+                Ok(UpgradeOutcome::Checked(UpdateCheckOutcome::OlderTarget { current, release })) => {
+                    println!(
+                        "Target release {} ({}) is older than current {current}.",
+                        release.version, release.tag_name
+                    );
+                    0
+                }
+                Ok(UpgradeOutcome::AlreadyOnVersion { version }) => {
+                    println!("torbit-bridge {version} is already up to date.");
+                    0
+                }
+                Ok(UpgradeOutcome::Upgraded { from, to, tag, updated_paths }) => {
+                    println!("Upgraded torbit-bridge from {from} to {to} ({tag}).");
+                    for p in updated_paths {
+                        println!("Updated: {}", p.display());
+                    }
+                    0
+                }
+                Err(e) => {
+                    eprintln!("torbit-bridge: {e}");
+                    1
                 }
             }
         }

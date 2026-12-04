@@ -71,12 +71,8 @@ pub async fn enroll(
     let created = keys.create(&key_name)?;
 
     let server_clean = server.trim_end_matches('/');
-    let url = format!("{server_clean}/api/v1/workspaces/{workspace_id}/mail/bridge/devices");
-    let body = serde_json::to_vec(&json!({
-        "name": dev_name,
-        "public_key": created.spki_base64
-    }))
-    .unwrap();
+    let url = enroll_url(server_clean, workspace_id);
+    let body = enroll_payload(&dev_name, &created.spki_base64);
 
     let res = http
         .request(
@@ -98,15 +94,14 @@ pub async fn enroll(
         };
     }
 
-    let dev: EnrollResponse = serde_json::from_str(&res.body).unwrap_or(EnrollResponse {
-        id: None,
-        address: None,
-        name: None,
-    });
-    let Some(device_id) = dev.id.filter(|s| !s.is_empty()) else {
-        let _ = keys.delete(&key_name);
-        return Err("Orbit answered with an unexpected enrollment response".into());
+    let dev = match parse_enroll_response(&res.body) {
+        Ok(d) => d,
+        Err(e) => {
+            let _ = keys.delete(&key_name);
+            return Err(e);
+        }
     };
+    let device_id = dev.id.unwrap();
 
     let cfg = Config {
         server: server_clean.to_string(),
@@ -186,4 +181,76 @@ pub async fn revoke(
     }
     logf(&format!("revoked device {}; local key, config and state removed", cfg.device_id));
     Ok(())
+}
+
+fn enroll_url(server_clean: &str, workspace_id: &str) -> String {
+    format!("{server_clean}/api/v1/workspaces/{workspace_id}/mail/bridge/devices")
+}
+
+fn enroll_payload(dev_name: &str, spki_base64: &str) -> Vec<u8> {
+    serde_json::to_vec(&json!({
+        "name": dev_name,
+        "public_key": spki_base64
+    }))
+    .unwrap()
+}
+
+fn parse_enroll_response(body: &str) -> Result<EnrollResponse, String> {
+    let mut dev: EnrollResponse = serde_json::from_str(body)
+        .map_err(|_| "Orbit answered with an unexpected enrollment response".to_string())?;
+    let id = dev
+        .id
+        .take()
+        .filter(|s| !s.is_empty())
+        .ok_or_else(|| "Orbit answered with an unexpected enrollment response".to_string())?;
+    dev.id = Some(id);
+    Ok(dev)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn credential_headers_set_origin_accept_and_auth() {
+        let api = Credential::Api("orb_secret".into());
+        let h = api.headers("https://orbit.example.com:8443/path");
+        assert_eq!(h.get("Origin").map(String::as_str), Some("https://orbit.example.com:8443"));
+        assert_eq!(h.get("Accept").map(String::as_str), Some("application/json"));
+        assert_eq!(h.get("Authorization").map(String::as_str), Some("Bearer orb_secret"));
+        assert!(!h.contains_key("Cookie"));
+
+        let sess = Credential::Session("sess-123".into());
+        let h2 = sess.headers("http://localhost:3000");
+        assert_eq!(h2.get("Origin").map(String::as_str), Some("http://localhost:3000"));
+        assert_eq!(h2.get("Cookie").map(String::as_str), Some("__Host-orbit_session=sess-123"));
+        assert!(!h2.contains_key("Authorization"));
+    }
+
+    #[test]
+    fn enroll_url_and_payload_format_expected_values() {
+        assert_eq!(
+            enroll_url("https://orbit.example.com", "ws-42"),
+            "https://orbit.example.com/api/v1/workspaces/ws-42/mail/bridge/devices"
+        );
+        let payload: serde_json::Value =
+            serde_json::from_slice(&enroll_payload("Work PC", "BASE64KEY")).unwrap();
+        assert_eq!(payload["name"], "Work PC");
+        assert_eq!(payload["public_key"], "BASE64KEY");
+    }
+
+    #[test]
+    fn parse_enroll_response_validates_id_and_extracts_fields() {
+        let ok = parse_enroll_response(
+            r#"{"id":"dev-1","address":"inbox@orbit.example.com","name":"Laptop"}"#,
+        )
+        .unwrap();
+        assert_eq!(ok.id.as_deref(), Some("dev-1"));
+        assert_eq!(ok.address.as_deref(), Some("inbox@orbit.example.com"));
+        assert_eq!(ok.name.as_deref(), Some("Laptop"));
+
+        assert!(parse_enroll_response(r#"{"id":"","address":"a@b"}"#).is_err());
+        assert!(parse_enroll_response(r#"{"address":"a@b"}"#).is_err());
+        assert!(parse_enroll_response("not json").is_err());
+    }
 }

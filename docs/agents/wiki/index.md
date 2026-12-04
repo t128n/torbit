@@ -1,0 +1,12 @@
+# Torbit Agent Wiki
+
+Shared memory across agent sessions. Pages record dated historical observations and decisions rather than timeless claims about current code.
+
+## Decisions
+
+- [Decisions](decisions.md) — Scope, upstream tracking, and repository decisions.
+
+## Subsystems
+
+- [Torbit Bridge](torbit-bridge.md) — Rust + Rune Outlook bridge (`packages/torbit-bridge/`), CLI/UI parity, and test coverage.
+- [Tooling and CI](tooling-and-ci.md) — Docs checker, packaging scripts, GitHub Actions workflows, and Rust toolchain notes.

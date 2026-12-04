@@ -21,6 +21,8 @@ pub struct Reply {
 #[derive(Clone)]
 pub struct Http {
     client: Client,
+    #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+    download_client: Client,
 }
 
 impl Http {
@@ -31,7 +33,34 @@ impl Http {
             .timeout(Duration::from_secs(60))
             .build()
             .map_err(|e| format!("build http client: {e}"))?;
-        Ok(Self { client })
+        let download_client = Client::builder()
+            .user_agent("torbit-bridge")
+            .timeout(Duration::from_secs(120))
+            .build()
+            .map_err(|e| format!("build download http client: {e}"))?;
+        Ok(Self {
+            client,
+            download_client,
+        })
+    }
+
+    #[cfg_attr(not(target_os = "windows"), allow(dead_code))]
+    pub async fn download_bytes(&self, url: &str) -> Result<Vec<u8>, String> {
+        let res = self
+            .download_client
+            .get(url)
+            .send()
+            .await
+            .map_err(|e| format!("download {url}: {e}"))?;
+        let status = res.status();
+        if !status.is_success() {
+            return Err(format!("download {url} returned HTTP {}", status.as_u16()));
+        }
+        let bytes = res
+            .bytes()
+            .await
+            .map_err(|e| format!("read response from {url}: {e}"))?;
+        Ok(bytes.to_vec())
     }
 
     pub async fn request(

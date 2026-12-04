@@ -156,6 +156,11 @@ if (!existsSync(bridgeCliRef)) {
   for (const cmd of bridgeCommands) {
     if (!documented.has(cmd)) fail(`docs/reference/bridge-cli.md: missing entry for command '${cmd}'`);
   }
+  for (const docCmd of documented) {
+    if (!bridgeCommands.has(docCmd)) {
+      fail(`docs/reference/bridge-cli.md: stale entry '${docCmd}' not found in packages/torbit-bridge/src/cli.rs`);
+    }
+  }
 }
 
 // 3b. PowerShell scripts

@@ -37,7 +37,7 @@ Each release contains:
 patches/        ordered upstream patches
 scripts/        bootstrap, verify, apply, build, package, docs check
 windows/        native-service install/uninstall helpers and env example
-bridge/         Outlook bridge TypeScript CLI (torbit-bridge.exe)
+packages/torbit-bridge/   Outlook bridge Rust + Rune app & CLI (torbit-bridge.exe)
 docs/           quick starts, Learn, guides, and reference
 tests/          binary, service, and bridge signing test vectors
 .github/        build, patch-verification, and release workflows

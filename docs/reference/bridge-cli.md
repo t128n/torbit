@@ -1,6 +1,6 @@
 # Bridge CLI reference
 
-Hand-written reference for every `torbit-bridge` command in [`bridge/src/main.ts`](../../packages/torbit-bridge/src/cli.rs). For concepts, see [Outlook bridge](../learn/index.md#outlook-bridge).
+Hand-written reference for every `torbit-bridge` command in [`packages/torbit-bridge/src/cli.rs`](../../packages/torbit-bridge/src/cli.rs). For concepts, see [Outlook bridge](../learn/index.md#outlook-bridge).
 
 ## Commands
 
@@ -34,27 +34,22 @@ Checks `msoutlook-mcp`, enrollment, Windows CNG key, Orbit reachability, system 
 ### `install`
 
 ```text
-torbit-bridge install [--interval <seconds>] [--no-start]
+torbit-bridge install
 ```
 
-Copies `torbit-bridge.exe` to `%LOCALAPPDATA%\Torbit\Bridge\bin\torbit-bridge.exe`, registers the per-user [logon task](../learn/index.md#outlook-bridge), ensures the `msoutlook-mcp` logon task is registered and running, and starts the bridge task.
+Copies the `torbit-bridge` binary to the per-user bin directory (`%LOCALAPPDATA%\Torbit\Bridge\bin\torbit-bridge.exe` on Windows, `~/.local/share/bin/torbit-bridge` on macOS and Linux) and registers per-user auto-start for the [Outlook bridge](../learn/index.md#outlook-bridge):
 
-- `--interval <seconds>`: Sweep interval (seconds or duration such as `1m30s`; default `60`).
-- `--no-task` is not supported here; use `--no-start` to register the task without starting it immediately.
-
-Fails with exit code `1` on non-Windows platforms.
+- **Windows**: creates the `Torbit Bridge` logon task via Windows Task Scheduler (`schtasks.exe`).
+- **macOS**: writes and loads `~/Library/LaunchAgents/dev.torbit.bridge.plist` via `launchctl`.
+- **Linux**: writes `$XDG_CONFIG_HOME/autostart/torbit-bridge.desktop` (defaulting to `~/.config/autostart/torbit-bridge.desktop`).
 
 ### `uninstall`
 
 ```text
-torbit-bridge uninstall [--purge]
+torbit-bridge uninstall
 ```
 
-Stops and removes the `Torbit Bridge` [logon task](../learn/index.md#outlook-bridge) and installed executable. Leaves `msoutlook-mcp` installed.
-
-- `--purge`: Also deletes the local device key, config, and state on this PC (does not revoke the device in Orbit; use [`revoke`](#revoke) for that).
-
-Fails with exit code `1` on non-Windows platforms.
+Removes the platform auto-start registration (deletes the `Torbit Bridge` Windows scheduled task, unloads and removes the macOS LaunchAgent plist, or deletes the Linux XDG autostart `.desktop` file) and deletes the installed [Outlook bridge](../learn/index.md#outlook-bridge) executable. Leaves `msoutlook-mcp` and local device state untouched (use [`revoke`](#revoke) to revoke the device in Orbit and delete local key, config, and state).
 
 ### `upgrade`
 
@@ -109,22 +104,6 @@ torbit-bridge backfill --since <date>
 Delivers inbox mail received since `<date>` once and exits, using the [Outlook bridge](../learn/index.md#outlook-bridge) delivery pipeline.
 
 - `--since <date>`: Required local date or timestamp (`YYYY-MM-DD` or `YYYY-MM-DDTHH:MM`). Fails with exit code `1` if missing or malformed.
-
-### `start`
-
-```text
-torbit-bridge start
-```
-
-Starts the registered [logon task](../learn/index.md#outlook-bridge) immediately. Fails with exit code `1` if not on Windows or if the task is not installed.
-
-### `stop`
-
-```text
-torbit-bridge stop
-```
-
-Stops the running [logon task](../learn/index.md#outlook-bridge) until the next Windows sign-in or [`start`](#start). Fails with exit code `1` on non-Windows platforms.
 
 ### `logs`
 

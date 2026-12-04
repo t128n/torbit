@@ -39,8 +39,8 @@ foreach ($file in @("install.ps1", "uninstall.ps1", "torbit.env.example", "READM
     Copy-Item (Join-Path $windows $file) (Join-Path $stage $file)
 }
 
-# The Outlook bridge ships as one Bun-compiled binary (scripts/build-bridge.ps1), also as a standalone release asset
-# that `torbit-bridge upgrade` downloads.
+# The Outlook bridge ships as a single Rust/Rune binary (scripts/build-bridge.ps1 -> packages/torbit-bridge/dist/torbit-bridge.exe),
+# also as a standalone release asset that `torbit-bridge upgrade` downloads.
 $bridgeExe = Join-Path $script:TorbitRoot "packages/torbit-bridge/dist/torbit-bridge.exe"
 if (-not (Test-Path $bridgeExe)) {
     throw "missing $bridgeExe; run scripts/build-bridge.ps1 first"
@@ -57,8 +57,17 @@ foreach ($file in @("LICENSE", "NOTICE", "VERSION")) {
 
 $docs = Join-Path $stage "docs"
 New-Item -ItemType Directory -Force $docs | Out-Null
-foreach ($file in @("deploy-windows.md", "upgrade.md", "github-enterprise.md", "bridge.md", "bridge-signing.md")) {
-    Copy-Item (Join-Path (Join-Path $script:TorbitRoot "docs") $file) (Join-Path $docs $file)
+foreach ($rel in @(
+    "guides/deploy-windows.md",
+    "guides/upgrade.md",
+    "guides/github-enterprise.md",
+    "quick-starts/bridge.md",
+    "reference/bridge-cli.md",
+    "reference/bridge-signing.md"
+)) {
+    $dest = Join-Path $docs $rel
+    New-Item -ItemType Directory -Force (Split-Path -Parent $dest) | Out-Null
+    Copy-Item (Join-Path (Join-Path $script:TorbitRoot "docs") $rel) $dest
 }
 
 Write-Step "Creating $zip"

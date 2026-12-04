@@ -20,6 +20,7 @@ use crate::mcp::{AuthStatus, McpOutlookAdapter, read_mcp_health};
 use crate::sign::FileKeyStore;
 use crate::state::{read_config, read_recent_logs};
 use crate::sweep::{Engine, get_status};
+use crate::upgrade::{UpdateCheckOutcome, UpgradeOptions, UpgradeOutcome, check_for_updates, run_upgrade};
 
 #[derive(Clone, Debug)]
 pub struct UiSnapshot {
@@ -155,9 +156,22 @@ impl UiSnapshot {
     }
 }
 
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+enum UpdateCheckState {
+    #[default]
+    Idle,
+    Checking,
+    UpToDate(String),
+    Available(String, String),
+    Upgrading(String),
+    Upgraded(String),
+    Error(String),
+}
+
 #[derive(Clone)]
 struct WorkerShared {
     latest: Option<(UiSnapshot, String)>,
+    update_state: Option<(UpdateCheckState, String)>,
 }
 
 enum WorkerCmd {
@@ -172,6 +186,8 @@ enum WorkerCmd {
     UnenrollLocal,
     Install,
     Uninstall,
+    CheckForUpdates,
+    UpgradeNow,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Default)]
@@ -210,6 +226,7 @@ struct AppState {
     confirm_unenroll: bool,
     tab: Tab,
     snap: UiSnapshot,
+    update_state: UpdateCheckState,
     status_note: String,
     synthetic: bool,
     field_server: TextEdit,
@@ -234,6 +251,7 @@ impl Default for AppState {
             confirm_unenroll: false,
             tab: Tab::Status,
             snap: UiSnapshot::sample_connected(),
+            update_state: UpdateCheckState::Idle,
             status_note: String::new(),
             synthetic: true,
             field_server: TextEdit::new(""),
@@ -241,7 +259,10 @@ impl Default for AppState {
             field_token: TextEdit::new(""),
             field_name: TextEdit::new(""),
             tx_cmd: None,
-            shared: Arc::new(Mutex::new(WorkerShared { latest: None })),
+            shared: Arc::new(Mutex::new(WorkerShared {
+                latest: None,
+                update_state: None,
+            })),
             tray: None,
             app_handle: None,
         }
@@ -251,7 +272,10 @@ impl Default for AppState {
 impl AppState {
     fn live_with_handle(handle: Option<AppHandle<AppState>>) -> Self {
         let (tx_cmd, mut rx_cmd) = tokio::sync::mpsc::unbounded_channel::<WorkerCmd>();
-        let shared = Arc::new(Mutex::new(WorkerShared { latest: None }));
+        let shared = Arc::new(Mutex::new(WorkerShared {
+            latest: None,
+            update_state: None,
+        }));
         let shared_bg = Arc::clone(&shared);
         let auto_sync_flag = Arc::new(AtomicBool::new(true));
         let auto_sync_bg = Arc::clone(&auto_sync_flag);
@@ -323,6 +347,46 @@ impl AppState {
                                         g.latest = Some((snap, note));
                                     }
                                 }
+                                WorkerCmd::CheckForUpdates => {
+                                    let (u_state, note) = match check_for_updates(&http, None, None).await {
+                                        Ok(UpdateCheckOutcome::UpToDate { current, .. }) => {
+                                            let msg = format!("Up to date (v{current})");
+                                            (UpdateCheckState::UpToDate(current), msg)
+                                        }
+                                        Ok(UpdateCheckOutcome::UpdateAvailable { release, .. }) => {
+                                            let msg = format!("Update available: v{}", release.version);
+                                            (UpdateCheckState::Available(release.version, release.tag_name), msg)
+                                        }
+                                        Ok(UpdateCheckOutcome::OlderTarget { current, .. }) => {
+                                            let msg = format!("Up to date (v{current})");
+                                            (UpdateCheckState::UpToDate(current), msg)
+                                        }
+                                        Err(e) => (UpdateCheckState::Error(e.clone()), e),
+                                    };
+                                    if let Ok(mut g) = shared_bg.lock() {
+                                        g.update_state = Some((u_state, note));
+                                    }
+                                }
+                                WorkerCmd::UpgradeNow => {
+                                    let opts = UpgradeOptions::default();
+                                    let (u_state, note) = match run_upgrade(&http, &opts).await {
+                                        Ok(UpgradeOutcome::Upgraded { to, .. }) => {
+                                            let msg = format!("Upgraded to v{to}; restart Torbit Bridge to apply");
+                                            (UpdateCheckState::Upgraded(to), msg)
+                                        }
+                                        Ok(UpgradeOutcome::AlreadyOnVersion { version }) => {
+                                            let msg = format!("Already on v{version}");
+                                            (UpdateCheckState::UpToDate(version), msg)
+                                        }
+                                        Ok(UpgradeOutcome::Checked(_)) => {
+                                            (UpdateCheckState::Idle, String::new())
+                                        }
+                                        Err(e) => (UpdateCheckState::Error(e.clone()), e),
+                                    };
+                                    if let Ok(mut g) = shared_bg.lock() {
+                                        g.update_state = Some((u_state, note));
+                                    }
+                                }
                             }
                         }
                         _ = ticker.tick() => {
@@ -350,6 +414,7 @@ impl AppState {
             confirm_unenroll: false,
             tab: Tab::Status,
             snap: UiSnapshot::local_fast(),
+            update_state: UpdateCheckState::Idle,
             status_note: String::new(),
             synthetic: false,
             field_server: TextEdit::new(""),
@@ -508,14 +573,52 @@ impl AppState {
         if self.synthetic {
             return false;
         }
+        let mut changed = false;
         if let Ok(mut g) = self.shared.lock() {
             if let Some((snap, note)) = g.latest.take() {
                 self.snap = snap;
                 self.status_note = note;
-                return true;
+                changed = true;
+            }
+            if let Some((u_state, note)) = g.update_state.take() {
+                self.update_state = u_state;
+                if !note.is_empty() {
+                    self.status_note = note;
+                }
+                changed = true;
             }
         }
-        false
+        changed
+    }
+
+    fn check_for_updates(&mut self) {
+        if self.synthetic {
+            self.update_state = UpdateCheckState::Available("0.5.2".into(), "torbit-v0.5.2".into());
+            self.status_note = "Update available: v0.5.2".into();
+            return;
+        }
+        if let Some(tx) = &self.tx_cmd {
+            self.update_state = UpdateCheckState::Checking;
+            self.status_note = "Checking for updates...".into();
+            let _ = tx.send(WorkerCmd::CheckForUpdates);
+        }
+    }
+
+    fn trigger_upgrade(&mut self) {
+        let target_ver = match &self.update_state {
+            UpdateCheckState::Available(v, _) => v.clone(),
+            _ => "latest".into(),
+        };
+        if self.synthetic {
+            self.update_state = UpdateCheckState::Upgraded(target_ver.clone());
+            self.status_note = format!("Upgraded to v{target_ver}; restart to apply");
+            return;
+        }
+        if let Some(tx) = &self.tx_cmd {
+            self.update_state = UpdateCheckState::Upgrading(target_ver);
+            self.status_note = "Downloading and verifying update...".into();
+            let _ = tx.send(WorkerCmd::UpgradeNow);
+        }
     }
 }
 
@@ -761,6 +864,65 @@ fn install_card(s: &AppState, k: &Kit) -> El {
                     ),
                 ),
         );
+
+    let update_sub = match &s.update_state {
+        UpdateCheckState::Idle => "Check GitHub releases for a newer version".to_string(),
+        UpdateCheckState::Checking => "Checking GitHub releases...".to_string(),
+        UpdateCheckState::UpToDate(v) => format!("Up to date (v{v})"),
+        UpdateCheckState::Available(v, _) => format!("Update available: v{v}"),
+        UpdateCheckState::Upgrading(v) => format!("Downloading and verifying v{v}..."),
+        UpdateCheckState::Upgraded(v) => format!("Upgraded to v{v}. Restart to apply."),
+        UpdateCheckState::Error(e) => e.clone(),
+    };
+    let update_action = match &s.update_state {
+        UpdateCheckState::Available(_, _) => el().key("upgrade-btn").child(
+            Button::new("Upgrade")
+                .variant(ButtonVariant::Submit)
+                .control_size(ControlSize::Regular)
+                .on_press(|s: &mut AppState| s.trigger_upgrade())
+                .build(k),
+        ),
+        UpdateCheckState::Checking => el().key("check-updates-btn").child(
+            Button::new("Checking...")
+                .variant(ButtonVariant::Neutral)
+                .control_size(ControlSize::Regular)
+                .build(k),
+        ),
+        UpdateCheckState::Upgrading(_) => el().key("upgrade-btn").child(
+            Button::new("Upgrading...")
+                .variant(ButtonVariant::Neutral)
+                .control_size(ControlSize::Regular)
+                .build(k),
+        ),
+        _ => el().key("check-updates-btn").child(
+            Button::new("Check for Updates")
+                .variant(ButtonVariant::Neutral)
+                .control_size(ControlSize::Regular)
+                .on_press(|s: &mut AppState| s.check_for_updates())
+                .build(k),
+        ),
+    };
+
+    content = content.child(Divider::horizontal().build(k)).child(
+        row()
+            .w_full()
+            .gap(12.0)
+            .justify_between()
+            .items_center()
+            .child(
+                col()
+                    .grow(1.0)
+                    .min_w(0.0)
+                    .gap(2.0)
+                    .child(
+                        text(format!("Software update (v{})", env!("CARGO_PKG_VERSION")))
+                            .font(k.ty.ui_medium)
+                            .color(k.c.text_strong),
+                    )
+                    .child(text(update_sub).font(k.ty.small).color(k.c.text_weak).wrap()),
+            )
+            .child(update_action),
+    );
 
     if s.snap.enrolled {
         content = content.child(Divider::horizontal().build(k)).child(
@@ -1276,5 +1438,33 @@ mod tests {
         assert!(!rt.state.snap.enrolled);
         assert!(rt.find("enroll-card").is_some());
         assert!(rt.find("enroll-btn").is_some());
+    }
+
+    #[test]
+    fn check_for_updates_and_upgrade_work_headlessly() {
+        let env = Env {
+            system_dark: true,
+            scale: 2.0,
+        };
+        let mut rt = Runtime::new(AppState::default(), view, (560.0, 620.0), env);
+        rt.frame(0.0);
+
+        let (cx, cy) = rt.find("check-updates-btn").unwrap();
+        rt.pointer_down(cx, cy);
+        rt.pointer_up(cx, cy);
+        rt.frame(1.0 / 60.0);
+        assert_eq!(
+            rt.state.update_state,
+            UpdateCheckState::Available("0.5.2".into(), "torbit-v0.5.2".into())
+        );
+
+        let (ux, uy) = rt.find("upgrade-btn").unwrap();
+        rt.pointer_down(ux, uy);
+        rt.pointer_up(ux, uy);
+        rt.frame(1.0 / 60.0);
+        assert_eq!(
+            rt.state.update_state,
+            UpdateCheckState::Upgraded("0.5.2".into())
+        );
     }
 }

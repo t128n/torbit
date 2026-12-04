@@ -13,6 +13,7 @@ mod sign;
 mod state;
 mod sweep;
 mod ui;
+mod upgrade;
 
 use std::env;
 use std::process;

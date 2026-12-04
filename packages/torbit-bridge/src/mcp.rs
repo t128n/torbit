@@ -211,23 +211,10 @@ impl McpClient {
                         retryable: true,
                     });
                 }
-                let Ok(val) = serde_json::from_str::<Value>(line.trim()) else {
+                let Some(parsed) = parse_rpc_line(&line, id) else {
                     continue;
                 };
-                if val.get("id").and_then(|v| v.as_i64()) != Some(id) {
-                    continue;
-                }
-                if let Some(err) = val.get("error") {
-                    let msg = err
-                        .get("message")
-                        .and_then(|v| v.as_str())
-                        .unwrap_or("unknown JSON-RPC error");
-                    return Err(McpError {
-                        message: format!("msoutlook-mcp error: {msg}"),
-                        retryable: false,
-                    });
-                }
-                return Ok(val.get("result").cloned().unwrap_or(Value::Null));
+                return parsed;
             }
         };
 
@@ -256,6 +243,24 @@ impl McpClient {
     pub async fn close(mut self) {
         let _ = self.child.kill().await;
     }
+}
+
+fn parse_rpc_line(line: &str, expected_id: i64) -> Option<Result<Value, McpError>> {
+    let val = serde_json::from_str::<Value>(line.trim()).ok()?;
+    if val.get("id").and_then(|v| v.as_i64()) != Some(expected_id) {
+        return None;
+    }
+    if let Some(err) = val.get("error") {
+        let msg = err
+            .get("message")
+            .and_then(|v| v.as_str())
+            .unwrap_or("unknown JSON-RPC error");
+        return Some(Err(McpError {
+            message: format!("msoutlook-mcp error: {msg}"),
+            retryable: false,
+        }));
+    }
+    Some(Ok(val.get("result").cloned().unwrap_or(Value::Null)))
 }
 
 fn extract_payload(result: &Value) -> Option<Value> {
@@ -368,34 +373,12 @@ impl McpOutlookAdapter {
             }
 
             let val = self.client.call("list_mail", args).await?;
-            let page: RawListPage = serde_json::from_value(val).map_err(|e| McpError {
-                message: format!("invalid list_mail response: {e}"),
-                retryable: false,
-            })?;
+            let (page_items, truncated, next) = parse_list_page(val, since)?;
 
-            for raw in page.items.unwrap_or_default() {
-                let Some(entry_id) = raw.entry_id.filter(|s| !s.is_empty()) else {
-                    continue;
-                };
-                let Some(ts) = raw.received_time.or(raw.received_at) else {
-                    continue;
-                };
-                let Ok(dt) = DateTime::parse_from_rfc3339(&ts) else {
-                    continue;
-                };
-                let received_time = dt.with_timezone(&Utc);
-                if received_time < since {
-                    continue;
-                }
-                seen.entry(entry_id.clone()).or_insert(ItemRef {
-                    entry_id,
-                    received_time,
-                    size: raw.size_bytes.unwrap_or(0),
-                });
+            for item in page_items {
+                seen.entry(item.entry_id.clone()).or_insert(item);
             }
 
-            let truncated = page.truncated.unwrap_or(false);
-            let next = page.next_cursor.filter(|s| !s.is_empty());
             if !truncated || next.is_none() || next == cursor {
                 break;
             }
@@ -428,71 +411,113 @@ impl McpOutlookAdapter {
                 }
             })?;
 
-        let raw: RawDetail = serde_json::from_value(val)
-            .map_err(|e| ReadError::Fatal(format!("invalid read_mail response: {e}")))?;
-
-        let raw_atts = raw.attachments.unwrap_or_default();
-        if let Some(skipped) = raw_atts.iter().find_map(|a| a.skipped_reason.as_deref()) {
-            return Err(ReadError::Unusable(
-                413,
-                format!("msoutlook-mcp could not return all attachment bytes ({skipped})"),
-            ));
-        }
-
-        let received_time = raw
-            .received_time
-            .or(raw.received_at)
-            .and_then(|s| DateTime::parse_from_rfc3339(&s).ok())
-            .map(|d| d.with_timezone(&Utc))
-            .unwrap_or_else(|| DateTime::<Utc>::from_timestamp(0, 0).unwrap());
-
-        let to = match raw.to {
-            Some(Value::Array(arr)) => arr
-                .into_iter()
-                .filter_map(|v| v.as_str().map(|s| s.to_string()))
-                .filter(|s| !s.is_empty())
-                .collect::<Vec<_>>()
-                .join(", "),
-            Some(Value::String(s)) => s,
-            _ => String::new(),
-        };
-
-        let attachments = raw_atts
-            .into_iter()
-            .map(|a| {
-                let bytes = a
-                    .data_base64
-                    .as_deref()
-                    .and_then(|b| B64_STD.decode(b).ok())
-                    .unwrap_or_default();
-                Attachment {
-                    file_name: a.name.or(a.filename).filter(|s| !s.is_empty()).unwrap_or_else(|| "attachment".into()),
-                    mime_type: a.content_type.or(a.mime_type).unwrap_or_default(),
-                    content_id: a.content_id.unwrap_or_default(),
-                    is_inline: a.is_inline.unwrap_or(false),
-                    bytes,
-                }
-            })
-            .collect();
-
-        Ok(Item {
-            entry_id: raw.entry_id.unwrap_or_else(|| entry_id.to_string()),
-            received_time,
-            size: raw.size_bytes.unwrap_or(0),
-            subject: raw.subject.unwrap_or_default(),
-            sender_name: raw.sender_name.or(raw.sender).unwrap_or_default(),
-            sender_email: raw.sender_smtp.or(raw.sender_address).unwrap_or_default(),
-            to,
-            transport_headers: raw.transport_headers.unwrap_or_default(),
-            body: raw.body.unwrap_or_default(),
-            html_body: raw.body_html.or(raw.html).unwrap_or_default(),
-            attachments,
-        })
+        parse_detail(val, entry_id)
     }
 
     pub async fn close(self) {
         self.client.close().await;
     }
+}
+
+fn parse_list_page(
+    val: Value,
+    since: DateTime<Utc>,
+) -> Result<(Vec<ItemRef>, bool, Option<String>), McpError> {
+    let page: RawListPage = serde_json::from_value(val).map_err(|e| McpError {
+        message: format!("invalid list_mail response: {e}"),
+        retryable: false,
+    })?;
+    let mut items = Vec::new();
+    for raw in page.items.unwrap_or_default() {
+        let Some(entry_id) = raw.entry_id.filter(|s| !s.is_empty()) else {
+            continue;
+        };
+        let Some(ts) = raw.received_time.or(raw.received_at) else {
+            continue;
+        };
+        let Ok(dt) = DateTime::parse_from_rfc3339(&ts) else {
+            continue;
+        };
+        let received_time = dt.with_timezone(&Utc);
+        if received_time < since {
+            continue;
+        }
+        items.push(ItemRef {
+            entry_id,
+            received_time,
+            size: raw.size_bytes.unwrap_or(0),
+        });
+    }
+    let truncated = page.truncated.unwrap_or(false);
+    let next = page.next_cursor.filter(|s| !s.is_empty());
+    Ok((items, truncated, next))
+}
+
+fn parse_detail(val: Value, entry_id: &str) -> Result<Item, ReadError> {
+    let raw: RawDetail = serde_json::from_value(val)
+        .map_err(|e| ReadError::Fatal(format!("invalid read_mail response: {e}")))?;
+
+    let raw_atts = raw.attachments.unwrap_or_default();
+    if let Some(skipped) = raw_atts.iter().find_map(|a| a.skipped_reason.as_deref()) {
+        return Err(ReadError::Unusable(
+            413,
+            format!("msoutlook-mcp could not return all attachment bytes ({skipped})"),
+        ));
+    }
+
+    let received_time = raw
+        .received_time
+        .or(raw.received_at)
+        .and_then(|s| DateTime::parse_from_rfc3339(&s).ok())
+        .map(|d| d.with_timezone(&Utc))
+        .unwrap_or_else(|| DateTime::<Utc>::from_timestamp(0, 0).unwrap());
+
+    let to = match raw.to {
+        Some(Value::Array(arr)) => arr
+            .into_iter()
+            .filter_map(|v| v.as_str().map(|s| s.to_string()))
+            .filter(|s| !s.is_empty())
+            .collect::<Vec<_>>()
+            .join(", "),
+        Some(Value::String(s)) => s,
+        _ => String::new(),
+    };
+
+    let attachments = raw_atts
+        .into_iter()
+        .map(|a| {
+            let bytes = a
+                .data_base64
+                .as_deref()
+                .and_then(|b| B64_STD.decode(b).ok())
+                .unwrap_or_default();
+            Attachment {
+                file_name: a
+                    .name
+                    .or(a.filename)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or_else(|| "attachment".into()),
+                mime_type: a.content_type.or(a.mime_type).unwrap_or_default(),
+                content_id: a.content_id.unwrap_or_default(),
+                is_inline: a.is_inline.unwrap_or(false),
+                bytes,
+            }
+        })
+        .collect();
+
+    Ok(Item {
+        entry_id: raw.entry_id.unwrap_or_else(|| entry_id.to_string()),
+        received_time,
+        size: raw.size_bytes.unwrap_or(0),
+        subject: raw.subject.unwrap_or_default(),
+        sender_name: raw.sender_name.or(raw.sender).unwrap_or_default(),
+        sender_email: raw.sender_smtp.or(raw.sender_address).unwrap_or_default(),
+        to,
+        transport_headers: raw.transport_headers.unwrap_or_default(),
+        body: raw.body.unwrap_or_default(),
+        html_body: raw.body_html.or(raw.html).unwrap_or_default(),
+        attachments,
+    })
 }
 
 pub async fn read_mcp_health() -> McpHealth {
@@ -552,3 +577,126 @@ pub async fn read_mcp_health() -> McpHealth {
 
 #[allow(dead_code)]
 fn _unused_hashset_check(_: HashSet<String>) {}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::cmp::Ordering;
+
+    #[test]
+    fn compare_versions_and_meets_floor_work() {
+        assert_eq!(compare_versions("0.3.0", "0.3.0"), Ordering::Equal);
+        assert_eq!(compare_versions("v0.3.1", "0.3.0"), Ordering::Greater);
+        assert_eq!(compare_versions("0.2.9", "0.3.0"), Ordering::Less);
+        assert!(meets_floor(Some("0.3.0")));
+        assert!(meets_floor(Some("0.4.0")));
+        assert!(!meets_floor(Some("0.2.9")));
+        assert!(!meets_floor(None));
+    }
+
+    #[test]
+    fn parse_rpc_line_matches_id_and_extracts_result_or_error() {
+        assert!(parse_rpc_line("not json", 1).is_none());
+        assert!(parse_rpc_line(r#"{"jsonrpc":"2.0","id":2,"result":{}}"#, 1).is_none());
+
+        let ok = parse_rpc_line(r#"{"jsonrpc":"2.0","id":1,"result":{"ok":true}}"#, 1)
+            .unwrap()
+            .unwrap();
+        assert_eq!(ok["ok"], json!(true));
+
+        let err = parse_rpc_line(
+            r#"{"jsonrpc":"2.0","id":1,"error":{"code":-32601,"message":"Method not found"}}"#,
+            1,
+        )
+        .unwrap()
+        .unwrap_err();
+        assert!(err.message.contains("Method not found"));
+        assert!(!err.retryable);
+    }
+
+    #[test]
+    fn extract_payload_supports_structured_content_and_text_content() {
+        let structured = json!({
+            "structuredContent": {"status": "AUTHENTICATED"},
+            "content": [{"type": "text", "text": "{\"status\":\"ignored\"}"}]
+        });
+        assert_eq!(extract_payload(&structured).unwrap()["status"], "AUTHENTICATED");
+
+        let text_only = json!({
+            "content": [{"type": "text", "text": "{\"version\":\"0.3.1\"}"}]
+        });
+        assert_eq!(extract_payload(&text_only).unwrap()["version"], "0.3.1");
+
+        assert!(extract_payload(&json!({})).is_none());
+    }
+
+    #[test]
+    fn classify_tool_error_marks_auth_and_retryable_codes() {
+        let auth = classify_tool_error(&json!({"error": "AUTH_REQUIRED", "message": "Login needed."}));
+        assert!(!auth.retryable);
+        assert!(auth.message.contains("msoutlook login"));
+
+        let rate = classify_tool_error(&json!({"error": "RATE_LIMITED", "message": "Slow down"}));
+        assert!(rate.retryable);
+
+        let generic = classify_tool_error(&json!({"error": "BAD_REQUEST", "message": "Invalid"}));
+        assert!(!generic.retryable);
+    }
+
+    #[test]
+    fn parse_list_page_filters_by_since_and_handles_pagination() {
+        let since = DateTime::parse_from_rfc3339("2026-12-04T10:00:00Z")
+            .unwrap()
+            .with_timezone(&Utc);
+        let val = json!({
+            "items": [
+                {"entry_id": "old", "received_time": "2026-12-04T09:00:00Z", "size_bytes": 100},
+                {"entry_id": "new", "received_at": "2026-12-04T11:00:00Z", "size_bytes": 250},
+                {"entry_id": "", "received_time": "2026-12-04T12:00:00Z"}
+            ],
+            "truncated": true,
+            "next_cursor": "cur-2"
+        });
+        let (items, truncated, next) = parse_list_page(val, since).unwrap();
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].entry_id, "new");
+        assert_eq!(items[0].size, 250);
+        assert!(truncated);
+        assert_eq!(next.as_deref(), Some("cur-2"));
+    }
+
+    #[test]
+    fn parse_detail_maps_fields_attachments_and_skipped_reason() {
+        let val = json!({
+            "entry_id": "msg-1",
+            "received_time": "2026-12-04T12:00:00Z",
+            "subject": "Hello",
+            "sender_name": "Alice",
+            "sender_smtp": "alice@example.com",
+            "to": ["bob@example.com", "carol@example.com"],
+            "body": "Plain text",
+            "html": "<p>HTML</p>",
+            "attachments": [{
+                "filename": "note.txt",
+                "mime_type": "text/plain",
+                "is_inline": false,
+                "data_base64": B64_STD.encode(b"hello")
+            }]
+        });
+        let item = parse_detail(val, "fallback").unwrap();
+        assert_eq!(item.entry_id, "msg-1");
+        assert_eq!(item.to, "bob@example.com, carol@example.com");
+        assert_eq!(item.attachments.len(), 1);
+        assert_eq!(item.attachments[0].file_name, "note.txt");
+        assert_eq!(item.attachments[0].bytes, b"hello");
+
+        let skipped = json!({
+            "entry_id": "msg-2",
+            "attachments": [{"name": "big.zip", "skipped_reason": "too_large"}]
+        });
+        match parse_detail(skipped, "msg-2") {
+            Err(ReadError::Unusable(413, msg)) => assert!(msg.contains("too_large")),
+            other => panic!("expected ReadError::Unusable(413, ...), got {other:?}"),
+        }
+    }
+}

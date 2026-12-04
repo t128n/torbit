@@ -4,7 +4,7 @@ use std::collections::HashMap;
 use std::env;
 use std::fs::{self, OpenOptions};
 use std::io::Write;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 pub const NOT_ENROLLED: &str = "this computer is not enrolled; run: torbit-bridge setup";
 
@@ -136,7 +136,11 @@ pub fn parse_time(s: Option<&str>) -> Option<DateTime<Utc>> {
 }
 
 pub fn read_config() -> Result<Option<Config>, String> {
-    let path = config_dir()?.join("config.json");
+    read_config_from(&config_dir()?)
+}
+
+pub(crate) fn read_config_from(dir: &Path) -> Result<Option<Config>, String> {
+    let path = dir.join("config.json");
     if !path.exists() {
         return Ok(None);
     }
@@ -146,14 +150,23 @@ pub fn read_config() -> Result<Option<Config>, String> {
 }
 
 pub fn write_config(cfg: &Config) -> Result<(), String> {
-    let path = config_dir()?.join("config.json");
+    write_config_to(&config_dir()?, cfg)
+}
+
+pub(crate) fn write_config_to(dir: &Path, cfg: &Config) -> Result<(), String> {
+    fs::create_dir_all(dir).map_err(|e| format!("create {}: {e}", dir.display()))?;
+    let path = dir.join("config.json");
     let data = serde_json::to_string_pretty(cfg).map_err(|e| format!("serialize config: {e}"))?;
     fs::write(&path, data).map_err(|e| format!("write {}: {e}", path.display()))?;
     Ok(())
 }
 
 pub fn read_state() -> Result<State, String> {
-    let path = data_dir()?.join("state.json");
+    read_state_from(&data_dir()?)
+}
+
+pub(crate) fn read_state_from(dir: &Path) -> Result<State, String> {
+    let path = dir.join("state.json");
     if !path.exists() {
         return Ok(State::default());
     }
@@ -162,17 +175,27 @@ pub fn read_state() -> Result<State, String> {
     Ok(st)
 }
 
+#[allow(dead_code)]
 pub fn write_state(st: &State) -> Result<(), String> {
-    let path = data_dir()?.join("state.json");
+    write_state_to(&data_dir()?, st)
+}
+
+pub(crate) fn write_state_to(dir: &Path, st: &State) -> Result<(), String> {
+    fs::create_dir_all(dir).map_err(|e| format!("create {}: {e}", dir.display()))?;
+    let path = dir.join("state.json");
     let data = serde_json::to_string_pretty(st).map_err(|e| format!("serialize state: {e}"))?;
     fs::write(&path, data).map_err(|e| format!("write {}: {e}", path.display()))?;
     Ok(())
 }
 
 pub fn update_state(mutate: impl FnOnce(&mut State)) -> Result<(), String> {
-    let mut st = read_state()?;
+    update_state_in(&data_dir()?, mutate)
+}
+
+pub(crate) fn update_state_in(dir: &Path, mutate: impl FnOnce(&mut State)) -> Result<(), String> {
+    let mut st = read_state_from(dir)?;
     mutate(&mut st);
-    write_state(&st)
+    write_state_to(dir, &st)
 }
 
 pub fn logf(msg: &str) {
@@ -192,4 +215,85 @@ pub fn read_recent_logs(limit: usize) -> Vec<String> {
     let lines: Vec<String> = raw.lines().map(|l| l.to_string()).collect();
     let start = lines.len().saturating_sub(limit);
     lines[start..].to_vec()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    fn temp_test_dir(label: &str) -> PathBuf {
+        let uniq = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = env::temp_dir().join(format!("torbit-state-{label}-{uniq}"));
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn fmt_and_parse_time_round_trip() {
+        let dt = parse_time(Some("2026-12-04T14:30:00Z")).unwrap();
+        assert_eq!(fmt_time(dt), "2026-12-04T14:30:00Z");
+        assert!(parse_time(None).is_none());
+        assert!(parse_time(Some("   ")).is_none());
+        assert!(parse_time(Some("not-a-timestamp")).is_none());
+    }
+
+    #[test]
+    fn config_round_trip_in_temp_dir() {
+        let dir = temp_test_dir("cfg");
+        assert!(read_config_from(&dir).unwrap().is_none());
+
+        let cfg = Config {
+            server: "https://orbit.example.com".into(),
+            workspace_id: "ws-1".into(),
+            device_id: "dev-1".into(),
+            address: "inbox@orbit.example.com".into(),
+            device_name: "Laptop".into(),
+            key_name: "Torbit-Bridge-123".into(),
+            key_provider: "file-p256".into(),
+            enrolled_at: "2026-12-04T14:00:00Z".into(),
+        };
+        write_config_to(&dir, &cfg).unwrap();
+        let loaded = read_config_from(&dir).unwrap().unwrap();
+        assert_eq!(loaded.device_id, "dev-1");
+        assert_eq!(loaded.server, "https://orbit.example.com");
+        assert_eq!(loaded.address, "inbox@orbit.example.com");
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn state_round_trip_and_update_in_temp_dir() {
+        let dir = temp_test_dir("state");
+        let empty = read_state_from(&dir).unwrap();
+        assert_eq!(empty.version, 1);
+        assert!(empty.items.is_empty());
+
+        update_state_in(&dir, |st| {
+            st.cursor = Some("2026-12-04T14:15:00Z".into());
+            st.last_run = Some("2026-12-04T14:20:00Z".into());
+            st.pending = vec!["entry-2".into()];
+            st.items.insert(
+                "entry-1".into(),
+                ItemRecord {
+                    outcome: OutcomeKind::Delivered,
+                    status: 200,
+                    at: "2026-12-04T14:15:00Z".into(),
+                    received: None,
+                },
+            );
+        })
+        .unwrap();
+
+        let loaded = read_state_from(&dir).unwrap();
+        assert_eq!(loaded.cursor.as_deref(), Some("2026-12-04T14:15:00Z"));
+        assert_eq!(loaded.pending, vec!["entry-2".to_string()]);
+        assert_eq!(loaded.items["entry-1"].outcome, OutcomeKind::Delivered);
+        assert_eq!(loaded.items["entry-1"].status, 200);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
 }

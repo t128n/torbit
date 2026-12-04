@@ -1,0 +1,80 @@
+name: upstream watch
+
+on:
+  schedule:
+    - cron: "0 7 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  issues: write
+
+jobs:
+  watch:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Compare latest upstream release with upstream.lock
+        id: check
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          pinned_tag="$(sed -n 's/^tag = "\(.*\)"/\1/p' upstream.lock | head -n1)"
+          if [ -z "$pinned_tag" ]; then
+            echo "failed to read tag from upstream.lock" >&2
+            exit 1
+          fi
+
+          latest_tag="$(gh api repos/coollabsio/orbit/releases/latest --jq .tag_name)"
+          release_url="$(gh api repos/coollabsio/orbit/releases/latest --jq .html_url)"
+          if [ -z "$latest_tag" ]; then
+            echo "no upstream release found" >&2
+            exit 1
+          fi
+
+          {
+            echo "pinned_tag=$pinned_tag"
+            echo "latest_tag=$latest_tag"
+            echo "release_url=$release_url"
+          } >> "$GITHUB_OUTPUT"
+
+          if [ "$latest_tag" != "$pinned_tag" ]; then
+            echo "update_available=true" >> "$GITHUB_OUTPUT"
+            echo "Upstream release $latest_tag is newer than pinned $pinned_tag"
+          else
+            echo "update_available=false" >> "$GITHUB_OUTPUT"
+            echo "Upstream is up to date at $pinned_tag"
+          fi
+
+      - name: Notify maintainers via deduplicated issue
+        if: steps.check.outputs.update_available == 'true'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PINNED_TAG: ${{ steps.check.outputs.pinned_tag }}
+          LATEST_TAG: ${{ steps.check.outputs.latest_tag }}
+          RELEASE_URL: ${{ steps.check.outputs.release_url }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+          VERIFY_URL: ${{ github.server_url }}/${{ github.repository }}/actions/workflows/verify-patches.yml
+        run: |
+          title="[upstream] New Orbit release: ${LATEST_TAG}"
+          body=$(cat <<EOF
+          A new upstream Orbit release is available.
+
+          - **Latest upstream release**: [\`${LATEST_TAG}\`](${RELEASE_URL})
+          - **Pinned in \`upstream.lock\`**: \`${PINNED_TAG}\`
+          - **Patch verification workflow**: [verify patches](${VERIFY_URL})
+          - **Watch run**: ${RUN_URL}
+
+          Run \`verify patches\` (or \`./scripts/verify.ps1\`) against \`${LATEST_TAG}\` and update \`upstream.lock\` + \`patches/\` if needed.
+          EOF
+          )
+
+          existing="$(gh issue list --state open --search "in:title \"${title}\"" --json number,title --jq ".[] | select(.title == \"${title}\") | .number" | head -n1)"
+          if [ -n "$existing" ]; then
+            gh issue edit "$existing" --body "$body"
+            echo "Updated existing upstream notification issue #$existing"
+          else
+            gh issue create --title "$title" --body "$body"
+            echo "Created upstream notification issue for $LATEST_TAG"
+          fi

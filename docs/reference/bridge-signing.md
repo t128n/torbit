@@ -1,6 +1,6 @@
 # Bridge wire format (`torbit-bridge-v1`)
 
-Reference contract between the [Outlook bridge](../learn/index.md#outlook-bridge) (`bridge/`, TypeScript) and the Orbit server patch. Both sides must pass [`tests/bridge-vectors.json`](../../tests/bridge-vectors.json) (`cd bridge && bun test test/signing.test.ts`).
+Reference contract between the [Outlook bridge](../learn/index.md#outlook-bridge) (`packages/torbit-bridge/`, Rust) and the Orbit server patch. Both sides must pass [`tests/bridge-vectors.json`](../../tests/bridge-vectors.json) (`cargo test --locked` in `packages/torbit-bridge/`).
 
 ## Request
 

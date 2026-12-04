@@ -7,5 +7,7 @@
   "docs/github-enterprise.md": "docs/guides/github-enterprise.md",
   "docs/manual-github-app-import.md": "docs/guides/github-enterprise.md#3-manual-github-app-import-when-manifest-flow-is-blocked",
   "docs/patches.md": "docs/guides/patches.md",
+  "docs/reference/bridge-cli.md#start": "docs/reference/bridge-cli.md",
+  "docs/reference/bridge-cli.md#stop": "docs/reference/bridge-cli.md",
   "docs/upgrade.md": "docs/guides/upgrade.md"
 }

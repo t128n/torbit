@@ -84,7 +84,7 @@ Builds the Orbit web frontend (`apps/web/dist`) with Bun and compiles `orbit.exe
 ./scripts/build-bridge.ps1 [-Version <string>]
 ```
 
-Compiles the [Outlook bridge](../learn/index.md#outlook-bridge) (`bridge/`) with Bun into a single Windows executable at `bridge/dist/torbit-bridge.exe`.
+Compiles the [Outlook bridge](../learn/index.md#outlook-bridge) (`packages/torbit-bridge/`, Rust + Rune) with Cargo into a single Windows executable at `packages/torbit-bridge/dist/torbit-bridge.exe`.
 
 - `-Version`: Embedded version string (defaults to `VERSION`).
 

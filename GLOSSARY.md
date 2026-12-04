@@ -1,0 +1,31 @@
+# Glossary
+
+Canonical terms for `torbit`. Use each term in this one sense and with this exact spelling and casing.
+
+## Overlay and build
+
+- **Orbit**: The upstream application (`coollabsio/orbit`) that `torbit` packages for Windows.
+- **torbit**: This project—an unvendored overlay that pins one **Orbit** release, applies a **patch series**, and builds Windows binaries and install scripts.
+- **worbit**: The former name of **torbit** prior to `0.4.1+3`.
+- **upstream**: The `coollabsio/orbit` repository and its release tags.
+- **upstream lock**: The `upstream.lock` file at the repository root that pins the exact **upstream** repository URL, tag, and commit SHA.
+- **authoring fork**: The `t128n/orbit` fork where patches are authored and rebased before being exported to `patches/`.
+- **patch series**: The ordered set of `.patch` files in `patches/` listed in `patches/series`.
+- **unmanaged table**: A database table created in application code with a `torbit_*` prefix instead of an **Orbit** SQLx migration, keeping `schema_migrations` identical to **upstream**.
+
+## Server and Windows Service
+
+- **native Windows Service**: `orbit.exe` registered directly with the Windows Service Control Manager (`SCM`) via `orbit service install`, without a wrapper such as WinSW or NSSM.
+- **env file**: The `KEY=VALUE` configuration file (`torbit.env` in production, or the path in `ORBIT_ENV_FILE`) read by `orbit.exe` at startup.
+- **app key**: The 32-byte base64 secret (`ORBIT_APP_KEY` or the file at `ORBIT_APP_KEY_FILE`) used to encrypt saved secrets in the database.
+- **host binding**: The immutable GitHub origin recorded in the `torbit_github_host_binding` **unmanaged table** on first startup with GitHub data.
+
+## Outlook bridge
+
+- **Outlook bridge**: The `torbit-bridge.exe` CLI that reads mail from classic desktop Outlook via **msoutlook-mcp** and delivers it to **Orbit** over HTTPS.
+- **msoutlook-mcp**: The local daemon (`msoutlook-mcp.exe` 0.2.0 or later) that owns the single COM session to classic desktop Outlook.
+- **device**: A single Windows user's enrolled **Outlook bridge** installation, identified by a UUID (`device_id`) and an ECDSA P-256 key stored in Windows CNG.
+- **enrollment**: The one-time registration of a **device** public key with **Orbit** using a session or API token.
+- **device registry**: The JSON file at `ORBIT_MAIL_BRIDGE_REGISTRY_PATH` where **Orbit** stores enrolled **devices** and their public keys.
+- **logon task**: A per-user Windows Task Scheduler task that starts **msoutlook-mcp** or the **Outlook bridge** in the signed-in user's session.
+- **bridge wire format**: The `torbit-bridge-v1` signed HTTP request contract between the **Outlook bridge** and **Orbit**.

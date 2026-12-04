@@ -1,0 +1,11 @@
+{
+  "docs/bridge-signing.md": "docs/reference/bridge-signing.md",
+  "docs/bridge-spike.md": "docs/learn/index.md#outlook-bridge",
+  "docs/bridge.md": "docs/quick-starts/bridge.md",
+  "docs/build.md": "docs/quick-starts/maintainer.md",
+  "docs/deploy-windows.md": "docs/guides/deploy-windows.md",
+  "docs/github-enterprise.md": "docs/guides/github-enterprise.md",
+  "docs/manual-github-app-import.md": "docs/guides/github-enterprise.md#3-manual-github-app-import-when-manifest-flow-is-blocked",
+  "docs/patches.md": "docs/guides/patches.md",
+  "docs/upgrade.md": "docs/guides/upgrade.md"
+}

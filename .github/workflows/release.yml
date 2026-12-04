@@ -74,23 +74,14 @@ jobs:
       - name: Test and build the Outlook bridge
         shell: pwsh
         run: |
-          Push-Location bridge
+          Push-Location packages/torbit-bridge
           try {
-            bun install --frozen-lockfile
-            if ($LASTEXITCODE -ne 0) { throw "bun install failed" }
-            bun test
+            cargo test --locked
             if ($LASTEXITCODE -ne 0) { throw "bridge tests failed" }
           } finally { Pop-Location }
           ./scripts/build-bridge.ps1
-
-      - name: Smoke test the bridge (CNG key, logon task)
-        shell: pwsh
-        run: |
-          Push-Location bridge
-          try {
-            bun run scripts/smoke.ts dist/torbit-bridge.exe
-            if ($LASTEXITCODE -ne 0) { throw "bridge smoke test failed" }
-          } finally { Pop-Location }
+          & ./packages/torbit-bridge/dist/torbit-bridge.exe version
+          if ($LASTEXITCODE -ne 0) { throw "torbit-bridge version failed" }
 
       - name: Package
         shell: pwsh

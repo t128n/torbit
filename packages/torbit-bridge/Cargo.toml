@@ -1,0 +1,36 @@
+[package]
+name = "torbit-bridge"
+version = "0.5.1"
+edition = "2024"
+license = "Apache-2.0"
+
+[[bin]]
+name = "torbit-bridge"
+path = "src/main.rs"
+
+[dependencies]
+rune = { git = "https://github.com/anomalyco/rune", rev = "5200e3d7a6aa7d3e59fc19d89c943daf9c81a910" }
+rune-kit = { git = "https://github.com/anomalyco/rune", rev = "5200e3d7a6aa7d3e59fc19d89c943daf9c81a910" }
+rune-theme-opencode = { git = "https://github.com/anomalyco/rune", rev = "5200e3d7a6aa7d3e59fc19d89c943daf9c81a910" }
+tokio = { version = "1", features = ["full"] }
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json"] }
+p256 = { version = "0.13", features = ["ecdsa", "pkcs8"] }
+sha2 = "0.10"
+base64 = "0.22"
+chrono = { version = "0.4", default-features = false, features = ["clock", "std", "serde"] }
+uuid = { version = "1", features = ["v4"] }
+hex = "0.4"
+url = "2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+[patch.crates-io]
+wgpu-hal = { git = "https://github.com/anomalyco/rune", rev = "5200e3d7a6aa7d3e59fc19d89c943daf9c81a910" }
+naga = { git = "https://github.com/anomalyco/rune", rev = "5200e3d7a6aa7d3e59fc19d89c943daf9c81a910" }
+winit = { git = "https://github.com/anomalyco/rune", rev = "5200e3d7a6aa7d3e59fc19d89c943daf9c81a910" }
+sctk-adwaita = { git = "https://github.com/anomalyco/rune", rev = "5200e3d7a6aa7d3e59fc19d89c943daf9c81a910" }
+parley_engine = { git = "https://github.com/anomalyco/rune", rev = "5200e3d7a6aa7d3e59fc19d89c943daf9c81a910" }
+accesskit_windows = { git = "https://github.com/anomalyco/rune", rev = "5200e3d7a6aa7d3e59fc19d89c943daf9c81a910" }
+accesskit_atspi_common = { git = "https://github.com/anomalyco/rune", rev = "5200e3d7a6aa7d3e59fc19d89c943daf9c81a910" }
+accesskit_unix = { git = "https://github.com/anomalyco/rune", rev = "5200e3d7a6aa7d3e59fc19d89c943daf9c81a910" }
+accesskit_macos = { git = "https://github.com/anomalyco/rune", rev = "5200e3d7a6aa7d3e59fc19d89c943daf9c81a910" }

@@ -41,7 +41,7 @@ foreach ($file in @("install.ps1", "uninstall.ps1", "torbit.env.example", "READM
 
 # The Outlook bridge ships as one Bun-compiled binary (scripts/build-bridge.ps1), also as a standalone release asset
 # that `torbit-bridge upgrade` downloads.
-$bridgeExe = Join-Path $script:TorbitRoot "bridge/dist/torbit-bridge.exe"
+$bridgeExe = Join-Path $script:TorbitRoot "packages/torbit-bridge/dist/torbit-bridge.exe"
 if (-not (Test-Path $bridgeExe)) {
     throw "missing $bridgeExe; run scripts/build-bridge.ps1 first"
 }

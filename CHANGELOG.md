@@ -1,5 +1,12 @@
 # Changelog
 
+## 0.5.1+2
+
+- Replace the TypeScript/Bun Outlook bridge (`bridge/`) with a unified Rust application in `packages/torbit-bridge/` built with `tokio`, `reqwest`, `p256`, and Rune (`rune-kit` + `rune-theme-opencode`).
+- Migrate `torbit-bridge` to the new `msoutlook-mcp` (`v0.3+`) stdio JSON-RPC server and Microsoft Graph API message format.
+- Add interactive UI enrollment, management, system tray / menu bar support, XDG config/data paths, and cross-platform `~/.local/share/bin` install/uninstall with auto-start registration.
+- Update `scripts/build-bridge.ps1`, `scripts/package.ps1`, `scripts/check-docs.ts`, and GitHub Actions workflows for `packages/torbit-bridge/`.
+
 ## 0.5.1+1
 
 - Rebase onto upstream Orbit `v0.5.1`.

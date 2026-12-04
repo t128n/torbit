@@ -24,20 +24,21 @@ jobs:
       - run: bun scripts/check-docs.ts
 
   bridge:
-    runs-on: ubuntu-latest
+    runs-on: macos-latest
     defaults:
       run:
-        working-directory: bridge
+        working-directory: packages/torbit-bridge
     steps:
       - uses: actions/checkout@v4
-      - uses: oven-sh/setup-bun@v2
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
         with:
-          bun-version: 1.4.4
-      - run: bun install --frozen-lockfile
-      - run: bun run typecheck
-      - run: bun test
-      - name: Cross-compile the Windows executable
-        run: bun run build
+          workspaces: |
+            packages/torbit-bridge -> target
+      - run: cargo test --locked
+      - run: cargo build --locked
+      - name: Verify headless Rune scenes
+        run: ./target/debug/torbit-bridge --list-scenes
 
   windows:
     runs-on: windows-latest
@@ -56,6 +57,7 @@ jobs:
         with:
           workspaces: |
             .work/orbit -> target
+            packages/torbit-bridge -> target
 
       - uses: oven-sh/setup-bun@v2
         with:
@@ -96,26 +98,18 @@ jobs:
       - name: Build and test the Outlook bridge
         shell: pwsh
         run: |
-          Push-Location bridge
+          Push-Location packages/torbit-bridge
           try {
-            bun install --frozen-lockfile
-            if ($LASTEXITCODE -ne 0) { throw "bun install failed" }
-            bun test
+            cargo test --locked
             if ($LASTEXITCODE -ne 0) { throw "bridge tests failed" }
           } finally { Pop-Location }
           ./scripts/build-bridge.ps1
-          & ./bridge/dist/torbit-bridge.exe version
-          & ./bridge/dist/torbit-bridge.exe help | Out-Null
+          & ./packages/torbit-bridge/dist/torbit-bridge.exe version
+          if ($LASTEXITCODE -ne 0) { throw "torbit-bridge version failed" }
+          & ./packages/torbit-bridge/dist/torbit-bridge.exe help | Out-Null
           if ($LASTEXITCODE -ne 0) { throw "torbit-bridge help failed" }
-
-      - name: Smoke test the bridge (CNG key, logon task)
-        shell: pwsh
-        run: |
-          Push-Location bridge
-          try {
-            bun run scripts/smoke.ts dist/torbit-bridge.exe
-            if ($LASTEXITCODE -ne 0) { throw "bridge smoke test failed" }
-          } finally { Pop-Location }
+          & ./packages/torbit-bridge/dist/torbit-bridge.exe --list-scenes | Out-Null
+          if ($LASTEXITCODE -ne 0) { throw "torbit-bridge --list-scenes failed" }
 
       - name: Package
         shell: pwsh

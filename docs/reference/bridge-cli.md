@@ -1,6 +1,6 @@
 # Bridge CLI reference
 
-Hand-written reference for every `torbit-bridge` command in [`bridge/src/main.ts`](../../bridge/src/main.ts). For concepts, see [Outlook bridge](../learn/index.md#outlook-bridge).
+Hand-written reference for every `torbit-bridge` command in [`bridge/src/main.ts`](../../packages/torbit-bridge/src/cli.rs). For concepts, see [Outlook bridge](../learn/index.md#outlook-bridge).
 
 ## Commands
 

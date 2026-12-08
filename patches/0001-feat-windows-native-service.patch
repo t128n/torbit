@@ -1,1027 +1,2615 @@
-From 71844680f245b18df93c394849d78b261d745ce7 Mon Sep 17 00:00:00 2001
+From d4b88837d01739303c62119c5afbdf818c621773 Mon Sep 17 00:00:00 2001
 From: Torben Haack <t128n@ipv4.8shield.net>
-Date: Wed, 11 Nov 2026 19:21:12 +0100
-Subject: [PATCH] feat(windows): add native Windows Service support
+Date: Tue, 8 Dec 2026 08:15:11 +0100
+Subject: [PATCH] feat(windows): native Windows service, Windows portability,
+ env-file, and log-file
 
-Adds 'orbit service install' and 'orbit service uninstall' with --name and --env-file, an SCM control handler wired to the existing graceful-shutdown token, and ORBIT_LOG_FILE for services without a console. Fixes Windows backup restore renames with FILE_SHARE_DELETE and retries on transient sharing violations.
 ---
- Cargo.lock                           |  12 +
- apps/server/Cargo.toml               |   3 +
- apps/server/src/cli.rs               |  69 ++++-
- apps/server/src/lib.rs               |   2 +
- apps/server/src/windows_service.rs   | 421 +++++++++++++++++++++++++++
- crates/platform/src/backup.rs        |  73 ++++-
- crates/platform/src/config.rs        | 136 +++++++++
- crates/platform/src/db/write_lock.rs |   4 +-
- crates/platform/src/observability.rs |  41 ++-
- 9 files changed, 740 insertions(+), 21 deletions(-)
- create mode 100644 apps/server/src/windows_service.rs
+ go.mod                                        |   2 +-
+ server/cmd/orbit/clap.go                      |   6 +
+ server/cmd/orbit/devdata.go                   |  26 +-
+ server/cmd/orbit/devdata_paths_test.go        |  24 ++
+ server/cmd/orbit/exec_unix.go                 |   9 +
+ server/cmd/orbit/exec_windows.go              |  30 +++
+ server/cmd/orbit/main.go                      |  51 +++-
+ server/cmd/orbit/serve.go                     |  18 +-
+ server/cmd/orbit/service.go                   |  97 ++++++++
+ server/cmd/orbit/service_other.go             |  22 ++
+ server/cmd/orbit/service_test.go              | 179 ++++++++++++++
+ server/cmd/orbit/service_windows.go           | 226 ++++++++++++++++++
+ server/internal/mail/auth_dns.go              |  47 +---
+ server/internal/maildns/resolver.go           |  47 +---
+ server/internal/platform/backup/backup.go     |   8 +-
+ .../internal/platform/backup/backup_test.go   |  59 +++++
+ .../internal/platform/backup/platform_unix.go |  21 ++
+ .../platform/backup/platform_windows.go       |  51 ++++
+ server/internal/platform/backup/reader.go     |   3 +-
+ server/internal/platform/backup/restore.go    |  79 +++---
+ server/internal/platform/config/config.go     |   9 +
+ .../internal/platform/config/config_test.go   | 139 +++++++++++
+ server/internal/platform/config/envfile.go    |  85 +++++++
+ server/internal/platform/db/db.go             |  50 +++-
+ server/internal/platform/db/db_test.go        | 101 ++++++++
+ server/internal/platform/db/lock_unix.go      |  17 ++
+ server/internal/platform/db/lock_windows.go   |  36 +++
+ server/internal/platform/db/writelock.go      |   3 +
+ server/internal/platform/files/tiered_test.go |   2 +-
+ .../platform/observability/observability.go   |  48 +++-
+ .../observability/observability_test.go       |  59 +++++
+ server/internal/platform/sysdns/sysdns.go     | 102 ++++++++
+ .../internal/platform/sysdns/sysdns_test.go   |  71 ++++++
+ .../internal/platform/sysdns/sysdns_unix.go   |  14 ++
+ .../platform/sysdns/sysdns_windows.go         |  87 +++++++
+ server/tools/diffharness/process_linux.go     |  20 ++
+ server/tools/diffharness/process_unix.go      |  20 ++
+ server/tools/diffharness/process_windows.go   |  15 ++
+ server/tools/diffharness/servers.go           |   7 +-
+ 39 files changed, 1744 insertions(+), 146 deletions(-)
+ create mode 100644 server/cmd/orbit/devdata_paths_test.go
+ create mode 100644 server/cmd/orbit/exec_unix.go
+ create mode 100644 server/cmd/orbit/exec_windows.go
+ create mode 100644 server/cmd/orbit/service.go
+ create mode 100644 server/cmd/orbit/service_other.go
+ create mode 100644 server/cmd/orbit/service_test.go
+ create mode 100644 server/cmd/orbit/service_windows.go
+ create mode 100644 server/internal/platform/backup/platform_unix.go
+ create mode 100644 server/internal/platform/backup/platform_windows.go
+ create mode 100644 server/internal/platform/config/envfile.go
+ create mode 100644 server/internal/platform/db/lock_unix.go
+ create mode 100644 server/internal/platform/db/lock_windows.go
+ create mode 100644 server/internal/platform/sysdns/sysdns.go
+ create mode 100644 server/internal/platform/sysdns/sysdns_test.go
+ create mode 100644 server/internal/platform/sysdns/sysdns_unix.go
+ create mode 100644 server/internal/platform/sysdns/sysdns_windows.go
+ create mode 100644 server/tools/diffharness/process_linux.go
+ create mode 100644 server/tools/diffharness/process_unix.go
+ create mode 100644 server/tools/diffharness/process_windows.go
 
-diff --git a/Cargo.lock b/Cargo.lock
-index a2931226..ead33136 100644
---- a/Cargo.lock
-+++ b/Cargo.lock
-@@ -2977,6 +2977,7 @@ dependencies = [
-  "url",
-  "utoipa",
-  "webauthn-rs",
-+ "windows-service",
-  "yrs",
-  "zip",
-  "zstd",
-@@ -5570,6 +5571,17 @@ dependencies = [
-  "windows-link",
- ]
- 
-+[[package]]
-+name = "windows-service"
-+version = "0.8.1"
-+source = "registry+https://github.com/rust-lang/crates.io-index"
-+checksum = "857224b3b211c6f3616921f081ee54721ee3ad2ace2fac6a6337e032f7b4dcf2"
-+dependencies = [
-+ "bitflags 2.13.1",
-+ "widestring",
-+ "windows-sys 0.61.2",
-+]
-+
- [[package]]
- name = "windows-strings"
- version = "0.5.1"
-diff --git a/apps/server/Cargo.toml b/apps/server/Cargo.toml
-index 85b3fe71..6df339c3 100644
---- a/apps/server/Cargo.toml
-+++ b/apps/server/Cargo.toml
-@@ -79,3 +79,6 @@ sqlx = { version = "0.9", default-features = false, features = ["postgres"] }
- tempfile = "3"
- zstd = "0.14"
- tokio-tungstenite = "0.29"
-+
-+[target."cfg(windows)".dependencies]
-+windows-service = "0.8.1"
-diff --git a/apps/server/src/cli.rs b/apps/server/src/cli.rs
-index 855a0c1e..64bed87c 100644
---- a/apps/server/src/cli.rs
-+++ b/apps/server/src/cli.rs
-@@ -94,6 +94,34 @@ pub enum Command {
-         #[command(subcommand)]
-         command: SetupTokenCommand,
-     },
-+    /// Run Orbit as a native Windows Service (Windows only).
-+    #[cfg(windows)]
-+    Service {
-+        #[command(subcommand)]
-+        command: ServiceCommand,
-+    },
-+}
-+
-+/// Windows only: registers Orbit with the Service Control Manager so it starts automatically
-+/// and restarts under `services.msc`, `sc.exe` or `Start-Service`/`Stop-Service`.
-+#[cfg(windows)]
-+#[derive(Debug, Subcommand)]
-+pub enum ServiceCommand {
-+    /// Register Orbit as a Windows Service (automatic start, LocalSystem account).
-+    Install {
-+        /// The SCM service name. Defaults to `Orbit`.
-+        #[arg(long, default_value = "Orbit")]
-+        name: String,
-+        /// An env file with the ORBIT_* settings. The service reads it at every start.
-+        #[arg(long)]
-+        env_file: Option<PathBuf>,
-+    },
-+    /// Remove Orbit's Windows Service registration.
-+    Uninstall {
-+        /// The SCM service name. Defaults to `Orbit`.
-+        #[arg(long, default_value = "Orbit")]
-+        name: String,
-+    },
+diff --git a/go.mod b/go.mod
+index b07edad..2484e3e 100644
+--- a/go.mod
++++ b/go.mod
+@@ -17,6 +17,7 @@ require (
+ 	golang.org/x/image v0.48.0
+ 	golang.org/x/net v0.62.0
+ 	golang.org/x/sync v0.25.0
++	golang.org/x/sys v0.50.0
+ 	golang.org/x/text v0.44.0
+ 	modernc.org/sqlite v1.63.0
+ )
+@@ -42,7 +43,6 @@ require (
+ 	github.com/x448/float16 v0.8.4 // indirect
+ 	github.com/yosida95/uritemplate/v3 v3.0.2 // indirect
+ 	golang.org/x/oauth2 v0.35.0 // indirect
+-	golang.org/x/sys v0.50.0 // indirect
+ 	golang.org/x/time v0.15.0 // indirect
+ 	modernc.org/libc v1.80.1 // indirect
+ 	modernc.org/mathutil v1.7.1 // indirect
+diff --git a/server/cmd/orbit/clap.go b/server/cmd/orbit/clap.go
+index 9942830..22a9503 100644
+--- a/server/cmd/orbit/clap.go
++++ b/server/cmd/orbit/clap.go
+@@ -33,6 +33,7 @@ var globalOptions = []option{
+ 	{long: "attachment-max-file-bytes", value: "ATTACHMENT_MAX_FILE_BYTES"},
+ 	{long: "attachment-max-request-bytes", value: "ATTACHMENT_MAX_REQUEST_BYTES"},
+ 	{long: "backups", value: "BACKUPS"},
++	{long: "env-file", value: "ENV_FILE", help: "Load ORBIT_* settings from an environment file"},
  }
  
- #[derive(Debug, Subcommand)]
-@@ -185,6 +213,13 @@ pub enum CliError {
+ func leaf(name, about string, options ...option) *command {
+@@ -79,6 +80,11 @@ var rootCommand = &command{name: "orbit", about: "Orbit server and operations CL
+ 			"instance admin", email)),
+ 	leaf("openapi", "", option{long: "output", value: "OUTPUT", required: true}),
+ 	group("setup-token", "", leaf("init", "", origin), leaf("rotate", "", origin)),
++	group("service", "Run Orbit as a native Windows Service (Windows only)",
++		leaf("install", "Register Orbit as a Windows Service (automatic start, LocalSystem account)",
++			option{long: "name", value: "NAME", help: "The SCM service name (defaults to Orbit)"}),
++		leaf("uninstall", "Remove Orbit's Windows Service registration",
++			option{long: "name", value: "NAME", help: "The SCM service name (defaults to Orbit)"})),
+ 	{name: "version", hidden: true}, // Go only: prints the app version
+ }}
  
- /// The `orbit` process: parses the arguments and runs the command on its own Tokio runtime.
- pub fn main(frontend: Frontend) -> ExitCode {
-+    #[cfg(windows)]
-+    {
-+        let args: Vec<_> = std::env::args_os().skip(1).collect();
-+        if crate::windows_service::is_dispatch_invocation(&args) {
-+            return crate::windows_service::dispatch(&args, frontend);
-+        }
-+    }
-     run_with_bounded_runtime(run_process(frontend))
+diff --git a/server/cmd/orbit/devdata.go b/server/cmd/orbit/devdata.go
+index e8da153..eab6f93 100644
+--- a/server/cmd/orbit/devdata.go
++++ b/server/cmd/orbit/devdata.go
+@@ -291,7 +291,8 @@ func validateResetPaths(cfg config.Config) error {
+ 	if cwd, err = filepath.EvalSymlinks(cwd); err != nil {
+ 		return err
+ 	}
+-	if attachments == "/" || within(cwd, attachments) || within(database, attachments) || attachments == backups ||
++	if attachments == filepath.VolumeName(attachments)+string(filepath.Separator) ||
++		within(cwd, attachments) || within(database, attachments) || attachments == backups ||
+ 		within(attachments, backups) || within(backups, attachments) {
+ 		return unsafe
+ 	}
+@@ -300,7 +301,8 @@ func validateResetPaths(cfg config.Config) error {
+ 
+ // within is Path::starts_with: path is base or below it.
+ func within(path, base string) bool {
+-	return path == base || strings.HasPrefix(path, strings.TrimSuffix(base, "/")+"/")
++	sep := string(filepath.Separator)
++	return path == base || strings.HasPrefix(path, strings.TrimSuffix(base, sep)+sep)
  }
  
-@@ -204,13 +239,23 @@ where
- }
- 
- async fn run_process(frontend: Frontend) -> ExitCode {
--    let format = if std::env::var("ORBIT_ENV").as_deref() == Ok("development") {
-+    let environment = match orbit_platform::Config::environment_with_file(None) {
-+        Ok(environment) => environment,
-+        Err(error) => {
-+            eprintln!("reading the Orbit environment: {error}");
-+            return ExitCode::FAILURE;
-+        }
-+    };
-+    let format = if environment.get("ORBIT_ENV").map(String::as_str) == Some("development") {
-         orbit_platform::TracingFormat::Compact
-     } else {
-         orbit_platform::TracingFormat::Json
-     };
--    let _ = orbit_platform::init_tracing(format);
--    match run(Cli::parse(), std::env::vars().collect(), frontend).await {
-+    let log_file = environment
-+        .get("ORBIT_LOG_FILE")
-+        .map(std::path::PathBuf::from);
-+    let _ = orbit_platform::init_tracing(format, log_file.as_deref());
-+    match run(Cli::parse(), environment, frontend).await {
-         Ok(output) => {
-             if !output.is_empty() {
-                 println!("{output}");
-@@ -268,6 +313,20 @@ pub async fn run(
-         Command::Root { command } => root(config()?, command).await,
-         Command::Openapi { output } => write_openapi(output),
-         Command::SetupToken { command } => setup_token(config()?, command).await,
-+        #[cfg(windows)]
-+        Command::Service { command } => service(command),
-+    }
-+}
-+
-+#[cfg(windows)]
-+fn service(command: &ServiceCommand) -> Result<String, CliError> {
-+    match command {
-+        ServiceCommand::Install { name, env_file } => {
-+            crate::windows_service::install(name, env_file.as_deref()).map_err(CliError::Operation)
-+        }
-+        ServiceCommand::Uninstall { name } => {
-+            crate::windows_service::uninstall(name).map_err(CliError::Operation)
-+        }
-     }
- }
- 
-@@ -1526,6 +1585,10 @@ pub fn redacted_config(config: &Config) -> String {
-     }
-     lines.push(format!("ORBIT_UPDATE_CHECK={}", !config.no_update_check));
-     lines.extend(redacted_mail_config(&config.mail));
-+    match &config.log_file {
-+        Some(path) => lines.push(format!("ORBIT_LOG_FILE={}", path.display())),
-+        None => lines.push("# ORBIT_LOG_FILE is not set: logs go to stdout".to_owned()),
-+    }
-     if config.app_key.is_some() {
-         lines.push("ORBIT_APP_KEY=[REDACTED]".to_owned());
-     }
-diff --git a/apps/server/src/lib.rs b/apps/server/src/lib.rs
-index ea904b31..9f464b60 100644
---- a/apps/server/src/lib.rs
-+++ b/apps/server/src/lib.rs
-@@ -9,6 +9,8 @@ pub mod backup_item_routes;
- pub mod billing;
- pub mod chat_routes;
- pub mod cli;
-+#[cfg(windows)]
-+pub mod windows_service;
- pub mod cluster;
- pub mod collab;
- pub mod database_routes;
-diff --git a/apps/server/src/windows_service.rs b/apps/server/src/windows_service.rs
+ // canonicalizeFuturePath resolves path like canonicalize_future_path: the existing part through its symlinks,
+@@ -313,10 +315,17 @@ func canonicalizeFuturePath(path string) (string, error) {
+ 		if err != nil {
+ 			return "", err
+ 		}
+-		absolute = cwd + "/" + path
++		if path != "" && os.IsPathSeparator(path[0]) {
++			// Windows: \data is rooted on the current drive without being absolute.
++			absolute = filepath.VolumeName(cwd) + path
++		} else {
++			absolute = filepath.Join(cwd, path)
++		}
+ 	}
++	volume := filepath.VolumeName(absolute)
++	rest := strings.TrimPrefix(absolute, volume)
+ 	var parts []string
+-	for _, part := range strings.Split(absolute, "/") {
++	for _, part := range strings.Split(strings.ReplaceAll(rest, `\`, "/"), "/") {
+ 		switch part {
+ 		case "", ".":
+ 		case "..":
+@@ -330,7 +339,7 @@ func canonicalizeFuturePath(path string) (string, error) {
+ 	}
+ 	var missing []string
+ 	for {
+-		existing := "/" + strings.Join(parts, "/")
++		existing := volume + string(filepath.Separator) + strings.Join(parts, string(filepath.Separator))
+ 		if _, err := os.Lstat(existing); err == nil {
+ 			resolved, err := filepath.EvalSymlinks(existing)
+ 			if err != nil {
+@@ -371,7 +380,7 @@ func databaseShell(data config.DataConfig) error {
+ 	if err != nil {
+ 		return failed(errors.New("No such file or directory (os error 2)"))
+ 	}
+-	err = syscall.Exec(binary, args, env)
++	err = execDatabaseShell(binary, args, env)
+ 	var errno syscall.Errno
+ 	if errors.As(err, &errno) {
+ 		return failed(fmt.Errorf("%s (os error %d)", osErrorText(errno), int(errno)))
+@@ -430,6 +439,11 @@ func redactedConfig(cfg config.Config) string {
+ 	}
+ 	lines = append(lines, "ORBIT_UPDATE_CHECK="+strconv.FormatBool(!cfg.NoUpdateCheck))
+ 	lines = append(lines, redactedMailConfig(cfg.Mail)...)
++	if cfg.LogFile != "" {
++		lines = append(lines, "ORBIT_LOG_FILE="+cfg.LogFile)
++	} else {
++		lines = append(lines, "# ORBIT_LOG_FILE is not set: logs go to stdout")
++	}
+ 	if cfg.AppKey != nil {
+ 		lines = append(lines, "ORBIT_APP_KEY=[REDACTED]")
+ 	}
+diff --git a/server/cmd/orbit/devdata_paths_test.go b/server/cmd/orbit/devdata_paths_test.go
 new file mode 100644
-index 00000000..c5e82ce6
+index 0000000..397e273
 --- /dev/null
-+++ b/apps/server/src/windows_service.rs
-@@ -0,0 +1,421 @@
-+//! Runs Orbit as a native Windows Service and manages its registration with the Service
-+//! Control Manager (SCM). Compiled only on Windows (`main.rs` gates this module on
-+//! `#[cfg(windows)]`), so every item here can assume a real SCM is available.
++++ b/server/cmd/orbit/devdata_paths_test.go
+@@ -0,0 +1,24 @@
++package main
 +
-+use std::env;
-+use std::ffi::OsString;
-+use std::path::{Path, PathBuf};
-+use std::process::ExitCode;
-+use std::time::Duration;
++import (
++	"path/filepath"
++	"strings"
++	"testing"
 +
-+use crate::app::App;
-+use orbit_platform::Config;
-+use tokio_util::sync::CancellationToken;
-+use windows_service::service::{
-+    ServiceAccess, ServiceControl, ServiceControlAccept, ServiceErrorControl, ServiceExitCode,
-+    ServiceInfo, ServiceStartType, ServiceState, ServiceStatus, ServiceType,
-+};
-+use windows_service::service_control_handler::{self, ServiceControlHandlerResult};
-+use windows_service::service_manager::{ServiceManager, ServiceManagerAccess};
-+use windows_service::{define_windows_service, service_dispatcher};
++	"github.com/coollabsio/orbit/server/internal/platform/config"
++)
 +
-+/// The SCM name used when `--name` is omitted.
-+pub const DEFAULT_SERVICE_NAME: &str = "Orbit";
-+const SERVICE_TYPE: ServiceType = ServiceType::OWN_PROCESS;
-+/// Orbit's own main() watches for this argument to dispatch to the Service Control Manager
-+/// instead of running the normal CLI. `install` registers it as the first launch argument.
-+pub const RUN_ARG: &str = "__service-run";
-+
-+/// The launch arguments recorded for the service: `__service-run --name <name> [--env-file <path>]`.
-+#[derive(Debug, Clone)]
-+struct ServiceOptions {
-+    name: String,
-+    env_file: Option<PathBuf>,
++// On Windows a path such as \data\files is rooted on the current drive without being absolute. The reset
++// deletes that folder, so the check must look there and not below the working directory. On Unix the same
++// layout is simply absolute.
++func TestResetRefusesARootedAttachmentFolderThatHoldsTheDatabase(t *testing.T) {
++	dir := t.TempDir()
++	t.Chdir(t.TempDir())
++	var cfg config.Config
++	cfg.Data.Database = filepath.Join(dir, "files", "orbit.sqlite")
++	cfg.Data.Attachments = strings.TrimPrefix(filepath.Join(dir, "files"), filepath.VolumeName(dir))
++	cfg.Data.Backups = filepath.Join(dir, "backups")
++	if err := validateResetPaths(cfg); err == nil || !strings.HasPrefix(err.Error(), "unsafe attachment path for reset") {
++		t.Fatalf("accepted %s, which holds the database: %v", cfg.Data.Attachments, err)
++	}
 +}
+diff --git a/server/cmd/orbit/exec_unix.go b/server/cmd/orbit/exec_unix.go
+new file mode 100644
+index 0000000..4150305
+--- /dev/null
++++ b/server/cmd/orbit/exec_unix.go
+@@ -0,0 +1,9 @@
++//go:build unix
 +
-+impl ServiceOptions {
-+    fn parse(arguments: &[OsString]) -> Self {
-+        let mut options = Self {
-+            name: DEFAULT_SERVICE_NAME.to_owned(),
-+            env_file: None,
-+        };
-+        let mut index = 0;
-+        while index < arguments.len() {
-+            match arguments[index].to_str() {
-+                Some("--name") => {
-+                    if let Some(value) = arguments.get(index + 1) {
-+                        options.name = value.to_string_lossy().into_owned();
-+                        index += 2;
-+                        continue;
-+                    }
-+                }
-+                Some("--env-file") => {
-+                    if let Some(value) = arguments.get(index + 1) {
-+                        options.env_file = Some(PathBuf::from(value));
-+                        index += 2;
-+                        continue;
-+                    }
-+                }
-+                _ => {}
-+            }
-+            index += 1;
-+        }
-+        options
-+    }
++package main
 +
-+    fn launch_arguments(&self) -> Vec<OsString> {
-+        let mut arguments = vec![
-+            OsString::from(RUN_ARG),
-+            OsString::from("--name"),
-+            OsString::from(self.name.as_str()),
-+        ];
-+        if let Some(path) = &self.env_file {
-+            arguments.push(OsString::from("--env-file"));
-+            arguments.push(path.as_os_str().to_owned());
-+        }
-+        arguments
-+    }
++import "syscall"
++
++func execDatabaseShell(binary string, args, env []string) error {
++	return syscall.Exec(binary, args, env)
 +}
+diff --git a/server/cmd/orbit/exec_windows.go b/server/cmd/orbit/exec_windows.go
+new file mode 100644
+index 0000000..b4747db
+--- /dev/null
++++ b/server/cmd/orbit/exec_windows.go
+@@ -0,0 +1,30 @@
++//go:build windows
 +
-+/// True for the argv the Service Control Manager uses to start Orbit
-+/// (`orbit __service-run --name <name> [--env-file <path>]`).
-+pub fn is_dispatch_invocation(args: &[OsString]) -> bool {
-+    args.first()
-+        .is_some_and(|argument| argument.to_str() == Some(RUN_ARG))
++package main
++
++import (
++	"errors"
++	"os"
++	"os/exec"
++)
++
++func execDatabaseShell(binary string, args, env []string) error {
++	var childArgs []string
++	if len(args) > 1 {
++		childArgs = args[1:]
++	}
++	cmd := exec.Command(binary, childArgs...)
++	cmd.Env = env
++	cmd.Stdin = os.Stdin
++	cmd.Stdout = os.Stdout
++	cmd.Stderr = os.Stderr
++	err := cmd.Run()
++	if err == nil {
++		os.Exit(0)
++	}
++	var exitErr *exec.ExitError
++	if errors.As(err, &exitErr) {
++		os.Exit(exitErr.ExitCode())
++	}
++	return err
 +}
-+
-+/// `windows_service::Error`'s `Display` omits the underlying Win32 message (for example "Access
-+/// is denied") for its most common variant, which is the only part that tells an operator what
-+/// to do (run as Administrator, re-run `install` with the service stopped, ...).
-+fn describe(error: &windows_service::Error) -> String {
-+    match std::error::Error::source(error) {
-+        Some(source) => format!("{error}: {source}"),
-+        None => error.to_string(),
-+    }
-+}
-+
-+fn validated_name(name: &str) -> Result<&str, String> {
-+    if name.is_empty() || name.len() > 256 {
-+        return Err("the service name must be between 1 and 256 characters".to_owned());
-+    }
-+    if name.contains('\\') || name.contains('/') {
-+        return Err("the service name cannot contain a slash".to_owned());
-+    }
-+    Ok(name)
-+}
-+
-+/// Registers Orbit with the Service Control Manager: automatic start, running as LocalSystem,
-+/// launching this same executable with [`RUN_ARG`].
-+///
-+/// `env_file` is recorded in the launch arguments, so the service reads the same configuration
-+/// after a reboot without machine-wide environment variables.
-+pub fn install(name: &str, env_file: Option<&Path>) -> Result<String, String> {
-+    let name = validated_name(name)?;
-+    let manager = ServiceManager::local_computer(
-+        None::<&str>,
-+        ServiceManagerAccess::CONNECT | ServiceManagerAccess::CREATE_SERVICE,
-+    )
-+    .map_err(|error| {
-+        format!(
-+            "opening the Service Control Manager: {} (run this from an elevated prompt)",
-+            describe(&error)
-+        )
-+    })?;
-+    let executable_path =
-+        env::current_exe().map_err(|error| format!("finding orbit.exe's own path: {error}"))?;
-+    let env_file = match env_file {
-+        Some(path) => {
-+            let path = std::path::absolute(path)
-+                .map_err(|error| format!("resolving {}: {error}", path.display()))?;
-+            if !path.is_file() {
-+                return Err(format!(
-+                    "the environment file {} does not exist",
-+                    path.display()
-+                ));
-+            }
-+            Some(path)
-+        }
-+        None => None,
-+    };
-+    let options = ServiceOptions {
-+        name: name.to_owned(),
-+        env_file,
-+    };
-+    let service = manager
-+        .create_service(
-+            &ServiceInfo {
-+                name: OsString::from(name),
-+                display_name: OsString::from(name),
-+                service_type: SERVICE_TYPE,
-+                start_type: ServiceStartType::AutoStart,
-+                error_control: ServiceErrorControl::Normal,
-+                executable_path,
-+                launch_arguments: options.launch_arguments(),
-+                dependencies: vec![],
-+                account_name: None,
-+                account_password: None,
-+            },
-+            ServiceAccess::CHANGE_CONFIG,
-+        )
-+        .map_err(|error| format!("creating the {name} service: {}", describe(&error)))?;
-+    service
-+        .set_description("Orbit: a self-hosted workspace for teams.")
-+        .map_err(|error| format!("setting the service description: {}", describe(&error)))?;
-+    let source = match &options.env_file {
-+        Some(path) => format!("environment file {}", path.display()),
-+        None => "the process environment".to_owned(),
-+    };
-+    Ok(format!(
-+        "installed the {name} service (start type: automatic, account: LocalSystem). \
-+         Configuration: {source}. Start it with: Start-Service '{name}' \
-+         (or: sc.exe start \"{name}\")"
-+    ))
-+}
-+
-+/// Removes Orbit's registration with the Service Control Manager. Stops the service first if
-+/// it is running.
-+pub fn uninstall(name: &str) -> Result<String, String> {
-+    let name = validated_name(name)?;
-+    let manager = ServiceManager::local_computer(None::<&str>, ServiceManagerAccess::CONNECT)
-+        .map_err(|error| {
-+            format!(
-+                "opening the Service Control Manager: {} (run this from an elevated prompt)",
-+                describe(&error)
-+            )
-+        })?;
-+    let service = manager
-+        .open_service(
-+            name,
-+            ServiceAccess::QUERY_STATUS | ServiceAccess::STOP | ServiceAccess::DELETE,
-+        )
-+        .map_err(|error| format!("opening the {name} service: {}", describe(&error)))?;
-+    let status = service
-+        .query_status()
-+        .map_err(|error| format!("checking the {name} service status: {}", describe(&error)))?;
-+    if status.current_state != ServiceState::Stopped {
-+        service
-+            .stop()
-+            .map_err(|error| format!("stopping the {name} service: {}", describe(&error)))?;
-+        // SCM reports StopPending until the process exits. Give Orbit's drain 30 seconds, the
-+        // same bound the server uses for HTTP shutdown, then delete anyway.
-+        for _ in 0..60 {
-+            std::thread::sleep(Duration::from_millis(500));
-+            let status = service.query_status().map_err(|error| {
-+                format!("checking the {name} service status: {}", describe(&error))
-+            })?;
-+            if status.current_state == ServiceState::Stopped {
-+                break;
-+            }
-+        }
-+    }
-+    service
-+        .delete()
-+        .map_err(|error| format!("removing the {name} service: {}", describe(&error)))?;
-+    Ok(format!(
-+        "removed the {name} service registration (Windows finishes removing it once the \
-+         process has exited)"
-+    ))
-+}
-+
-+static FRONTEND_CELL: std::sync::OnceLock<crate::static_assets::Frontend> = std::sync::OnceLock::new();
-+
-+/// Blocks this thread for the life of the service, dispatching Service Control Manager events
-+/// to [`service_main`]. Returns only once the service has stopped. An `Err` here means Orbit
-+/// was not actually started by the Service Control Manager (for example, `orbit __service-run`
-+/// typed directly at a prompt).
-+pub fn dispatch(arguments: &[OsString], frontend: crate::static_assets::Frontend) -> ExitCode {
-+    let _ = FRONTEND_CELL.set(frontend);
-+    let options = ServiceOptions::parse(arguments);
-+    match service_dispatcher::start(&options.name, ffi_service_main) {
-+        Ok(()) => ExitCode::SUCCESS,
-+        Err(error) => {
-+            eprintln!(
-+                "orbit {RUN_ARG} must be started by the Windows Service Control Manager: {}. \
-+                 Install the service with 'orbit service install --name {}' and start it from \
-+                 Services, or run 'orbit serve' directly for a console session.",
-+                describe(&error),
-+                options.name
-+            );
-+            ExitCode::FAILURE
-+        }
-+    }
-+}
-+
-+define_windows_service!(ffi_service_main, service_main);
-+
-+fn service_main(_arguments: Vec<OsString>) {
-+    // The SCM passes StartService arguments here; they are empty for an auto-start service.
-+    // The name and env file live in the process command line, which is always available.
-+    let process_arguments: Vec<OsString> = std::env::args_os().skip(1).collect();
-+    let options = ServiceOptions::parse(&process_arguments);
-+    // No console and no stdout/stderr from here on: ORBIT_LOG_FILE is the only way to see
-+    // what Orbit does. A failure before tracing initializes cannot be reported anywhere.
-+    let environment = match Config::environment_with_file(options.env_file.as_deref()) {
-+        Ok(environment) => environment,
-+        Err(error) => {
-+            eprintln!("reading the Orbit environment: {error}");
-+            return;
-+        }
-+    };
-+    let format = if environment.get("ORBIT_ENV").map(String::as_str) == Some("development") {
-+        orbit_platform::TracingFormat::Compact
-+    } else {
-+        orbit_platform::TracingFormat::Json
-+    };
-+    let log_file = environment
-+        .get("ORBIT_LOG_FILE")
-+        .map(std::path::PathBuf::from);
-+    let _ = orbit_platform::init_tracing(format, log_file.as_deref());
-+
-+    if let Err(error) = run_service(&options.name, environment) {
-+        tracing::error!(%error, "the Orbit service stopped with an error");
-+    }
-+}
-+
-+fn run_service(
-+    name: &str,
-+    environment: std::collections::BTreeMap<String, String>,
-+) -> Result<(), String> {
-+    let shutdown = CancellationToken::new();
-+    let handler_shutdown = shutdown.clone();
-+    let event_handler = move |control_event| match control_event {
-+        ServiceControl::Interrogate => ServiceControlHandlerResult::NoError,
-+        ServiceControl::Stop | ServiceControl::Shutdown => {
-+            handler_shutdown.cancel();
-+            ServiceControlHandlerResult::NoError
-+        }
-+        _ => ServiceControlHandlerResult::NotImplemented,
-+    };
-+    let status_handle = service_control_handler::register(name, event_handler)
-+        .map_err(|error| format!("registering the service control handler: {error}"))?;
-+    report_status(
-+        &status_handle,
-+        ServiceState::StartPending,
-+        ServiceControlAccept::empty(),
-+        ServiceExitCode::NO_ERROR,
-+    )?;
-+
-+    let outcome = run_server(environment, shutdown, &status_handle);
-+
-+    report_status(
-+        &status_handle,
-+        ServiceState::Stopped,
-+        ServiceControlAccept::empty(),
-+        match &outcome {
-+            Ok(()) => ServiceExitCode::NO_ERROR,
-+            Err(_) => ServiceExitCode::Win32(1),
-+        },
-+    )?;
-+    outcome
-+}
-+
-+fn run_server(
-+    environment: std::collections::BTreeMap<String, String>,
-+    shutdown: CancellationToken,
-+    status_handle: &windows_service::service_control_handler::ServiceStatusHandle,
-+) -> Result<(), String> {
-+    let frontend = FRONTEND_CELL
-+        .get()
-+        .copied()
-+        .ok_or_else(|| "frontend directory was not initialized".to_string())?;
-+    let runtime = tokio::runtime::Builder::new_multi_thread()
-+        .enable_all()
-+        .build()
-+        .map_err(|error| format!("starting the Tokio runtime: {error}"))?;
-+    let outcome = runtime.block_on(async move {
-+        let config = Config::from_environment(environment)
-+            .map_err(|error| format!("invalid configuration: {error}"))?;
-+        config
-+            .validate()
-+            .map_err(|error| format!("invalid configuration: {error}"))?;
-+        let app = App::build(config, frontend)
-+            .await
-+            .map_err(|error| format!("starting Orbit: {error}"))?;
-+        if let Some(url) = app.setup_url() {
-+            tracing::info!(%url, "initial setup URL");
-+        }
-+        report_status(
-+            status_handle,
-+            ServiceState::Running,
-+            ServiceControlAccept::STOP,
-+            ServiceExitCode::NO_ERROR,
-+        )?;
-+        app.run(shutdown)
-+            .await
-+            .map_err(|error| format!("Orbit stopped with an error: {error}"))
-+    });
-+    runtime.shutdown_timeout(Duration::ZERO);
-+    outcome
-+}
-+
-+fn report_status(
-+    status_handle: &windows_service::service_control_handler::ServiceStatusHandle,
-+    state: ServiceState,
-+    controls_accepted: ServiceControlAccept,
-+    exit_code: ServiceExitCode,
-+) -> Result<(), String> {
-+    status_handle
-+        .set_service_status(ServiceStatus {
-+            service_type: SERVICE_TYPE,
-+            current_state: state,
-+            controls_accepted,
-+            exit_code,
-+            checkpoint: 0,
-+            wait_hint: Duration::default(),
-+            process_id: None,
-+        })
-+        .map_err(|error| format!("reporting {state:?} to the Service Control Manager: {error}"))
-+}
-+
-+#[cfg(test)]
-+mod tests {
-+    use super::*;
-+
-+    fn args(values: &[&str]) -> Vec<OsString> {
-+        values.iter().map(OsString::from).collect()
-+    }
-+
-+    #[test]
-+    fn dispatch_requires_the_run_argument_first() {
-+        assert!(is_dispatch_invocation(&args(&[RUN_ARG])));
-+        assert!(is_dispatch_invocation(&args(&[
-+            RUN_ARG, "--name", "Torbit"
-+        ])));
-+        assert!(!is_dispatch_invocation(&args(&["serve"])));
-+        assert!(!is_dispatch_invocation(&args(&["--name", RUN_ARG])));
-+    }
-+
-+    #[test]
-+    fn parses_name_and_env_file_in_any_order() {
-+        let options = ServiceOptions::parse(&args(&[
-+            RUN_ARG,
-+            "--env-file",
-+            r"C:\ProgramData\Torbit\torbit.env",
-+            "--name",
-+            "Torbit",
-+        ]));
-+        assert_eq!(options.name, "Torbit");
-+        assert_eq!(
-+            options.env_file.as_deref(),
-+            Some(Path::new(r"C:\ProgramData\Torbit\torbit.env"))
-+        );
-+    }
-+
-+    #[test]
-+    fn defaults_to_orbit_without_a_file() {
-+        let options = ServiceOptions::parse(&args(&[RUN_ARG]));
-+        assert_eq!(options.name, DEFAULT_SERVICE_NAME);
-+        assert!(options.env_file.is_none());
-+    }
-+
-+    #[test]
-+    fn launch_arguments_round_trip() {
-+        let original = ServiceOptions {
-+            name: "Torbit".to_owned(),
-+            env_file: Some(PathBuf::from(r"C:\ProgramData\Torbit\torbit.env")),
-+        };
-+        let parsed = ServiceOptions::parse(&original.launch_arguments());
-+        assert_eq!(parsed.name, original.name);
-+        assert_eq!(parsed.env_file, original.env_file);
-+    }
-+}
-diff --git a/crates/platform/src/backup.rs b/crates/platform/src/backup.rs
-index 90b6b3e2..5b1d39ef 100644
---- a/crates/platform/src/backup.rs
-+++ b/crates/platform/src/backup.rs
-@@ -4,7 +4,7 @@ use std::fs::{self, File, OpenOptions};
- use std::io::{Read, Write};
- use std::path::{Component, Path, PathBuf};
- use std::sync::Arc;
--use std::time::Instant;
-+use std::time::{Duration, Instant};
- 
- use chrono::{Datelike, TimeZone, Utc};
- use fs2::FileExt;
-@@ -529,10 +529,7 @@ impl BackupService {
-                 key.as_ref(),
-             )?;
- 
--            let staged_database_lock = OpenOptions::new()
--                .read(true)
--                .write(true)
--                .open(&staged_database)
-+            let staged_database_lock = open_staged_database_lock(&staged_database)
-                 .map_err(|source| io_error(&staged_database, source))?;
-             staged_database_lock
-                 .try_lock_exclusive()
-@@ -555,7 +552,7 @@ impl BackupService {
- 
-             let switch_result: Result<(), BackupError> = (|| {
-                 if database_existed {
--                    fs::rename(&database_path, &old_database)
-+                    retrying_rename(&database_path, &old_database)
-                         .map_err(|source| io_error(&database_path, source))?;
-                     database_old_moved = true;
-                 } else {
-@@ -566,22 +563,22 @@ impl BackupService {
-                     let original = sidecar_path(&database_path, suffix);
-                     if original.exists() {
-                         let preserved = sidecar_path(&old_database, suffix);
--                        fs::rename(&original, &preserved)
-+                        retrying_rename(&original, &preserved)
-                             .map_err(|source| io_error(&original, source))?;
-                         moved_sidecars.push((original, preserved));
-                     }
-                 }
--                fs::rename(&staged_database, &database_path)
-+                retrying_rename(&staged_database, &database_path)
-                     .map_err(|source| io_error(&database_path, source))?;
-                 database_new_installed = true;
- 
-                 if attachment_path.exists() {
--                    fs::rename(&attachment_path, &old_attachments)
-+                    retrying_rename(&attachment_path, &old_attachments)
-                         .map_err(|source| io_error(&attachment_path, source))?;
-                     attachments_old_moved = true;
-                 }
-                 late_hook()?;
--                fs::rename(&staged_attachments, &attachment_path)
-+                retrying_rename(&staged_attachments, &attachment_path)
-                     .map_err(|source| io_error(&attachment_path, source))?;
-                 attachments_new_installed = true;
-                 Ok(())
-@@ -1474,7 +1471,7 @@ fn rollback_restore(
-     if attachments_old_moved {
-         capture_error(
-             &mut first_error,
--            fs::rename(old_attachments, attachment_path)
-+            retrying_rename(old_attachments, attachment_path)
-                 .map_err(|source| io_error(attachment_path, source)),
-         );
-     }
-@@ -1484,14 +1481,14 @@ fn rollback_restore(
-     if database_old_moved {
-         capture_error(
-             &mut first_error,
--            fs::rename(old_database, database_path)
-+            retrying_rename(old_database, database_path)
-                 .map_err(|source| io_error(database_path, source)),
-         );
-     }
-     for (original, preserved) in moved_sidecars.iter().rev() {
-         capture_error(
-             &mut first_error,
--            fs::rename(preserved, original).map_err(|source| io_error(original, source)),
-+            retrying_rename(preserved, original).map_err(|source| io_error(original, source)),
-         );
-     }
-     match first_error {
-@@ -1595,6 +1592,56 @@ fn io_error(path: impl Into<PathBuf>, source: std::io::Error) -> BackupError {
-     }
+diff --git a/server/cmd/orbit/main.go b/server/cmd/orbit/main.go
+index 5adbe9b..cd40cb7 100644
+--- a/server/cmd/orbit/main.go
++++ b/server/cmd/orbit/main.go
+@@ -34,6 +34,7 @@ var commands = map[string][]string{
+ 	"root":          {"show", "set"},
+ 	"openapi":       nil,
+ 	"setup-token":   {"init", "rotate"},
++	"service":       {"install", "uninstall"},
+ 	"version":       nil,
  }
  
-+/// Renames a file or directory, retrying briefly on Windows if antivirus real-time protection
-+/// (on by default, including on Windows Server) is still scanning it: that holds a transient
-+/// sharing lock on a just-written or just-renamed file for a few milliseconds, which POSIX has
-+/// no equivalent of. Elsewhere, or for any other error, the first attempt's result returns
-+/// immediately.
-+fn retrying_rename(from: &Path, to: &Path) -> std::io::Result<()> {
-+    const ATTEMPTS: u32 = 10;
-+    let mut delay = Duration::from_millis(10);
-+    for attempt in 1..=ATTEMPTS {
-+        match fs::rename(from, to) {
-+            Ok(()) => return Ok(()),
-+            Err(error) if attempt < ATTEMPTS && is_transient_sharing_violation(&error) => {
-+                std::thread::sleep(delay);
-+                delay *= 2;
-+            }
-+            Err(error) => return Err(error),
-+        }
-+    }
-+    unreachable!("the loop above always returns by its last attempt")
-+}
-+
-+#[cfg(windows)]
-+fn is_transient_sharing_violation(error: &std::io::Error) -> bool {
-+    // ERROR_SHARING_VIOLATION, ERROR_LOCK_VIOLATION.
-+    matches!(error.raw_os_error(), Some(32) | Some(33))
-+}
-+
-+#[cfg(not(windows))]
-+fn is_transient_sharing_violation(_error: &std::io::Error) -> bool {
-+    false
-+}
-+
-+/// Opens the staged database for the advisory restore lock. Unlike POSIX, Windows refuses to
-+/// rename a file while a handle to it is open unless that handle allows it: the restore switch
-+/// below renames this very file into place while `staged_database_lock` is still held, so the
-+/// handle needs `FILE_SHARE_DELETE` (POSIX has no such restriction and needs no equivalent).
-+fn open_staged_database_lock(path: &Path) -> std::io::Result<File> {
-+    let mut options = OpenOptions::new();
-+    options.read(true).write(true);
-+    #[cfg(windows)]
-+    {
-+        use std::os::windows::fs::OpenOptionsExt;
-+        const FILE_SHARE_READ: u32 = 0x1;
-+        const FILE_SHARE_WRITE: u32 = 0x2;
-+        const FILE_SHARE_DELETE: u32 = 0x4;
-+        options.share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE);
-+    }
-+    options.open(path)
-+}
-+
- /// A restored database is older than the collaborative documents open clients still hold, which
- /// they would push back on reconnect. Every document therefore gets a new epoch (clients with the
- /// old one are told to reset), and so does the generation of not yet opened pages.
-diff --git a/crates/platform/src/config.rs b/crates/platform/src/config.rs
-index 59fdae2e..574fc85a 100644
---- a/crates/platform/src/config.rs
-+++ b/crates/platform/src/config.rs
-@@ -36,6 +36,8 @@ const UPLOADS_MAX_FILE_BYTES_ENV: &str = "ORBIT_UPLOAD_MAX_FILE_BYTES";
- const UPLOADS_MAX_REQUEST_BYTES_ENV: &str = "ORBIT_UPLOAD_MAX_REQUEST_BYTES";
- const METRICS_LISTEN_ENV: &str = "ORBIT_METRICS_LISTEN";
- const UPDATE_CHECK_ENV: &str = "ORBIT_UPDATE_CHECK";
-+const LOG_FILE_ENV: &str = "ORBIT_LOG_FILE";
-+const ENV_FILE_ENV: &str = "ORBIT_ENV_FILE";
- const RATE_LIMITS_ENV_PREFIX: &str = "ORBIT_RATE_LIMIT_";
- const APP_KEY_ENV: &str = "ORBIT_APP_KEY";
- const APP_KEY_FILE_ENV: &str = "ORBIT_APP_KEY_FILE";
-@@ -91,6 +93,9 @@ pub struct Config {
-     pub metrics: MetricsConfig,
-     pub rate_limits: RateLimitConfig,
-     pub mail: MailConfig,
-+    /// Where to write logs instead of stdout (`ORBIT_LOG_FILE`). Stdout is not visible when
-+    /// Orbit runs as a Windows Service, so a bare-metal Windows deployment needs this set.
-+    pub log_file: Option<PathBuf>,
-     /// The key for secrets saved in the database (`ORBIT_APP_KEY`). Required: [`Config::validate`]
-     /// refuses a configuration without it.
-     pub app_key: Option<AppKey>,
-@@ -922,6 +927,33 @@ impl Config {
-         Ok(config)
-     }
+@@ -43,7 +44,7 @@ Usage: orbit [OPTIONS] <COMMAND>
  
-+    /// Builds the environment for [`Config::from_environment`] from the process environment,
-+    /// overlaying an environment file when one is given.
-+    ///
-+    /// A Windows Service has no console and no shell environment, so a service install records
-+    /// `--env-file <path>` in its launch arguments. `ORBIT_ENV_FILE` does the same for a normal
-+    /// CLI invocation. Values in the file replace the process environment.
-+    pub fn environment_with_file(
-+        env_file: Option<&Path>,
-+    ) -> Result<BTreeMap<String, String>, std::io::Error> {
-+        let mut environment: BTreeMap<String, String> = std::env::vars().collect();
-+        let path = env_file
-+            .map(Path::to_path_buf)
-+            .or_else(|| environment.get(ENV_FILE_ENV).map(PathBuf::from));
-+        if let Some(path) = path {
-+            let contents = std::fs::read_to_string(&path).map_err(|error| {
-+                std::io::Error::new(
-+                    error.kind(),
-+                    format!("reading environment file {}: {error}", path.display()),
-+                )
-+            })?;
-+            apply_environment_file(&path, &contents, &mut environment)?;
-+        }
-+        // The loader setting is not an Orbit setting; `Config` rejects unknown ORBIT_* names.
-+        environment.remove(ENV_FILE_ENV);
-+        Ok(environment)
-+    }
-+
-     /// Settings that are valid but unsafe on most networks. `orbit serve` logs each one at startup.
-     #[must_use]
-     pub fn warnings(&self) -> Vec<String> {
-@@ -1077,6 +1109,57 @@ fn is_http_origin(value: &str) -> bool {
-     })
+ Commands:
+   serve, healthcheck, config, migrate, backup, attachments, db-reset, seed, db,
+-  recovery-link, root, openapi, setup-token, version
++  recovery-link, root, openapi, setup-token, service, version
+ 
+ Options:
+       --database <DATABASE>
+@@ -51,16 +52,17 @@ Options:
+       --attachment-max-file-bytes <ATTACHMENT_MAX_FILE_BYTES>
+       --attachment-max-request-bytes <ATTACHMENT_MAX_REQUEST_BYTES>
+       --backups <BACKUPS>
++      --env-file <ENV_FILE>
+   -h, --help  Print help`
+ 
+ // cli is the parsed command line: the global path overrides and the command words and flags.
+ type cli struct {
+-	database, attachments, backups *string
+-	maxFileBytes, maxRequestBytes  *uint64
+-	// The value flags of one command: serve --listen/--origin, openapi --output.
+-	listen, origin, output, email *string
+-	words                         []string
+-	flags                         map[string]bool
++	database, attachments, backups, envFile *string
++	maxFileBytes, maxRequestBytes           *uint64
++	// The value flags of one command: serve --listen/--origin, openapi --output, service --name.
++	listen, origin, output, email, serviceName *string
++	words                                      []string
++	flags                                      map[string]bool
  }
  
-+/// Parses `KEY=VALUE` lines (blank lines and `#` comments are ignored, a leading `export ` is
-+/// accepted, and matching single or double quotes around the value are stripped).
-+fn apply_environment_file(
-+    path: &Path,
-+    contents: &str,
-+    environment: &mut BTreeMap<String, String>,
-+) -> Result<(), std::io::Error> {
-+    for (index, raw) in contents.lines().enumerate() {
-+        let line = raw.trim().trim_start_matches('\u{feff}');
-+        if line.is_empty() || line.starts_with('#') {
-+            continue;
-+        }
-+        let line = line.strip_prefix("export ").unwrap_or(line).trim_start();
-+        let Some((key, value)) = line.split_once('=') else {
-+            return Err(std::io::Error::new(
-+                std::io::ErrorKind::InvalidData,
-+                format!(
-+                    "environment file {}:{}: expected KEY=VALUE",
-+                    path.display(),
-+                    index + 1
-+                ),
-+            ));
-+        };
-+        let key = key.trim();
-+        if key.is_empty() {
-+            return Err(std::io::Error::new(
-+                std::io::ErrorKind::InvalidData,
-+                format!(
-+                    "environment file {}:{}: empty setting name",
-+                    path.display(),
-+                    index + 1
-+                ),
-+            ));
-+        }
-+        environment.insert(key.to_owned(), unquote(value.trim()).to_owned());
-+    }
-+    Ok(())
-+}
-+
-+fn unquote(value: &str) -> &str {
-+    let bytes = value.as_bytes();
-+    if bytes.len() >= 2
-+        && ((bytes[0] == b'"' && bytes[bytes.len() - 1] == b'"')
-+            || (bytes[0] == b'\'' && bytes[bytes.len() - 1] == b'\''))
-+    {
-+        &value[1..value.len() - 1]
-+    } else {
-+        value
-+    }
-+}
-+
- fn apply_environment(
-     config: &mut Config,
-     environment: &BTreeMap<String, String>,
-@@ -1142,6 +1225,8 @@ fn apply_environment(
-             config.metrics.listen = Some(parse_environment(key, value)?);
-         } else if key == UPDATE_CHECK_ENV {
-             config.no_update_check = !parse_environment::<bool>(key, value)?;
-+        } else if key == LOG_FILE_ENV {
-+            config.log_file = Some(PathBuf::from(value));
-         } else if let Some(setting) = key
-             .strip_prefix(RATE_LIMITS_ENV_PREFIX)
-             .and_then(|name| config.rate_limits.setting_mut(&name.to_ascii_lowercase()))
-@@ -1397,6 +1482,57 @@ mod tests {
-         assert_eq!(fcm.service_account.expose(), "{}");
-     }
- 
-+    #[test]
-+    fn log_file_is_unset_by_default_and_reads_from_the_environment() {
-+        let config = production(&[]);
-+        assert_eq!(config.log_file, None);
-+        let config = production(&[("ORBIT_LOG_FILE", "C:\\ProgramData\\Orbit\\logs\\orbit.log")]);
-+        assert_eq!(
-+            config.log_file,
-+            Some(PathBuf::from("C:\\ProgramData\\Orbit\\logs\\orbit.log"))
-+        );
-+    }
-+
-+    #[test]
-+    fn environment_file_parses_comments_export_and_quotes() {
-+        let directory = tempfile::tempdir().unwrap();
-+        let path = directory.path().join("torbit.env");
-+        std::fs::write(
-+            &path,
-+            "\u{feff}# Orbit configuration\r\nORBIT_ENV=production\r\nexport ORBIT_BIND=\"127.0.0.1\"\r\nORBIT_APP_KEY_FILE='C:\\ProgramData\\Torbit\\config\\app.key'\r\n",
-+        )
-+        .unwrap();
-+        let contents = std::fs::read_to_string(&path).unwrap();
-+        let mut environment = BTreeMap::new();
-+        apply_environment_file(&path, &contents, &mut environment).unwrap();
-+        assert_eq!(
-+            environment.get("ORBIT_ENV").map(String::as_str),
-+            Some("production")
-+        );
-+        assert_eq!(
-+            environment.get("ORBIT_BIND").map(String::as_str),
-+            Some("127.0.0.1")
-+        );
-+        assert_eq!(
-+            environment.get("ORBIT_APP_KEY_FILE").map(String::as_str),
-+            Some("C:\\ProgramData\\Torbit\\config\\app.key")
-+        );
-+    }
-+
-+    #[test]
-+    fn environment_file_rejects_a_line_without_a_value() {
-+        let path = Path::new("torbit.env");
-+        let mut environment = BTreeMap::new();
-+        let error = apply_environment_file(
-+            path,
-+            "ORBIT_ENV=production\nnot a setting\n",
-+            &mut environment,
-+        )
-+        .unwrap_err();
-+        assert_eq!(error.kind(), std::io::ErrorKind::InvalidData);
-+        assert!(error.to_string().contains("torbit.env:2"));
-+    }
-+
-     #[test]
-     fn a_narrow_proxy_and_loopback_metrics_give_no_warning() {
-         let config = production(&[("ORBIT_METRICS_LISTEN", "127.0.0.1:9090")]);
-diff --git a/crates/platform/src/db/write_lock.rs b/crates/platform/src/db/write_lock.rs
-index 6c76f5ea..fe849e77 100644
---- a/crates/platform/src/db/write_lock.rs
-+++ b/crates/platform/src/db/write_lock.rs
-@@ -100,6 +100,8 @@ fn call_site_tag(caller: &Location<'_>) -> String {
-     let file: String = caller
-         .file()
-         .chars()
-+        // Windows paths use backslashes; keep the separators as `/`.
-+        .map(|character| if character == '\\' { '/' } else { character })
-         .filter(|character| character.is_ascii_alphanumeric() || "_./:-".contains(*character))
-         .collect();
-     let room = APPLICATION_NAME_BYTES - PREFIX.len() - line.len();
-@@ -271,7 +273,7 @@ mod tests {
-     #[test]
-     fn write_lock_sql_takes_the_locks_of_the_scope_in_order() {
-         let caller = Location::caller();
--        let tag = format!("orbit:{}:{}", caller.file(), caller.line());
-+        let tag = call_site_tag(caller);
-         let prefix =
-             format!("SET LOCAL lock_timeout = '30s'; SET LOCAL application_name = '{tag}'; ");
-         let global = format!("{prefix}SELECT 1 FROM pg_advisory_xact_lock(8030594652542121842)");
-diff --git a/crates/platform/src/observability.rs b/crates/platform/src/observability.rs
-index 04c977f6..8bffc7c8 100644
---- a/crates/platform/src/observability.rs
-+++ b/crates/platform/src/observability.rs
-@@ -1,3 +1,7 @@
-+use std::fs::{self, OpenOptions};
-+use std::path::Path;
-+use std::sync::Mutex;
-+
- use tracing_subscriber::EnvFilter;
- use tracing_subscriber::util::SubscriberInitExt;
- 
-@@ -8,18 +12,47 @@ pub enum TracingFormat {
+ // usageError is a command line that does not parse; the exit code is 2.
+@@ -69,7 +71,8 @@ type usageError string
+ func parseArgs(args []string) (*cli, error) {
+ 	c := &cli{flags: map[string]bool{}}
+ 	stringFlags := map[string]**string{"--database": &c.database, "--attachments": &c.attachments, "--backups": &c.backups,
+-		"--email": &c.email, "--listen": &c.listen, "--origin": &c.origin, "--output": &c.output}
++		"--env-file": &c.envFile, "--email": &c.email, "--listen": &c.listen, "--origin": &c.origin,
++		"--output": &c.output, "--name": &c.serviceName}
+ 	numbers := map[string]**uint64{"--attachment-max-file-bytes": &c.maxFileBytes,
+ 		"--attachment-max-request-bytes": &c.maxRequestBytes}
+ 	for i := 0; i < len(args); i++ {
+@@ -119,6 +122,9 @@ func main() {
  }
  
- /// Installs local logging without configuring any external telemetry exporter.
--pub fn init_tracing(format: TracingFormat) -> Result<(), tracing_subscriber::util::TryInitError> {
-+///
-+/// Writes to `log_file` (created, appended to) when given, else to stdout. A file is required
-+/// to see logs at all when Orbit runs as a Windows Service: the service has no console, so
-+/// anything written to stdout goes nowhere. Falls back to stdout when the file cannot be opened.
-+pub fn init_tracing(
-+    format: TracingFormat,
-+    log_file: Option<&Path>,
-+) -> Result<(), tracing_subscriber::util::TryInitError> {
-     let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info"));
--    match format {
--        TracingFormat::Compact => tracing_subscriber::fmt()
-+    let file = log_file.and_then(open_log_file);
-+    match (format, file) {
-+        (TracingFormat::Compact, Some(file)) => tracing_subscriber::fmt()
-+            .compact()
-+            .with_writer(Mutex::new(file))
-+            .with_env_filter(filter)
-+            .finish()
-+            .try_init(),
-+        (TracingFormat::Compact, None) => tracing_subscriber::fmt()
-             .compact()
-             .with_env_filter(filter)
-             .finish()
-             .try_init(),
--        TracingFormat::Json => tracing_subscriber::fmt()
-+        (TracingFormat::Json, Some(file)) => tracing_subscriber::fmt()
-+            .json()
-+            .with_writer(Mutex::new(file))
-+            .with_env_filter(filter)
-+            .finish()
-+            .try_init(),
-+        (TracingFormat::Json, None) => tracing_subscriber::fmt()
-             .json()
-             .with_env_filter(filter)
-             .finish()
-             .try_init(),
-     }
+ func run(args []string) int {
++	if isServiceDispatch(args) {
++		return dispatchService(args)
++	}
+ 	if exit := checkArgs(args); exit != nil {
+ 		return printClapExit(exit)
+ 	}
+@@ -170,6 +176,8 @@ func run(args []string) int {
+ 		return runIdentityCommand(path, parsed, parsed.email)
+ 	case "config check", "config show", "attachments compress", "attachments forget-bucket", "db-reset", "seed", "db":
+ 		return runDataCommand(path, parsed)
++	case "service install", "service uninstall":
++		return runServiceCommand(path, parsed)
+ 	case "migrate status", "migrate run":
+ 	default:
+ 		panic("orbit: no handler for the command " + path)
+@@ -211,9 +219,34 @@ func contains(list []string, value string) bool {
+ 	return false
+ }
+ 
++// loadProcessEnvironment reads the process environment overlaid with envFile (or ORBIT_ENV_FILE) and
++// exports loaded entries (except ORBIT_ENV_FILE) into the process environment so logging (RUST_LOG),
++// outbound proxies (HTTPS_PROXY/HTTP_PROXY/NO_PROXY), and backup S3 settings also take effect.
++func loadProcessEnvironment(envFile string) (map[string]string, error) {
++	env, loaded, err := config.EnvironWithFile(envFile)
++	if err != nil {
++		return nil, err
++	}
++	for _, entry := range loaded {
++		if entry.Key == "ORBIT_ENV_FILE" {
++			continue
++		}
++		_ = os.Setenv(entry.Key, entry.Value)
++	}
++	return env, nil
++}
++
+ // effectiveConfig is the environment's configuration with the command line's path overrides.
+ func effectiveConfig(c *cli) (config.Config, error) {
+-	cfg, err := config.FromEnvironment(config.Environ())
++	envFile := ""
++	if c.envFile != nil {
++		envFile = *c.envFile
++	}
++	env, err := loadProcessEnvironment(envFile)
++	if err != nil {
++		return config.Config{}, err
++	}
++	cfg, err := config.FromEnvironment(env)
+ 	if err != nil {
+ 		return cfg, err
+ 	}
+diff --git a/server/cmd/orbit/serve.go b/server/cmd/orbit/serve.go
+index 0133e89..0efbc69 100644
+--- a/server/cmd/orbit/serve.go
++++ b/server/cmd/orbit/serve.go
+@@ -64,14 +64,12 @@ func runServerCommand(path string, c *cli) int {
+ }
+ 
+ func serve(c *cli) error {
+-	cfg, err := config.FromEnvironment(config.Environ())
++	cfg, err := effectiveConfig(c)
+ 	if err != nil {
+ 		return err
+ 	}
+-	initLogging(cfg)
+-	if cfg, err = effectiveConfig(c); err != nil {
+-		return err
+-	}
++	closeLog := initLogging(cfg)
++	defer func() { _ = closeLog() }()
+ 	if c.listen != nil {
+ 		listen, err := netip.ParseAddrPort(*c.listen)
+ 		if err != nil {
+@@ -99,13 +97,17 @@ func serve(c *cli) error {
+ 	return server.Run(ctx)
+ }
+ 
+-// initLogging logs to stdout: compact text in development, JSON otherwise.
+-func initLogging(cfg config.Config) {
++// initLogging logs to ORBIT_LOG_FILE when set, else stdout: compact text in development, JSON otherwise.
++func initLogging(cfg config.Config) func() error {
+ 	format := observability.JSON
+ 	if cfg.Environment == config.EnvironmentDevelopment {
+ 		format = observability.Compact
+ 	}
+-	observability.Init(format)
++	return observability.InitWithFile(format, cfg.LogFile)
++}
++
++func initLoggingFromEnv(env map[string]string) func() error {
++	return observability.InitWithFile(observability.FormatFor(env["ORBIT_ENV"]), env["ORBIT_LOG_FILE"])
+ }
+ 
+ func writeOpenAPI(output string) (string, error) {
+diff --git a/server/cmd/orbit/service.go b/server/cmd/orbit/service.go
+new file mode 100644
+index 0000000..cd9ac84
+--- /dev/null
++++ b/server/cmd/orbit/service.go
+@@ -0,0 +1,97 @@
++package main
++
++import (
++	"errors"
++	"fmt"
++	"os"
++	"strings"
++)
++
++const (
++	defaultServiceName = "Orbit"
++	serviceRunArg      = "__service-run"
++	serviceDescription = "Orbit: a self-hosted workspace for teams."
++)
++
++// serviceOptions are the launch arguments recorded for the Windows service:
++// `__service-run --name <name> [--env-file <path>]`.
++type serviceOptions struct {
++	Name    string
++	EnvFile string
++}
++
++// isServiceDispatch reports whether argv starts with the hidden SCM entrypoint (`__service-run`).
++func isServiceDispatch(args []string) bool {
++	return len(args) > 0 && args[0] == serviceRunArg
++}
++
++func parseServiceOptions(args []string) serviceOptions {
++	opts := serviceOptions{Name: defaultServiceName}
++	for i := 0; i < len(args); i++ {
++		arg := args[i]
++		if arg == "--name" && i+1 < len(args) {
++			i++
++			opts.Name = args[i]
++			continue
++		}
++		if value, ok := strings.CutPrefix(arg, "--name="); ok {
++			opts.Name = value
++			continue
++		}
++		if arg == "--env-file" && i+1 < len(args) {
++			i++
++			opts.EnvFile = args[i]
++			continue
++		}
++		if value, ok := strings.CutPrefix(arg, "--env-file="); ok {
++			opts.EnvFile = value
++			continue
++		}
++	}
++	return opts
++}
++
++func (o serviceOptions) launchArgs() []string {
++	args := []string{serviceRunArg, "--name", o.Name}
++	if o.EnvFile != "" {
++		args = append(args, "--env-file", o.EnvFile)
++	}
++	return args
++}
++
++func validateServiceName(name string) error {
++	if len(name) == 0 || len(name) > 256 {
++		return errors.New("the service name must be between 1 and 256 characters")
++	}
++	if strings.ContainsAny(name, `/\`) {
++		return errors.New("the service name cannot contain a slash")
++	}
++	return nil
++}
++
++func runServiceCommand(path string, c *cli) int {
++	name := defaultServiceName
++	if c.serviceName != nil {
++		name = *c.serviceName
++	}
++	var (
++		output string
++		err    error
++	)
++	switch path {
++	case "service install":
++		output, err = installService(name, c.envFile)
++	case "service uninstall":
++		output, err = uninstallService(name)
++	default:
++		err = fmt.Errorf("unknown command %s", path)
++	}
++	if err != nil {
++		fmt.Fprintln(os.Stderr, failureMessage(err.Error()))
++		return 1
++	}
++	if output != "" {
++		fmt.Println(output)
++	}
++	return 0
++}
+diff --git a/server/cmd/orbit/service_other.go b/server/cmd/orbit/service_other.go
+new file mode 100644
+index 0000000..680d359
+--- /dev/null
++++ b/server/cmd/orbit/service_other.go
+@@ -0,0 +1,22 @@
++//go:build !windows
++
++package main
++
++import (
++	"errors"
++	"fmt"
++	"os"
++)
++
++func installService(_ string, _ *string) (string, error) {
++	return "", errors.New("Windows Service management is only supported on Windows")
++}
++
++func uninstallService(_ string) (string, error) {
++	return "", errors.New("Windows Service management is only supported on Windows")
++}
++
++func dispatchService(_ []string) int {
++	fmt.Fprintf(os.Stderr, "orbit %s is only supported on Windows\n", serviceRunArg)
++	return 1
++}
+diff --git a/server/cmd/orbit/service_test.go b/server/cmd/orbit/service_test.go
+new file mode 100644
+index 0000000..7a5901c
+--- /dev/null
++++ b/server/cmd/orbit/service_test.go
+@@ -0,0 +1,179 @@
++package main
++
++import (
++	"os"
++	"path/filepath"
++	"runtime"
++	"strings"
++	"testing"
++
++	"github.com/coollabsio/orbit/server/internal/platform/config"
++)
++
++const testCLIAppKey = "AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE="
++
++func TestServiceDispatchRequiresRunArgFirst(t *testing.T) {
++	if !isServiceDispatch([]string{serviceRunArg}) {
++		t.Fatal("expected dispatch for bare __service-run")
++	}
++	if !isServiceDispatch([]string{serviceRunArg, "--name", "Torbit"}) {
++		t.Fatal("expected dispatch for __service-run with args")
++	}
++	if isServiceDispatch(nil) || isServiceDispatch([]string{"serve"}) || isServiceDispatch([]string{"--name", serviceRunArg}) {
++		t.Fatal("unexpected dispatch match")
++	}
++}
++
++func TestServiceOptionsParseAndRoundTrip(t *testing.T) {
++	opts := parseServiceOptions([]string{
++		serviceRunArg,
++		"--env-file", `C:\ProgramData\Torbit\torbit.env`,
++		"--name", "Torbit",
++	})
++	if opts.Name != "Torbit" || opts.EnvFile != `C:\ProgramData\Torbit\torbit.env` {
++		t.Fatalf("unexpected opts: %+v", opts)
++	}
++
++	optsEq := parseServiceOptions([]string{
++		serviceRunArg,
++		"--name=CustomSvc",
++		`--env-file=C:\cfg\orbit.env`,
++	})
++	if optsEq.Name != "CustomSvc" || optsEq.EnvFile != `C:\cfg\orbit.env` {
++		t.Fatalf("unexpected optsEq: %+v", optsEq)
++	}
++
++	defaults := parseServiceOptions([]string{serviceRunArg})
++	if defaults.Name != defaultServiceName || defaults.EnvFile != "" {
++		t.Fatalf("unexpected defaults: %+v", defaults)
++	}
++
++	roundTripped := parseServiceOptions(opts.launchArgs())
++	if roundTripped != opts {
++		t.Fatalf("round-trip mismatch: got %+v, want %+v", roundTripped, opts)
++	}
++}
++
++func TestValidateServiceName(t *testing.T) {
++	if err := validateServiceName("Orbit"); err != nil {
++		t.Fatalf("Orbit: %v", err)
++	}
++	if err := validateServiceName(strings.Repeat("a", 256)); err != nil {
++		t.Fatalf("256 chars: %v", err)
++	}
++	for _, bad := range []string{"", strings.Repeat("a", 257), "a/b", `a\b`} {
++		if err := validateServiceName(bad); err == nil {
++			t.Errorf("expected error for %q", bad)
++		}
++	}
++}
++
++func TestCheckArgsAcceptsServiceAndEnvFileAndMentionsThemInHelp(t *testing.T) {
++	helpExit := checkArgs([]string{"--help"})
++	if helpExit == nil || helpExit.code != 0 || !helpExit.stdout {
++		t.Fatalf("unexpected help exit: %+v", helpExit)
++	}
++	if !strings.Contains(helpExit.text, "service") || !strings.Contains(helpExit.text, "--env-file") {
++		t.Fatalf("help output missing service or --env-file:\n%s", helpExit.text)
++	}
++
++	for _, args := range [][]string{
++		{"service", "install"},
++		{"service", "install", "--name", "Torbit", "--env-file", `C:\ProgramData\Torbit\config\torbit.env`},
++		{"service", "uninstall"},
++		{"service", "uninstall", "--name", "Torbit"},
++		{"config", "check", "--env-file", "torbit.env"},
++		{"--env-file", "torbit.env", "config", "check"},
++	} {
++		if exit := checkArgs(args); exit != nil {
++			t.Errorf("checkArgs(%v) returned unexpected exit: %+v", args, exit)
++		}
++	}
++
++	if exit := checkArgs([]string{"service"}); exit == nil || exit.code != 2 {
++		t.Fatalf("expected usage error for bare service, got %+v", exit)
++	}
++	if exit := checkArgs([]string{"service", "install", "--bogus"}); exit == nil || exit.code != 2 {
++		t.Fatalf("expected usage error for unknown flag, got %+v", exit)
++	}
++}
++
++func TestConfigCheckWithEnvFileFlagAndEnvVar(t *testing.T) {
++	dir := t.TempDir()
++	envPath := filepath.Join(dir, "torbit.env")
++	logPath := filepath.Join(dir, "logs", "orbit.log")
++	contents := strings.Join([]string{
++		"ORBIT_ENV=development",
++		"ORBIT_BIND=127.0.0.1",
++		"ORBIT_PORT=18081",
++		"ORBIT_DATABASE_PATH=" + filepath.Join(dir, "orbit.sqlite"),
++		"ORBIT_ATTACHMENTS_PATH=" + filepath.Join(dir, "attachments"),
++		"ORBIT_BACKUPS_PATH=" + filepath.Join(dir, "backups"),
++		"ORBIT_APP_KEY=" + testCLIAppKey,
++		"ORBIT_LOG_FILE=" + logPath,
++	}, "\n") + "\n"
++	if err := os.WriteFile(envPath, []byte(contents), 0o600); err != nil {
++		t.Fatal(err)
++	}
++
++	// Ensure ambient ORBIT_* vars don't interfere with isolated test env file, and restore all keys
++	// written by loadProcessEnvironment after the test completes.
++	for _, entry := range os.Environ() {
++		if key, _, ok := strings.Cut(entry, "="); ok && strings.HasPrefix(key, "ORBIT_") {
++			t.Setenv(key, "")
++			os.Unsetenv(key)
++		}
++	}
++	for _, key := range []string{
++		"ORBIT_ENV", "ORBIT_BIND", "ORBIT_PORT", "ORBIT_DATABASE_PATH",
++		"ORBIT_ATTACHMENTS_PATH", "ORBIT_BACKUPS_PATH", "ORBIT_APP_KEY", "ORBIT_LOG_FILE",
++	} {
++		t.Setenv(key, "")
++		os.Unsetenv(key)
++	}
++
++	if code := run([]string{"config", "check", "--env-file", envPath}); code != 0 {
++		t.Fatalf("orbit config check --env-file exited %d, want 0", code)
++	}
++
++	// Verify redactedConfig includes ORBIT_LOG_FILE when set and comment when unset.
++	cfg, err := effectiveConfig(&cli{envFile: &envPath})
++	if err != nil {
++		t.Fatalf("effectiveConfig: %v", err)
++	}
++	shown := redactedConfig(cfg)
++	if !strings.Contains(shown, "ORBIT_LOG_FILE="+logPath) {
++		t.Fatalf("redactedConfig missing ORBIT_LOG_FILE:\n%s", shown)
++	}
++	cfgWithoutLog := cfg
++	cfgWithoutLog.LogFile = ""
++	if !strings.Contains(redactedConfig(cfgWithoutLog), "# ORBIT_LOG_FILE is not set: logs go to stdout") {
++		t.Fatalf("redactedConfig missing unset ORBIT_LOG_FILE comment")
++	}
++
++	// Verify ORBIT_ENV_FILE works without --env-file flag.
++	t.Setenv("ORBIT_ENV_FILE", envPath)
++	if code := run([]string{"config", "check"}); code != 0 {
++		t.Fatalf("ORBIT_ENV_FILE=... orbit config check exited %d, want 0", code)
++	}
++
++	// Verify config.Config still validates cleanly.
++	if cfg.Environment != config.EnvironmentDevelopment {
++		t.Fatalf("unexpected environment: %v", cfg.Environment)
++	}
++}
++
++func TestServiceCommandsReturnErrorOnNonWindows(t *testing.T) {
++	if runtime.GOOS == "windows" {
++		t.Skip("non-Windows behavior test")
++	}
++	for _, args := range [][]string{
++		{"service", "install"},
++		{"service", "uninstall"},
++		{serviceRunArg, "--name", "Orbit"},
++	} {
++		if code := run(args); code == 0 {
++			t.Errorf("run(%v) exited 0 on %s, expected non-zero", args, runtime.GOOS)
++		}
++	}
++}
+diff --git a/server/cmd/orbit/service_windows.go b/server/cmd/orbit/service_windows.go
+new file mode 100644
+index 0000000..690c58b
+--- /dev/null
++++ b/server/cmd/orbit/service_windows.go
+@@ -0,0 +1,226 @@
++//go:build windows
++
++package main
++
++import (
++	"context"
++	"errors"
++	"fmt"
++	"log/slog"
++	"net"
++	"os"
++	"path/filepath"
++	"time"
++
++	"golang.org/x/sys/windows"
++	"golang.org/x/sys/windows/svc"
++	"golang.org/x/sys/windows/svc/mgr"
++
++	web "github.com/coollabsio/orbit/apps/web"
++	"github.com/coollabsio/orbit/server/internal/app"
++	"github.com/coollabsio/orbit/server/internal/platform/config"
++)
++
++func installService(name string, envFile *string) (string, error) {
++	if err := validateServiceName(name); err != nil {
++		return "", err
++	}
++	executablePath, err := os.Executable()
++	if err != nil {
++		return "", fmt.Errorf("finding orbit.exe's own path: %w", err)
++	}
++	executablePath, err = filepath.Abs(executablePath)
++	if err != nil {
++		return "", fmt.Errorf("resolving orbit.exe's path: %w", err)
++	}
++	opts := serviceOptions{Name: name}
++	if envFile != nil && *envFile != "" {
++		abs, err := filepath.Abs(*envFile)
++		if err != nil {
++			return "", fmt.Errorf("resolving %s: %w", *envFile, err)
++		}
++		info, err := os.Stat(abs)
++		if err != nil || !info.Mode().IsRegular() {
++			return "", fmt.Errorf("the environment file %s does not exist", abs)
++		}
++		opts.EnvFile = abs
++	}
++	m, err := mgr.Connect()
++	if err != nil {
++		return "", fmt.Errorf("opening the Service Control Manager: %w (run this from an elevated prompt)", err)
++	}
++	defer m.Disconnect()
++
++	s, err := m.CreateService(name, executablePath, mgr.Config{
++		DisplayName:  name,
++		Description:  serviceDescription,
++		StartType:    mgr.StartAutomatic,
++		ErrorControl: mgr.ErrorNormal,
++	}, opts.launchArgs()...)
++	if err != nil {
++		return "", fmt.Errorf("creating the %s service: %w", name, err)
++	}
++	defer s.Close()
++
++	source := "the process environment"
++	if opts.EnvFile != "" {
++		source = "environment file " + opts.EnvFile
++	}
++	return fmt.Sprintf(
++		"installed the %s service (start type: automatic, account: LocalSystem). Configuration: %s. "+
++			"Start it with: Start-Service '%s' (or: sc.exe start %q)",
++		name, source, name, name,
++	), nil
++}
++
++func uninstallService(name string) (string, error) {
++	if err := validateServiceName(name); err != nil {
++		return "", err
++	}
++	m, err := mgr.Connect()
++	if err != nil {
++		return "", fmt.Errorf("opening the Service Control Manager: %w (run this from an elevated prompt)", err)
++	}
++	defer m.Disconnect()
++
++	s, err := m.OpenService(name)
++	if err != nil {
++		return "", fmt.Errorf("opening the %s service: %w", name, err)
++	}
++	defer s.Close()
++
++	status, err := s.Query()
++	if err != nil {
++		return "", fmt.Errorf("checking the %s service status: %w", name, err)
++	}
++	if status.State != svc.Stopped {
++		if _, err := s.Control(svc.Stop); err != nil && !errors.Is(err, windows.ERROR_SERVICE_NOT_ACTIVE) {
++			return "", fmt.Errorf("stopping the %s service: %w", name, err)
++		}
++		// Give Orbit's drain up to 30 seconds before deleting the registration anyway.
++		for i := 0; i < 60; i++ {
++			time.Sleep(500 * time.Millisecond)
++			status, err = s.Query()
++			if err != nil {
++				return "", fmt.Errorf("checking the %s service status: %w", name, err)
++			}
++			if status.State == svc.Stopped {
++				break
++			}
++		}
++	}
++	if err := s.Delete(); err != nil {
++		return "", fmt.Errorf("removing the %s service: %w", name, err)
++	}
++	return fmt.Sprintf(
++		"removed the %s service registration (Windows finishes removing it once the process has exited)",
++		name,
++	), nil
++}
++
++func dispatchService(args []string) int {
++	opts := parseServiceOptions(args)
++	isService, err := svc.IsWindowsService()
++	if err != nil || !isService {
++		detail := "not started by the Service Control Manager"
++		if err != nil {
++			detail = err.Error()
++		}
++		fmt.Fprintf(os.Stderr,
++			"orbit %s must be started by the Windows Service Control Manager: %s. "+
++				"Install the service with 'orbit service install --name %s' and start it from Services, "+
++				"or run 'orbit serve' directly for a console session.\n",
++			serviceRunArg, detail, opts.Name,
++		)
++		return 1
++	}
++	if err := svc.Run(opts.Name, &orbitService{opts: opts}); err != nil {
++		fmt.Fprintf(os.Stderr,
++			"orbit %s must be started by the Windows Service Control Manager: %v. "+
++				"Install the service with 'orbit service install --name %s' and start it from Services, "+
++				"or run 'orbit serve' directly for a console session.\n",
++			serviceRunArg, err, opts.Name,
++		)
++		return 1
++	}
++	return 0
++}
++
++type orbitService struct {
++	opts serviceOptions
++}
++
++func (s *orbitService) Execute(_ []string, requests <-chan svc.ChangeRequest, changes chan<- svc.Status) (bool, uint32) {
++	changes <- svc.Status{State: svc.StartPending}
++
++	env, err := loadProcessEnvironment(s.opts.EnvFile)
++	if err != nil {
++		fmt.Fprintf(os.Stderr, "reading the Orbit environment: %v\n", err)
++		return false, 1
++	}
++	cfg, err := config.FromEnvironment(env)
++	if err != nil {
++		// Initialize logging before failing if ORBIT_LOG_FILE was parsed from env.
++		closeLog := initLoggingFromEnv(env)
++		slog.Error("invalid Orbit configuration", "error", err)
++		_ = closeLog()
++		return false, 1
++	}
++	closeLog := initLogging(cfg)
++	defer func() { _ = closeLog() }()
++
++	ctx, cancel := context.WithCancel(context.Background())
++	defer cancel()
++
++	server, err := app.Build(ctx, cfg, app.Options{Version: version, Frontend: web.Dist})
++	if err != nil {
++		slog.Error("starting Orbit service failed", "error", err)
++		return false, 1
++	}
++	defer server.Close()
++
++	if url := server.SetupURL(); url != "" {
++		slog.Info("initial setup URL", "url", url)
++	}
++
++	address := cfg.HTTP.ListenAddr().String()
++	listener, err := net.Listen(config.ListenNetwork(cfg.HTTP.Bind), address)
++	if err != nil {
++		slog.Error("failed to bind HTTP listener", "address", address, "error", err)
++		return false, 1
++	}
++
++	serverDone := make(chan error, 1)
++	go func() {
++		slog.Info("orbit listening", "address", address)
++		serverDone <- server.Serve(ctx, listener)
++	}()
++
++	const accepted = svc.AcceptStop | svc.AcceptShutdown
++	changes <- svc.Status{State: svc.Running, Accepts: accepted}
++
++	for {
++		select {
++		case err := <-serverDone:
++			changes <- svc.Status{State: svc.StopPending}
++			if err != nil {
++				slog.Error("the Orbit service stopped with an error", "error", err)
++				return false, 1
++			}
++			return false, 0
++		case req := <-requests:
++			switch req.Cmd {
++			case svc.Interrogate:
++				changes <- req.CurrentStatus
++			case svc.Stop, svc.Shutdown:
++				changes <- svc.Status{State: svc.StopPending}
++				cancel()
++				if err := <-serverDone; err != nil {
++					slog.Error("the Orbit service stopped with an error", "error", err)
++					return false, 1
++				}
++				return false, 0
++			}
++		}
++	}
++}
+diff --git a/server/internal/mail/auth_dns.go b/server/internal/mail/auth_dns.go
+index 65704f8..dd9f3de 100644
+--- a/server/internal/mail/auth_dns.go
++++ b/server/internal/mail/auth_dns.go
+@@ -13,7 +13,6 @@ import (
+ 	"io"
+ 	"net"
+ 	"net/netip"
+-	"os"
+ 	"slices"
+ 	"strconv"
+ 	"strings"
+@@ -21,6 +20,8 @@ import (
+ 
+ 	"golang.org/x/net/dns/dnsmessage"
+ 	"golang.org/x/net/idna"
++
++	"github.com/coollabsio/orbit/server/internal/platform/sysdns"
+ )
+ 
+ // txtKind is the record kind a TXT answer was parsed as.
+@@ -636,43 +637,17 @@ func inZone(name, zone string) bool {
+ 	return name == zone || strings.HasSuffix(name, "."+zone)
+ }
+ 
+-// systemResolver reads the name servers, `timeout` and `attempts` of /etc/resolv.conf.
++// systemResolver loads the host's configured recursive name servers (/etc/resolv.conf on Unix, active
++// adapter DNS servers on Windows).
+ func systemResolver() (*dnsResolver, error) {
+-	data, err := os.ReadFile("/etc/resolv.conf")
++	cfg, err := sysdns.System()
+ 	if err != nil {
+ 		return nil, err
+ 	}
+-	resolver := &dnsResolver{timeout: 5 * time.Second, attempts: 2, noEDNS: true}
+-	for _, line := range strings.Split(string(data), "\n") {
+-		fields := strings.Fields(line)
+-		if len(fields) < 2 || strings.HasPrefix(fields[0], "#") || strings.HasPrefix(fields[0], ";") {
+-			continue
+-		}
+-		switch fields[0] {
+-		case "nameserver":
+-			addr, err := netip.ParseAddr(fields[1])
+-			if err != nil {
+-				continue
+-			}
+-			resolver.servers = append(resolver.servers, netip.AddrPortFrom(addr, 53).String())
+-		case "options":
+-			for _, option := range fields[1:] {
+-				if option == "edns0" {
+-					resolver.noEDNS = false
+-				} else if value, ok := strings.CutPrefix(option, "timeout:"); ok {
+-					if n, err := strconv.Atoi(value); err == nil && n > 0 {
+-						resolver.timeout = time.Duration(n) * time.Second
+-					}
+-				} else if value, ok := strings.CutPrefix(option, "attempts:"); ok {
+-					if n, err := strconv.Atoi(value); err == nil && n > 0 {
+-						resolver.attempts = n
+-					}
+-				}
+-			}
+-		}
+-	}
+-	if len(resolver.servers) == 0 {
+-		return nil, errors.New("no name servers in /etc/resolv.conf")
+-	}
+-	return resolver, nil
++	return &dnsResolver{
++		servers:  cfg.Servers,
++		timeout:  cfg.Timeout,
++		attempts: cfg.Attempts,
++		noEDNS:   cfg.NoEDNS,
++	}, nil
+ }
+diff --git a/server/internal/maildns/resolver.go b/server/internal/maildns/resolver.go
+index 5a0e70d..7dac643 100644
+--- a/server/internal/maildns/resolver.go
++++ b/server/internal/maildns/resolver.go
+@@ -9,13 +9,14 @@ import (
+ 	"log/slog"
+ 	"net"
+ 	"net/netip"
+-	"os"
+ 	"strconv"
+ 	"strings"
+ 	"time"
+ 
+ 	"golang.org/x/net/dns/dnsmessage"
+ 	"golang.org/x/net/idna"
++
++	"github.com/coollabsio/orbit/server/internal/platform/sysdns"
+ )
+ 
+ const (
+@@ -406,45 +407,19 @@ func reverseName(ip netip.Addr) string {
+ 	return b.String()
+ }
+ 
+-// systemResolver reads the name servers and the `timeout`, `attempts` and `edns0` options of /etc/resolv.conf.
++// systemResolver loads the host's configured recursive name servers (/etc/resolv.conf on Unix, active
++// adapter DNS servers on Windows).
+ func systemResolver() (*HickoryDns, error) {
+-	data, err := os.ReadFile("/etc/resolv.conf")
++	cfg, err := sysdns.System()
+ 	if err != nil {
+ 		return nil, err
+ 	}
+-	resolver := &HickoryDns{timeout: defaultTimeout, attempts: defaultAttempts, noEDNS: true}
+-	for _, line := range strings.Split(string(data), "\n") {
+-		fields := strings.Fields(line)
+-		if len(fields) < 2 || strings.HasPrefix(fields[0], "#") || strings.HasPrefix(fields[0], ";") {
+-			continue
+-		}
+-		switch fields[0] {
+-		case "nameserver":
+-			addr, err := netip.ParseAddr(fields[1])
+-			if err != nil {
+-				continue
+-			}
+-			resolver.servers = append(resolver.servers, netip.AddrPortFrom(addr, 53).String())
+-		case "options":
+-			for _, option := range fields[1:] {
+-				if option == "edns0" {
+-					resolver.noEDNS = false
+-				} else if value, ok := strings.CutPrefix(option, "timeout:"); ok {
+-					if n, err := strconv.Atoi(value); err == nil && n > 0 {
+-						resolver.timeout = time.Duration(n) * time.Second
+-					}
+-				} else if value, ok := strings.CutPrefix(option, "attempts:"); ok {
+-					if n, err := strconv.Atoi(value); err == nil && n > 0 {
+-						resolver.attempts = n
+-					}
+-				}
+-			}
+-		}
+-	}
+-	if len(resolver.servers) == 0 {
+-		return nil, errors.New("no name servers in /etc/resolv.conf")
+-	}
+-	return resolver, nil
++	return &HickoryDns{
++		servers:  cfg.Servers,
++		timeout:  cfg.Timeout,
++		attempts: cfg.Attempts,
++		noEDNS:   cfg.NoEDNS,
++	}, nil
+ }
+ 
+ // host is name in lower case, without a trailing dot.
+diff --git a/server/internal/platform/backup/backup.go b/server/internal/platform/backup/backup.go
+index c74dd19..183e8a5 100644
+--- a/server/internal/platform/backup/backup.go
++++ b/server/internal/platform/backup/backup.go
+@@ -18,7 +18,6 @@ import (
+ 	"sort"
+ 	"strings"
+ 	"sync"
+-	"syscall"
+ 	"time"
+ 
+ 	"github.com/google/uuid"
+@@ -1149,7 +1148,7 @@ func removePathIfExists(path string) error {
+ 	if info.IsDir() {
+ 		return removeAll(path)
+ 	}
+-	if err := os.Remove(path); err != nil {
++	if err := retryingRemove(path); err != nil {
+ 		return ioError(path, err)
+ 	}
+ 	return nil
+@@ -1201,11 +1200,6 @@ func unwrapPathError(err error) error {
+ 	return err
+ }
+ 
+-// lockExclusive takes a non-blocking flock on file, like fs2's try_lock_exclusive.
+-func lockExclusive(file *os.File) error {
+-	return syscall.Flock(int(file.Fd()), syscall.LOCK_EX|syscall.LOCK_NB)
+-}
+-
+ // ListLine is one line of `orbit backup list`: id, created_at, kind (debugName) and where it is.
+ func ListLine(snapshot BackupSnapshot) string {
+ 	where := "local"
+diff --git a/server/internal/platform/backup/backup_test.go b/server/internal/platform/backup/backup_test.go
+index 8d72f92..c190a4d 100644
+--- a/server/internal/platform/backup/backup_test.go
++++ b/server/internal/platform/backup/backup_test.go
+@@ -3,9 +3,12 @@ package backup
+ import (
+ 	"bytes"
+ 	"context"
++	"errors"
+ 	"os"
+ 	"path/filepath"
++	"slices"
+ 	"testing"
++	"time"
+ 
+ 	"github.com/coollabsio/orbit/server/internal/platform/config"
+ 	"github.com/coollabsio/orbit/server/internal/platform/db"
+@@ -203,3 +206,59 @@ func TestADestructiveMigrationIsBackedUpFirst(t *testing.T) {
+ 		t.Fatalf("pre-migration backups %v, %v", list, err)
+ 	}
  }
 +
-+fn open_log_file(path: &Path) -> Option<fs::File> {
-+    if let Some(parent) = path.parent()
-+        && !parent.as_os_str().is_empty()
-+    {
-+        fs::create_dir_all(parent).ok()?;
-+    }
-+    OpenOptions::new().create(true).append(true).open(path).ok()
++func TestRetryOnSharingViolationBacksOffAndStopsOnOtherErrors(t *testing.T) {
++	transient := errors.New("sharing violation")
++	permanent := errors.New("permission denied")
++	isTransient := func(err error) bool { return errors.Is(err, transient) }
++
++	t.Run("recovers after transient violations with exponential backoff", func(t *testing.T) {
++		var sleeps []time.Duration
++		attempts := 0
++		err := retryOnSharingViolationWith(10, 10*time.Millisecond, func(d time.Duration) {
++			sleeps = append(sleeps, d)
++		}, isTransient, func() error {
++			attempts++
++			if attempts < 4 {
++				return transient
++			}
++			return nil
++		})
++		if err != nil {
++			t.Fatalf("unexpected error: %v", err)
++		}
++		wantSleeps := []time.Duration{10 * time.Millisecond, 20 * time.Millisecond, 40 * time.Millisecond}
++		if attempts != 4 || !slices.Equal(sleeps, wantSleeps) {
++			t.Fatalf("attempts=%d sleeps=%v, want 4 and %v", attempts, sleeps, wantSleeps)
++		}
++	})
++
++	t.Run("does not retry non-transient errors", func(t *testing.T) {
++		var sleeps []time.Duration
++		attempts := 0
++		err := retryOnSharingViolationWith(10, 10*time.Millisecond, func(d time.Duration) {
++			sleeps = append(sleeps, d)
++		}, isTransient, func() error {
++			attempts++
++			return permanent
++		})
++		if !errors.Is(err, permanent) || attempts != 1 || len(sleeps) != 0 {
++			t.Fatalf("err=%v attempts=%d sleeps=%v", err, attempts, sleeps)
++		}
++	})
++
++	t.Run("gives up after max attempts", func(t *testing.T) {
++		var sleeps []time.Duration
++		attempts := 0
++		err := retryOnSharingViolationWith(4, 10*time.Millisecond, func(d time.Duration) {
++			sleeps = append(sleeps, d)
++		}, isTransient, func() error {
++			attempts++
++			return transient
++		})
++		wantSleeps := []time.Duration{10 * time.Millisecond, 20 * time.Millisecond, 40 * time.Millisecond}
++		if !errors.Is(err, transient) || attempts != 4 || !slices.Equal(sleeps, wantSleeps) {
++			t.Fatalf("err=%v attempts=%d sleeps=%v", err, attempts, sleeps)
++		}
++	})
 +}
+diff --git a/server/internal/platform/backup/platform_unix.go b/server/internal/platform/backup/platform_unix.go
+new file mode 100644
+index 0000000..728ee09
+--- /dev/null
++++ b/server/internal/platform/backup/platform_unix.go
+@@ -0,0 +1,21 @@
++//go:build unix
++
++package backup
++
++import (
++	"os"
++	"syscall"
++)
++
++// lockExclusive takes a non-blocking flock on file, like fs2's try_lock_exclusive.
++func lockExclusive(file *os.File) error {
++	return syscall.Flock(int(file.Fd()), syscall.LOCK_EX|syscall.LOCK_NB)
++}
++
++func openStagedDatabaseLock(path string) (*os.File, error) {
++	return os.OpenFile(path, os.O_RDWR, 0)
++}
++
++func isTransientSharingViolation(_ error) bool {
++	return false
++}
+diff --git a/server/internal/platform/backup/platform_windows.go b/server/internal/platform/backup/platform_windows.go
+new file mode 100644
+index 0000000..fc8fc76
+--- /dev/null
++++ b/server/internal/platform/backup/platform_windows.go
+@@ -0,0 +1,51 @@
++//go:build windows
++
++package backup
++
++import (
++	"errors"
++	"os"
++	"syscall"
++
++	"golang.org/x/sys/windows"
++)
++
++// lockExclusive takes a non-blocking exclusive byte-range lock on file.
++func lockExclusive(file *os.File) error {
++	var overlapped windows.Overlapped
++	return windows.LockFileEx(
++		windows.Handle(file.Fd()),
++		windows.LOCKFILE_EXCLUSIVE_LOCK|windows.LOCKFILE_FAIL_IMMEDIATELY,
++		0, 1, 0, &overlapped,
++	)
++}
++
++// openStagedDatabaseLock opens the staged database with FILE_SHARE_DELETE so Windows allows
++// renaming the staged file into place while the advisory lock handle stays open.
++func openStagedDatabaseLock(path string) (*os.File, error) {
++	pathPtr, err := windows.UTF16PtrFromString(path)
++	if err != nil {
++		return nil, &os.PathError{Op: "open", Path: path, Err: err}
++	}
++	const shareAll = windows.FILE_SHARE_READ | windows.FILE_SHARE_WRITE | windows.FILE_SHARE_DELETE
++	handle, err := windows.CreateFile(
++		pathPtr,
++		windows.GENERIC_READ|windows.GENERIC_WRITE,
++		shareAll,
++		nil,
++		windows.OPEN_EXISTING,
++		windows.FILE_ATTRIBUTE_NORMAL,
++		0,
++	)
++	if err != nil {
++		return nil, &os.PathError{Op: "open", Path: path, Err: err}
++	}
++	return os.NewFile(uintptr(handle), path), nil
++}
++
++// isTransientSharingViolation matches ERROR_SHARING_VIOLATION (32) and ERROR_LOCK_VIOLATION (33),
++// which Windows Defender / AV real-time scanning can transiently return on newly written files.
++func isTransientSharingViolation(err error) bool {
++	var errno syscall.Errno
++	return errors.As(err, &errno) && (errno == windows.ERROR_SHARING_VIOLATION || errno == windows.ERROR_LOCK_VIOLATION)
++}
+diff --git a/server/internal/platform/backup/reader.go b/server/internal/platform/backup/reader.go
+index 665393d..e785928 100644
+--- a/server/internal/platform/backup/reader.go
++++ b/server/internal/platform/backup/reader.go
+@@ -21,6 +21,7 @@ import (
+ 	"strings"
+ 	"unicode/utf8"
+ 
++	"github.com/coollabsio/orbit/server/internal/platform/db"
+ 	"github.com/coollabsio/orbit/server/internal/platform/files"
+ )
+ 
+@@ -139,7 +140,7 @@ func (r *SnapshotReader) Attachment(storageKey string) ([]byte, bool, error) {
+ 
+ // openSqlite is a read-only connection that never writes to the file (no journal, no WAL recovery).
+ func (r *SnapshotReader) openSqlite() (*sql.DB, error) {
+-	database, err := sql.Open("sqlite", "file:"+percentEncodePath(r.sqlite)+"?mode=ro&immutable=1")
++	database, err := sql.Open("sqlite", db.SqliteFileURI(r.sqlite, "mode=ro&immutable=1"))
+ 	if err != nil {
+ 		return nil, snapshotReadError(err)
+ 	}
+diff --git a/server/internal/platform/backup/restore.go b/server/internal/platform/backup/restore.go
+index f75550a..05e9582 100644
+--- a/server/internal/platform/backup/restore.go
++++ b/server/internal/platform/backup/restore.go
+@@ -4,9 +4,9 @@ import (
+ 	"context"
+ 	"database/sql"
+ 	"errors"
+-	"fmt"
+ 	"os"
+ 	"path/filepath"
++	"time"
+ 
+ 	"github.com/google/uuid"
+ 
+@@ -82,11 +82,15 @@ func (s *Service) restoreTo(ctx context.Context, id, databasePath, attachmentPat
+ 	if err := copyDirectoryDecrypting(filepath.Join(snapshot.Path, "attachments"), stagedAttachments, snapshot.Path, key); err != nil {
+ 		return err
+ 	}
+-	stagedLock, err := os.OpenFile(stagedDatabase, os.O_RDWR, 0)
++	stagedLock, err := openStagedDatabaseLock(stagedDatabase)
+ 	if err != nil {
+ 		return ioError(stagedDatabase, err)
+ 	}
+-	defer stagedLock.Close()
++	defer func() {
++		if stagedLock != nil {
++			stagedLock.Close()
++		}
++	}()
+ 	if err := lockExclusive(stagedLock); err != nil {
+ 		return ioError(stagedDatabase, err)
+ 	}
+@@ -105,29 +109,29 @@ func (s *Service) restoreTo(ctx context.Context, id, databasePath, attachmentPat
+ 	var movedSidecars []moved
+ 	switchErr := func() error {
+ 		if databaseExisted {
+-			if err := os.Rename(databasePath, oldDatabase); err != nil {
++			if err := retryingRename(databasePath, oldDatabase); err != nil {
+ 				return ioError(databasePath, err)
+ 			}
+ 			databaseOldMoved = true
+-		} else if err := os.Remove(databasePath); err != nil {
++		} else if err := retryingRemove(databasePath); err != nil {
+ 			return ioError(databasePath, err)
+ 		}
+ 		for _, suffix := range []string{"-wal", "-shm"} {
+ 			original := databasePath + suffix
+ 			if exists(original) {
+ 				preserved := oldDatabase + suffix
+-				if err := os.Rename(original, preserved); err != nil {
++				if err := retryingRename(original, preserved); err != nil {
+ 					return ioError(original, err)
+ 				}
+ 				movedSidecars = append(movedSidecars, moved{original, preserved})
+ 			}
+ 		}
+-		if err := os.Rename(stagedDatabase, databasePath); err != nil {
++		if err := retryingRename(stagedDatabase, databasePath); err != nil {
+ 			return ioError(databasePath, err)
+ 		}
+ 		databaseNewInstalled = true
+ 		if exists(attachmentPath) {
+-			if err := os.Rename(attachmentPath, oldAttachments); err != nil {
++			if err := retryingRename(attachmentPath, oldAttachments); err != nil {
+ 				return ioError(attachmentPath, err)
+ 			}
+ 			attachmentsOldMoved = true
+@@ -135,7 +139,7 @@ func (s *Service) restoreTo(ctx context.Context, id, databasePath, attachmentPat
+ 		if err := lateHook(); err != nil {
+ 			return err
+ 		}
+-		if err := os.Rename(stagedAttachments, attachmentPath); err != nil {
++		if err := retryingRename(stagedAttachments, attachmentPath); err != nil {
+ 			return ioError(attachmentPath, err)
+ 		}
+ 		attachmentsNewInstalled = true
+@@ -153,20 +157,26 @@ func (s *Service) restoreTo(ctx context.Context, id, databasePath, attachmentPat
+ 			capture(removePathIfExists(attachmentPath))
+ 		}
+ 		if attachmentsOldMoved {
+-			if err := os.Rename(oldAttachments, attachmentPath); err != nil {
++			if err := retryingRename(oldAttachments, attachmentPath); err != nil {
+ 				capture(ioError(attachmentPath, err))
+ 			}
+ 		}
+ 		if databaseNewInstalled {
++			// Release the staged lock handle before deleting the replaced database so Windows does
++			// not leave databasePath delete-pending when renaming oldDatabase back into place.
++			if stagedLock != nil {
++				_ = stagedLock.Close()
++				stagedLock = nil
++			}
+ 			capture(removePathIfExists(databasePath))
+ 		}
+ 		if databaseOldMoved {
+-			if err := os.Rename(oldDatabase, databasePath); err != nil {
++			if err := retryingRename(oldDatabase, databasePath); err != nil {
+ 				capture(ioError(databasePath, err))
+ 			}
+ 		}
+ 		for i := len(movedSidecars) - 1; i >= 0; i-- {
+-			if err := os.Rename(movedSidecars[i].preserved, movedSidecars[i].original); err != nil {
++			if err := retryingRename(movedSidecars[i].preserved, movedSidecars[i].original); err != nil {
+ 				capture(ioError(movedSidecars[i].original, err))
+ 			}
+ 		}
+@@ -194,7 +204,7 @@ func wrongBackend(snapshot BackupSnapshot, database Database) error {
+ // which they would push back on reconnect. Every document therefore gets a new epoch (clients with the old one
+ // are told to reset), and so does the generation of not yet opened pages.
+ func rotateCollabEpochs(ctx context.Context, database string) error {
+-	connection, err := sql.Open("sqlite", fmt.Sprintf("file:%s?mode=rw&_pragma=journal_mode(DELETE)", percentEncodePath(database)))
++	connection, err := sql.Open("sqlite", db.SqliteFileURI(database, "mode=rw&_pragma=journal_mode(DELETE)"))
+ 	if err != nil {
+ 		return collabEpochsError(err)
+ 	}
+@@ -241,25 +251,34 @@ func rotateCollabEpochs(ctx context.Context, database string) error {
+ 	return nil
+ }
+ 
+-// percentEncodePath encodes a path for a file: URI (the same rule as the db package).
+-func percentEncodePath(path string) string {
+-	const safe = "/-._~"
+-	var out []byte
+-	for _, c := range []byte(path) {
+-		if c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' || containsByte(safe, c) {
+-			out = append(out, c)
+-		} else {
+-			out = append(out, fmt.Sprintf("%%%02X", c)...)
+-		}
+-	}
+-	return string(out)
++const (
++	sharingRetryAttempts     = 10
++	sharingRetryInitialDelay = 10 * time.Millisecond
++)
++
++func retryingRename(from, to string) error {
++	return retryOnSharingViolation(func() error { return os.Rename(from, to) })
+ }
+ 
+-func containsByte(s string, c byte) bool {
+-	for i := 0; i < len(s); i++ {
+-		if s[i] == c {
+-			return true
++func retryingRemove(path string) error {
++	return retryOnSharingViolation(func() error { return os.Remove(path) })
++}
++
++func retryOnSharingViolation(op func() error) error {
++	return retryOnSharingViolationWith(sharingRetryAttempts, sharingRetryInitialDelay, time.Sleep, isTransientSharingViolation, op)
++}
++
++func retryOnSharingViolationWith(attempts int, initialDelay time.Duration, sleep func(time.Duration),
++	isTransient func(error) bool, op func() error) error {
++	delay := initialDelay
++	var err error
++	for attempt := 1; attempt <= attempts; attempt++ {
++		err = op()
++		if err == nil || attempt == attempts || !isTransient(err) {
++			return err
+ 		}
++		sleep(delay)
++		delay *= 2
+ 	}
+-	return false
++	return err
+ }
+diff --git a/server/internal/platform/config/config.go b/server/internal/platform/config/config.go
+index 4784795..71ad515 100644
+--- a/server/internal/platform/config/config.go
++++ b/server/internal/platform/config/config.go
+@@ -37,6 +37,8 @@ const (
+ 	uploadsMaxRequestBytesEnv = "ORBIT_UPLOAD_MAX_REQUEST_BYTES"
+ 	metricsListenEnv          = "ORBIT_METRICS_LISTEN"
+ 	updateCheckEnv            = "ORBIT_UPDATE_CHECK"
++	logFileEnv                = "ORBIT_LOG_FILE"
++	envFileEnv                = "ORBIT_ENV_FILE"
+ 	rateLimitsEnvPrefix       = "ORBIT_RATE_LIMIT_"
+ 	appKeyEnv                 = "ORBIT_APP_KEY"
+ 	appKeyFileEnv             = "ORBIT_APP_KEY_FILE"
+@@ -107,6 +109,9 @@ type Config struct {
+ 	Instance InstanceConfig
+ 	// ORBIT_UPDATE_CHECK=false.
+ 	NoUpdateCheck bool
++	// Where to write logs instead of stdout (ORBIT_LOG_FILE). Stdout is not visible when Orbit runs as a
++	// Windows Service, so a bare-metal Windows deployment sets this.
++	LogFile string
+ }
+ 
+ // Default is the configuration before the environment is applied.
+@@ -782,6 +787,10 @@ func applyEnvironment(config *Config, env map[string]string) error {
+ 			var on bool
+ 			on, err = parseEnv(key, value, parseBool)
+ 			config.NoUpdateCheck = !on
++		case logFileEnv:
++			config.LogFile = value
++		case envFileEnv:
++			// Loader setting; handled before FromEnvironment.
+ 		case mailEnabledEnv:
+ 			config.Mail.Enabled, err = parseEnv(key, value, parseBool)
+ 		case mailHostnameEnv:
+diff --git a/server/internal/platform/config/config_test.go b/server/internal/platform/config/config_test.go
+index 5be9b9b..ee7e1d9 100644
+--- a/server/internal/platform/config/config_test.go
++++ b/server/internal/platform/config/config_test.go
+@@ -186,3 +186,142 @@ func TestInstanceGroups(t *testing.T) {
+ 		t.Fatal(origins)
+ 	}
+ }
++
++func TestLogFileReadsFromEnvironment(t *testing.T) {
++	cfg, err := FromEnvironment(production(nil))
++	if err != nil {
++		t.Fatal(err)
++	}
++	if cfg.LogFile != "" {
++		t.Fatalf("expected empty LogFile by default, got %q", cfg.LogFile)
++	}
++	want := `C:\ProgramData\Torbit\logs\orbit.log`
++	cfg, err = FromEnvironment(production(map[string]string{"ORBIT_LOG_FILE": want}))
++	if err != nil {
++		t.Fatal(err)
++	}
++	if cfg.LogFile != want {
++		t.Fatalf("LogFile = %q, want %q", cfg.LogFile, want)
++	}
++}
++
++func TestEnvFileParsesBOMCommentsExportQuotesAndErrors(t *testing.T) {
++	content := "\uFEFF# Orbit configuration\r\n" +
++		"\r\n" +
++		"ORBIT_ENV=development\r\n" +
++		"ORBIT_ENV=production\r\n" +
++		"export ORBIT_BIND=\"127.0.0.1\"\r\n" +
++		"ORBIT_APP_KEY_FILE='C:\\ProgramData\\Torbit\\config\\app.key'\r\n" +
++		"HTTPS_PROXY=http://proxy.example:8080/a=b\r\n" +
++		"MISMATCHED=\"keep-quote'\r\n"
++	entries, err := ParseEnvFile("torbit.env", content)
++	if err != nil {
++		t.Fatal(err)
++	}
++	got := map[string]string{}
++	for _, entry := range entries {
++		got[entry.Key] = entry.Value
++	}
++	for key, want := range map[string]string{
++		"ORBIT_ENV":          "production",
++		"ORBIT_BIND":         "127.0.0.1",
++		"ORBIT_APP_KEY_FILE": `C:\ProgramData\Torbit\config\app.key`,
++		"HTTPS_PROXY":        "http://proxy.example:8080/a=b",
++		"MISMATCHED":         `"keep-quote'`,
++	} {
++		if got[key] != want {
++			t.Errorf("%s = %q, want %q", key, got[key], want)
++		}
++	}
++
++	if _, err := ParseEnvFile("torbit.env", "ORBIT_ENV=production\nnot a setting\n"); err == nil || !strings.Contains(err.Error(), "torbit.env:2") {
++		t.Fatalf("expected path:line error for missing =, got %v", err)
++	}
++	if _, err := ParseEnvFile("torbit.env", "ORBIT_ENV=production\n=value\n"); err == nil || !strings.Contains(err.Error(), "torbit.env:2") {
++		t.Fatalf("expected path:line error for empty key, got %v", err)
++	}
++}
++
++func TestEnvironWithFileOverridesProcessEnvAndStripsEnvFileVar(t *testing.T) {
++	dir := t.TempDir()
++	envPath := filepath.Join(dir, "torbit.env")
++	overridePath := filepath.Join(dir, "override.env")
++	if err := os.WriteFile(envPath, []byte(
++		"ORBIT_ENV=production\n"+
++			"ORBIT_PUBLIC_ORIGIN=https://orbit.example\n"+
++			"ORBIT_TRUSTED_PROXIES=127.0.0.1/32\n"+
++			"ORBIT_APP_KEY="+testAppKey+"\n"+
++			"ORBIT_PORT=9091\n"+
++			"HTTPS_PROXY=http://from-file:3128\n",
++	), 0o600); err != nil {
++		t.Fatal(err)
++	}
++	if err := os.WriteFile(overridePath, []byte("ORBIT_PORT=9092\n"), 0o600); err != nil {
++		t.Fatal(err)
++	}
++
++	t.Setenv("ORBIT_ENV_FILE", envPath)
++	t.Setenv("ORBIT_PORT", "8080")
++	t.Setenv("HTTPS_PROXY", "http://from-process:3128")
++	t.Setenv("KEEP_ME", "unchanged")
++
++	env, loaded, err := EnvironWithFile("")
++	if err != nil {
++		t.Fatal(err)
++	}
++	if _, present := env["ORBIT_ENV_FILE"]; present {
++		t.Fatal("ORBIT_ENV_FILE should be stripped from returned env")
++	}
++	if env["ORBIT_PORT"] != "9091" || env["HTTPS_PROXY"] != "http://from-file:3128" || env["KEEP_ME"] != "unchanged" {
++		t.Fatalf("unexpected env precedence: port=%q proxy=%q keep=%q", env["ORBIT_PORT"], env["HTTPS_PROXY"], env["KEEP_ME"])
++	}
++	if len(loaded) != 6 {
++		t.Fatalf("expected 6 loaded entries, got %d", len(loaded))
++	}
++	cfg, err := FromEnvironment(env)
++	if err != nil {
++		t.Fatalf("FromEnvironment failed: %v", err)
++	}
++	if cfg.HTTP.Port != 9091 {
++		t.Fatalf("port = %d, want 9091", cfg.HTTP.Port)
++	}
++
++	// Explicit --env-file takes precedence over ORBIT_ENV_FILE.
++	env2, _, err := EnvironWithFile(overridePath)
++	if err != nil {
++		t.Fatal(err)
++	}
++	if env2["ORBIT_PORT"] != "9092" {
++		t.Fatalf("explicit env file port = %q, want 9092", env2["ORBIT_PORT"])
++	}
++}
++
++// Windows PowerShell 5.1 writes ANSI (Set-Content) or UTF-16 (Out-File) by default. Reading either as UTF-8
++// would silently change a non-ASCII path, so the file is refused.
++func TestEnvironWithFileRefusesAFileThatIsNotUTF8(t *testing.T) {
++	path := filepath.Join(t.TempDir(), "torbit.env")
++	for name, tc := range map[string]struct {
++		contents string
++		line     string
++	}{
++		"ANSI value":   {"ORBIT_ENV=production\r\nORBIT_BACKUPS_PATH=D:\\Sicherungen\\M\xfcller\r\n", ":2: "},
++		"ANSI comment": {"\uFEFF# M\xfcller\nORBIT_ENV=production\n", ":1: "},
++		"UTF-16":       {"\xff\xfeA\x00=\x00b\x00\r\x00\n\x00", ":1: "},
++	} {
++		if err := os.WriteFile(path, []byte(tc.contents), 0o600); err != nil {
++			t.Fatal(err)
++		}
++		_, _, err := EnvironWithFile(path)
++		if err == nil || !strings.Contains(err.Error(), path+tc.line) || !strings.Contains(err.Error(), "UTF-8") {
++			t.Errorf("%s: error = %v, want %s%s... naming UTF-8", name, err, path, tc.line)
++		}
++	}
++
++	if err := os.WriteFile(path, []byte("\uFEFFORBIT_BACKUPS_PATH=D:\\Sicherungen\\Müller\n"), 0o600); err != nil {
++		t.Fatal(err)
++	}
++	env, _, err := EnvironWithFile(path)
++	if err != nil || env["ORBIT_BACKUPS_PATH"] != `D:\Sicherungen\Müller` {
++		t.Fatalf("UTF-8 with BOM: %q, %v", env["ORBIT_BACKUPS_PATH"], err)
++	}
++}
+diff --git a/server/internal/platform/config/envfile.go b/server/internal/platform/config/envfile.go
+new file mode 100644
+index 0000000..a970cdf
+--- /dev/null
++++ b/server/internal/platform/config/envfile.go
+@@ -0,0 +1,85 @@
++package config
++
++import (
++	"fmt"
++	"os"
++	"strings"
++	"unicode/utf8"
++)
++
++// EnvEntry is one parsed KEY=VALUE pair from an Orbit environment file.
++type EnvEntry struct {
++	Key   string
++	Value string
++}
++
++// EnvironWithFile builds the environment for FromEnvironment from the process environment, overlaying an
++// environment file when envFile is non-empty or ORBIT_ENV_FILE is set in the process environment. Values in
++// the file override process environment variables. ORBIT_ENV_FILE is stripped from the returned map.
++// The second return value lists the parsed entries from the file (empty when no file was loaded).
++func EnvironWithFile(envFile string) (map[string]string, []EnvEntry, error) {
++	env := Environ()
++	path := envFile
++	if path == "" {
++		path = env[envFileEnv]
++	}
++	var loaded []EnvEntry
++	if path != "" {
++		raw, err := os.ReadFile(path)
++		if err != nil {
++			return nil, nil, fmt.Errorf("reading environment file %s: %w", path, unwrapPathError(err))
++		}
++		entries, err := ParseEnvFile(path, string(raw))
++		if err != nil {
++			return nil, nil, err
++		}
++		for _, entry := range entries {
++			env[entry.Key] = entry.Value
++		}
++		loaded = entries
++	}
++	delete(env, envFileEnv)
++	return env, loaded, nil
++}
++
++// ParseEnvFile parses KEY=VALUE lines: strips leading UTF-8 BOM, ignores blank lines and # comments,
++// accepts an optional leading "export ", strips matching outer single or double quotes around values,
++// and reports path:line errors for lines that are not valid UTF-8, are missing '=' or have an empty key.
++func ParseEnvFile(path, contents string) ([]EnvEntry, error) {
++	var entries []EnvEntry
++	lines := strings.Split(contents, "\n")
++	for index, raw := range lines {
++		if !utf8.ValidString(raw) {
++			return nil, fmt.Errorf("environment file %s:%d: not valid UTF-8; save the file as UTF-8", path, index+1)
++		}
++		line := strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(raw), "\uFEFF"))
++		if line == "" || strings.HasPrefix(line, "#") {
++			continue
++		}
++		if rest, ok := strings.CutPrefix(line, "export "); ok {
++			line = strings.TrimSpace(rest)
++		}
++		key, value, ok := strings.Cut(line, "=")
++		if !ok {
++			return nil, fmt.Errorf("environment file %s:%d: expected KEY=VALUE", path, index+1)
++		}
++		key = strings.TrimSpace(key)
++		if key == "" {
++			return nil, fmt.Errorf("environment file %s:%d: empty setting name", path, index+1)
++		}
++		entries = append(entries, EnvEntry{
++			Key:   key,
++			Value: unquoteEnvValue(strings.TrimSpace(value)),
++		})
++	}
++	return entries, nil
++}
++
++func unquoteEnvValue(value string) string {
++	if len(value) >= 2 &&
++		((value[0] == '"' && value[len(value)-1] == '"') ||
++			(value[0] == '\'' && value[len(value)-1] == '\'')) {
++		return value[1 : len(value)-1]
++	}
++	return value
++}
+diff --git a/server/internal/platform/db/db.go b/server/internal/platform/db/db.go
+index c1eb7fb..b5bde84 100644
+--- a/server/internal/platform/db/db.go
++++ b/server/internal/platform/db/db.go
+@@ -139,8 +139,9 @@ func openSqlite(ctx context.Context, c Config) (*Database, error) {
+ 	}
+ 	// _txlock=immediate: a write transaction (BeginTx without ReadOnly) starts with BEGIN IMMEDIATE, and
+ 	// Transaction asks for ReadOnly to get a plain deferred BEGIN. See Database.Transaction.
+-	dsn := fmt.Sprintf("file:%s?mode=rwc&_pragma=foreign_keys(1)&_pragma=busy_timeout(%d)&_txlock=immediate",
+-		percentEncodePath(absolute), c.BusyTimeout.Milliseconds())
++	query := fmt.Sprintf("mode=rwc&_pragma=foreign_keys(1)&_pragma=busy_timeout(%d)&_txlock=immediate",
++		c.BusyTimeout.Milliseconds())
++	dsn := SqliteFileURI(absolute, query)
+ 	connector, err := newSqliteConnector(dsn)
+ 	if err != nil {
+ 		return nil, openError(err)
+@@ -242,7 +243,11 @@ func LockDatabaseOwnership(path string) (*os.File, error) {
+ 	if err != nil {
+ 		return nil, openError(err)
+ 	}
+-	if stat, ok := info.Sys().(*syscall.Stat_t); ok && stat.Nlink > 1 {
++	hardLinked, err := hasMultipleHardLinks(databasePath, info)
++	if err != nil {
++		return nil, openError(err)
++	}
++	if hardLinked {
+ 		return nil, fmt.Errorf("database file has more than one hard link, which SQLite does not support: %s", path)
+ 	}
+ 	lockPath := databasePath + ".lock"
+@@ -250,7 +255,7 @@ func LockDatabaseOwnership(path string) (*os.File, error) {
+ 	if err != nil {
+ 		return nil, fmt.Errorf("failed to open database ownership lock %s: %w", lockPath, unwrapPathError(err))
+ 	}
+-	if err := syscall.Flock(int(lockFile.Fd()), syscall.LOCK_EX|syscall.LOCK_NB); err != nil {
++	if err := lockExclusive(lockFile); err != nil {
+ 		lockFile.Close()
+ 		return nil, fmt.Errorf("%w: %s", ErrOwned, path)
+ 	}
+@@ -273,6 +278,43 @@ func unwrapPathError(err error) error {
+ 	return err
+ }
+ 
++// SqliteFileURI formats path and query as a SQLite file: URI. Unix paths keep their file:/... form;
++// Windows drive paths (C:\..., \\?\C:\...) become file:///C:/... with the drive colon preserved and
++// backslashes converted to forward slashes; Windows UNC paths (\\server\share\..., \\?\UNC\...) become
++// file:////server/share/.... The authority stays empty because SQLite refuses a host name there.
++func SqliteFileURI(path, query string) string {
++	var uri string
++	switch {
++	case strings.HasPrefix(path, `\\?\UNC\`):
++		rest := strings.ReplaceAll(path[len(`\\?\UNC\`):], `\`, "/")
++		uri = "file:////" + percentEncodePath(rest)
++	case strings.HasPrefix(path, `\\?\`) && isWindowsDrivePath(path[len(`\\?\`):]):
++		rest := strings.ReplaceAll(path[len(`\\?\`):], `\`, "/")
++		uri = "file:///" + rest[:2] + percentEncodePath(rest[2:])
++	case isWindowsDrivePath(path):
++		slashed := strings.ReplaceAll(path, `\`, "/")
++		uri = "file:///" + slashed[:2] + percentEncodePath(slashed[2:])
++	case strings.HasPrefix(path, `\\`):
++		rest := strings.ReplaceAll(path[2:], `\`, "/")
++		uri = "file:////" + percentEncodePath(rest)
++	default:
++		uri = "file:" + percentEncodePath(path)
++	}
++	if query == "" {
++		return uri
++	}
++	return uri + "?" + query
++}
++
++func isWindowsDrivePath(path string) bool {
++	if len(path) < 3 {
++		return false
++	}
++	drive := path[0]
++	isLetter := (drive >= 'A' && drive <= 'Z') || (drive >= 'a' && drive <= 'z')
++	return isLetter && path[1] == ':' && (path[2] == '\\' || path[2] == '/')
++}
++
+ // percentEncodePath encodes a path for a file: URI; SQLite decodes it again (spaces, ?, #, % and non-ASCII
+ // characters survive).
+ func percentEncodePath(path string) string {
+diff --git a/server/internal/platform/db/db_test.go b/server/internal/platform/db/db_test.go
+index 7832798..ec5ed35 100644
+--- a/server/internal/platform/db/db_test.go
++++ b/server/internal/platform/db/db_test.go
+@@ -2,8 +2,10 @@ package db
+ 
+ import (
+ 	"context"
++	"database/sql"
+ 	"fmt"
+ 	"os"
++	"path/filepath"
+ 	"strings"
+ 	"testing"
+ 	"time"
+@@ -110,6 +112,105 @@ func TestWriteLockSQLTakesTheLocksOfTheScopeInOrder(t *testing.T) {
+ 	if len(long) != 63 || !strings.HasSuffix(long, "/its.go:7") || !strings.HasPrefix(long, "orbit:") {
+ 		t.Fatalf("%q (%d bytes)", long, len(long))
+ 	}
++	winTag := callSiteTag(CallSite{File: `server\internal\tasks\repository.go`, Line: 12})
++	if winTag != "orbit:server/internal/tasks/repository.go:12" {
++		t.Fatalf("windows call site tag: got %q", winTag)
++	}
++}
++
++func TestSqliteFileURIFormatsUnixAndWindowsPaths(t *testing.T) {
++	for _, tc := range []struct {
++		name  string
++		path  string
++		query string
++		want  string
++	}{
++		{
++			name:  "unix absolute path",
++			path:  "/var/lib/orbit/orbit.sqlite",
++			query: "mode=rwc",
++			want:  "file:/var/lib/orbit/orbit.sqlite?mode=rwc",
++		},
++		{
++			name:  "unix special characters",
++			path:  "/tmp/my dir/db #1?100%.sqlite",
++			query: "mode=ro",
++			want:  "file:/tmp/my%20dir/db%20%231%3F100%25.sqlite?mode=ro",
++		},
++		{
++			name:  "windows drive backslash path",
++			path:  `C:\ProgramData\Torbit\data\orbit.sqlite`,
++			query: "mode=rwc&_txlock=immediate",
++			want:  "file:///C:/ProgramData/Torbit/data/orbit.sqlite?mode=rwc&_txlock=immediate",
++		},
++		{
++			name:  "windows drive path with spaces and specials",
++			path:  `C:\Program Files\Torbit\db #1?100%.sqlite`,
++			query: "mode=rwc",
++			want:  "file:///C:/Program%20Files/Torbit/db%20%231%3F100%25.sqlite?mode=rwc",
++		},
++		{
++			name:  "windows forward slash drive path",
++			path:  "d:/data/orbit.sqlite",
++			query: "mode=rw",
++			want:  "file:///d:/data/orbit.sqlite?mode=rw",
++		},
++		{
++			name:  "windows extended length drive path",
++			path:  `\\?\C:\ProgramData\Torbit\orbit.sqlite`,
++			query: "mode=rwc",
++			want:  "file:///C:/ProgramData/Torbit/orbit.sqlite?mode=rwc",
++		},
++		{
++			name:  "windows UNC path",
++			path:  `\\fileserver\share\torbit\orbit.sqlite`,
++			query: "mode=rwc",
++			want:  "file:////fileserver/share/torbit/orbit.sqlite?mode=rwc",
++		},
++		{
++			name:  "windows extended length UNC path",
++			path:  `\\?\UNC\fileserver\share\my db\orbit.sqlite`,
++			query: "mode=rwc",
++			want:  "file:////fileserver/share/my%20db/orbit.sqlite?mode=rwc",
++		},
++	} {
++		t.Run(tc.name, func(t *testing.T) {
++			if got := SqliteFileURI(tc.path, tc.query); got != tc.want {
++				t.Errorf("SqliteFileURI(%q, %q)\n got: %s\nwant: %s", tc.path, tc.query, got, tc.want)
++			}
++		})
++	}
++}
++
++// SQLite refuses a URI with a host name (`file://nas/...`: invalid uri authority), so the driver must open
++// what SqliteFileURI returns for a UNC path, not only match a string. Windows reaches a local temporary file
++// through the administrative share; elsewhere //tmp/x names the same file as /tmp/x, which runs the same
++// URI form against a real file.
++func TestSqliteFileURIOfAUNCPathOpensInTheDriver(t *testing.T) {
++	local := filepath.Join(t.TempDir(), "my db.sqlite")
++	var unc string
++	if volume := filepath.VolumeName(local); volume != "" {
++		unc = `\\localhost\` + strings.TrimSuffix(volume, ":") + "$" + local[len(volume):]
++		if _, err := os.Stat(filepath.Dir(unc)); err != nil {
++			t.Skipf("no administrative share on this host: %v", err)
++		}
++	} else {
++		unc = `\\` + strings.ReplaceAll(strings.TrimPrefix(local, "/"), "/", `\`)
++	}
++	for _, path := range []string{unc, `\\?\UNC\` + unc[2:]} {
++		database, err := sql.Open("sqlite", SqliteFileURI(path, "mode=rwc"))
++		if err != nil {
++			t.Fatal(err)
++		}
++		_, err = database.Exec("CREATE TABLE IF NOT EXISTS t (x)")
++		database.Close()
++		if err != nil {
++			t.Fatalf("%s: %v", SqliteFileURI(path, "mode=rwc"), err)
++		}
++		if _, err := os.Stat(local); err != nil {
++			t.Fatalf("%s opened another file: %v", path, err)
++		}
++	}
+ }
+ 
+ // With ORBIT_TEST_POSTGRES_URL (a server URL), a workspace transaction holds the shared global lock and its
+diff --git a/server/internal/platform/db/lock_unix.go b/server/internal/platform/db/lock_unix.go
+new file mode 100644
+index 0000000..6e5b34f
+--- /dev/null
++++ b/server/internal/platform/db/lock_unix.go
+@@ -0,0 +1,17 @@
++//go:build unix
++
++package db
++
++import (
++	"os"
++	"syscall"
++)
++
++func hasMultipleHardLinks(_ string, info os.FileInfo) (bool, error) {
++	stat, ok := info.Sys().(*syscall.Stat_t)
++	return ok && stat.Nlink > 1, nil
++}
++
++func lockExclusive(file *os.File) error {
++	return syscall.Flock(int(file.Fd()), syscall.LOCK_EX|syscall.LOCK_NB)
++}
+diff --git a/server/internal/platform/db/lock_windows.go b/server/internal/platform/db/lock_windows.go
+new file mode 100644
+index 0000000..5fc578d
+--- /dev/null
++++ b/server/internal/platform/db/lock_windows.go
+@@ -0,0 +1,36 @@
++//go:build windows
++
++package db
++
++import (
++	"os"
++
++	"golang.org/x/sys/windows"
++)
++
++func hasMultipleHardLinks(path string, _ os.FileInfo) (bool, error) {
++	pathPtr, err := windows.UTF16PtrFromString(path)
++	if err != nil {
++		return false, err
++	}
++	const shareAll = windows.FILE_SHARE_READ | windows.FILE_SHARE_WRITE | windows.FILE_SHARE_DELETE
++	handle, err := windows.CreateFile(pathPtr, 0, shareAll, nil, windows.OPEN_EXISTING, windows.FILE_ATTRIBUTE_NORMAL, 0)
++	if err != nil {
++		return false, &os.PathError{Op: "open", Path: path, Err: err}
++	}
++	defer windows.CloseHandle(handle)
++	var info windows.ByHandleFileInformation
++	if err := windows.GetFileInformationByHandle(handle, &info); err != nil {
++		return false, &os.PathError{Op: "stat", Path: path, Err: err}
++	}
++	return info.NumberOfLinks > 1, nil
++}
++
++func lockExclusive(file *os.File) error {
++	var overlapped windows.Overlapped
++	return windows.LockFileEx(
++		windows.Handle(file.Fd()),
++		windows.LOCKFILE_EXCLUSIVE_LOCK|windows.LOCKFILE_FAIL_IMMEDIATELY,
++		0, 1, 0, &overlapped,
++	)
++}
+diff --git a/server/internal/platform/db/writelock.go b/server/internal/platform/db/writelock.go
+index 6722f11..d7375f7 100644
+--- a/server/internal/platform/db/writelock.go
++++ b/server/internal/platform/db/writelock.go
+@@ -109,6 +109,9 @@ func callSiteTag(caller CallSite) string {
+ 	line := fmt.Sprintf(":%d", caller.Line)
+ 	var file strings.Builder
+ 	for _, c := range caller.File {
++		if c == '\\' {
++			c = '/'
++		}
+ 		if c < 128 && (c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' ||
+ 			strings.ContainsRune("_./:-", c)) {
+ 			file.WriteRune(c)
+diff --git a/server/internal/platform/files/tiered_test.go b/server/internal/platform/files/tiered_test.go
+index d1db42f..9f42298 100644
+--- a/server/internal/platform/files/tiered_test.go
++++ b/server/internal/platform/files/tiered_test.go
+@@ -25,7 +25,7 @@ func TestStorageKeysAndPaths(t *testing.T) {
+ 		t.Fatal(key)
+ 	}
+ 	path, err := store.Path("blobs/w/ab12-42")
+-	if err != nil || path != "/data/attachments/blobs/w/ab12-42" {
++	if err != nil || path != filepath.FromSlash("/data/attachments/blobs/w/ab12-42") {
+ 		t.Fatal(path, err)
+ 	}
+ 	for _, unsafe := range []string{"/etc/passwd", "../x", "blobs/../../x", "./blobs/x", "blobs/.."} {
+diff --git a/server/internal/platform/observability/observability.go b/server/internal/platform/observability/observability.go
+index d736133..237fa58 100644
+--- a/server/internal/platform/observability/observability.go
++++ b/server/internal/platform/observability/observability.go
+@@ -10,6 +10,7 @@ import (
+ 	"io"
+ 	"log/slog"
+ 	"os"
++	"path/filepath"
+ 	"runtime"
+ 	"strconv"
+ 	"strings"
+@@ -35,9 +36,50 @@ func FormatFor(orbitEnv string) Format {
+ // Init makes slog's default logger write to stdout, like tracing_subscriber::fmt, with ANSI colors in the
+ // compact format unless NO_COLOR is set.
+ func Init(format Format) {
+-	h := NewHandler(os.Stdout, format, LevelFromEnv(os.Getenv("RUST_LOG")))
+-	h.ansi = os.Getenv("NO_COLOR") == ""
+-	slog.SetDefault(slog.New(h))
++	_ = InitWithFile(format, "")
++}
++
++// InitWithFile makes slog's default logger write to logFile (creating parent directories and opening
++// append-only) when non-empty, or to stdout otherwise. If logFile cannot be opened, it falls back to
++// stdout and emits a warning. The returned function closes the log file when one was opened.
++func InitWithFile(format Format, logFile string) func() error {
++	logger, closeFn := newLogger(format, logFile, os.Stdout, os.Getenv("RUST_LOG"), os.Getenv("NO_COLOR") != "")
++	slog.SetDefault(logger)
++	return closeFn
++}
++
++func newLogger(format Format, logFile string, fallback io.Writer, rustLog string, noColor bool) (*slog.Logger, func() error) {
++	level := LevelFromEnv(rustLog)
++	if logFile != "" {
++		file, err := openLogFile(logFile)
++		if err == nil {
++			h := NewHandler(file, format, level)
++			h.ansi = false
++			var once sync.Once
++			var closeErr error
++			return slog.New(h), func() error {
++				once.Do(func() { closeErr = file.Close() })
++				return closeErr
++			}
++		}
++		h := NewHandler(fallback, format, level)
++		h.ansi = !noColor
++		logger := slog.New(h)
++		logger.Warn("failed to open log file; falling back to stdout", "path", logFile, "error", err)
++		return logger, func() error { return nil }
++	}
++	h := NewHandler(fallback, format, level)
++	h.ansi = !noColor
++	return slog.New(h), func() error { return nil }
++}
++
++func openLogFile(path string) (*os.File, error) {
++	if parent := filepath.Dir(path); parent != "" && parent != "." {
++		if err := os.MkdirAll(parent, 0o755); err != nil {
++			return nil, err
++		}
++	}
++	return os.OpenFile(path, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o644)
+ }
+ 
+ // LevelFromEnv reads the level of an EnvFilter directive list (RUST_LOG): the last bare level (trace, debug,
+diff --git a/server/internal/platform/observability/observability_test.go b/server/internal/platform/observability/observability_test.go
+index 83a5f5b..29c33da 100644
+--- a/server/internal/platform/observability/observability_test.go
++++ b/server/internal/platform/observability/observability_test.go
+@@ -5,6 +5,8 @@ import (
+ 	"context"
+ 	"encoding/json"
+ 	"log/slog"
++	"os"
++	"path/filepath"
+ 	"strings"
+ 	"testing"
+ )
+@@ -64,3 +66,60 @@ func TestRustLogOrbitDirectivesSetTheLevel(t *testing.T) {
+ 		}
+ 	}
+ }
++
++func TestInitWithFileCreatesParentsAppendsAndRespectsRustLog(t *testing.T) {
++	dir := t.TempDir()
++	logPath := filepath.Join(dir, "nested", "logs", "orbit.log")
++
++	prev := slog.Default()
++	t.Cleanup(func() { slog.SetDefault(prev) })
++
++	t.Setenv("RUST_LOG", "warn")
++	closeFirst := InitWithFile(Compact, logPath)
++	slog.Info("filtered-out")
++	slog.Warn("first-entry", "k", "v")
++	if err := closeFirst(); err != nil {
++		t.Fatal(err)
++	}
++
++	t.Setenv("RUST_LOG", "info")
++	closeSecond := InitWithFile(JSON, logPath)
++	slog.Info("second-entry")
++	if err := closeSecond(); err != nil {
++		t.Fatal(err)
++	}
++
++	raw, err := os.ReadFile(logPath)
++	if err != nil {
++		t.Fatal(err)
++	}
++	text := string(raw)
++	if strings.Contains(text, "filtered-out") {
++		t.Fatalf("RUST_LOG=warn did not filter info message: %q", text)
++	}
++	if strings.Contains(text, "\x1b[") {
++		t.Fatalf("log file should not contain ANSI escapes: %q", text)
++	}
++	if !strings.Contains(text, "first-entry") || !strings.Contains(text, `"message":"second-entry"`) {
++		t.Fatalf("expected both appended entries, got %q", text)
++	}
++}
++
++func TestLoggerFallsBackToFallbackWriterWhenLogFileCannotOpen(t *testing.T) {
++	dir := t.TempDir()
++	blocker := filepath.Join(dir, "not-a-dir")
++	if err := os.WriteFile(blocker, []byte("file"), 0o644); err != nil {
++		t.Fatal(err)
++	}
++	badLogPath := filepath.Join(blocker, "orbit.log")
++
++	var fallback bytes.Buffer
++	logger, closeFn := newLogger(JSON, badLogPath, &fallback, "info", true)
++	defer closeFn()
++	logger.Info("still-logged")
++
++	out := fallback.String()
++	if !strings.Contains(out, "failed to open log file") || !strings.Contains(out, "still-logged") {
++		t.Fatalf("expected fallback warning and log message, got %q", out)
++	}
++}
+diff --git a/server/internal/platform/sysdns/sysdns.go b/server/internal/platform/sysdns/sysdns.go
+new file mode 100644
+index 0000000..a9d489b
+--- /dev/null
++++ b/server/internal/platform/sysdns/sysdns.go
+@@ -0,0 +1,102 @@
++// Package sysdns reads the host's configured recursive DNS servers: /etc/resolv.conf on Unix,
++// and active network adapter DNS servers via GetAdaptersAddresses on Windows.
++package sysdns
++
++import (
++	"errors"
++	"net/netip"
++	"strconv"
++	"strings"
++	"time"
++)
++
++const (
++	DefaultTimeout  = 5 * time.Second
++	DefaultAttempts = 2
++)
++
++// Config is the host resolver configuration needed by Orbit's UDP/TCP DNS clients.
++type Config struct {
++	Servers  []string
++	Timeout  time.Duration
++	Attempts int
++	NoEDNS   bool
++}
++
++// ParseResolvConf parses /etc/resolv.conf contents for nameserver entries and edns0/timeout/attempts options.
++func ParseResolvConf(data []byte) (Config, error) {
++	cfg := Config{
++		Timeout:  DefaultTimeout,
++		Attempts: DefaultAttempts,
++		NoEDNS:   true,
++	}
++	for _, line := range strings.Split(string(data), "\n") {
++		fields := strings.Fields(line)
++		if len(fields) < 2 || strings.HasPrefix(fields[0], "#") || strings.HasPrefix(fields[0], ";") {
++			continue
++		}
++		switch fields[0] {
++		case "nameserver":
++			addr, err := netip.ParseAddr(fields[1])
++			if err != nil {
++				continue
++			}
++			cfg.Servers = append(cfg.Servers, netip.AddrPortFrom(addr, 53).String())
++		case "options":
++			for _, option := range fields[1:] {
++				if option == "edns0" {
++					cfg.NoEDNS = false
++				} else if value, ok := strings.CutPrefix(option, "timeout:"); ok {
++					if n, err := strconv.Atoi(value); err == nil && n > 0 {
++						cfg.Timeout = time.Duration(n) * time.Second
++					}
++				} else if value, ok := strings.CutPrefix(option, "attempts:"); ok {
++					if n, err := strconv.Atoi(value); err == nil && n > 0 {
++						cfg.Attempts = n
++					}
++				}
++			}
++		}
++	}
++	if len(cfg.Servers) == 0 {
++		return Config{}, errors.New("no name servers in /etc/resolv.conf")
++	}
++	return cfg, nil
++}
++
++// SelectWindowsServers filters, deduplicates, orders (IPv4 before IPv6), and formats Windows adapter
++// DNS server addresses as host:53 strings, skipping unspecified, multicast, IPv6 link-local (fe80::/10),
++// and deprecated IPv6 site-local addresses (fec0::/10, including Windows dummy fec0:0:0:ffff::* servers).
++func SelectWindowsServers(addrs []netip.Addr) []string {
++	seen := make(map[netip.Addr]struct{}, len(addrs))
++	var v4, v6 []string
++	for _, addr := range addrs {
++		if !addr.IsValid() {
++			continue
++		}
++		addr = addr.Unmap().WithZone("")
++		if addr.IsUnspecified() || addr.IsMulticast() {
++			continue
++		}
++		if addr.Is6() && (addr.IsLinkLocalUnicast() || isSiteLocalIPv6(addr)) {
++			continue
++		}
++		if _, dup := seen[addr]; dup {
++			continue
++		}
++		seen[addr] = struct{}{}
++		formatted := netip.AddrPortFrom(addr, 53).String()
++		if addr.Is4() {
++			v4 = append(v4, formatted)
++		} else {
++			v6 = append(v6, formatted)
++		}
++	}
++	return append(v4, v6...)
++}
++
++// isSiteLocalIPv6 matches deprecated RFC 3879 site-local fec0::/10 (including Windows fec0:0:0:ffff::1..3).
++func isSiteLocalIPv6(addr netip.Addr) bool {
++	b := addr.As16()
++	return b[0] == 0xfe && (b[1]&0xc0) == 0xc0
++}
+diff --git a/server/internal/platform/sysdns/sysdns_test.go b/server/internal/platform/sysdns/sysdns_test.go
+new file mode 100644
+index 0000000..ce5b135
+--- /dev/null
++++ b/server/internal/platform/sysdns/sysdns_test.go
+@@ -0,0 +1,71 @@
++package sysdns
++
++import (
++	"net/netip"
++	"slices"
++	"testing"
++	"time"
++)
++
++func TestParseResolvConf(t *testing.T) {
++	cfg, err := ParseResolvConf([]byte(`
++# comment
++; semicolon comment
++nameserver 1.1.1.1
++nameserver 2606:4700:4700::1111
++nameserver not-an-ip
++options edns0 timeout:3 attempts:4
++`))
++	if err != nil {
++		t.Fatal(err)
++	}
++	wantServers := []string{"1.1.1.1:53", "[2606:4700:4700::1111]:53"}
++	if !slices.Equal(cfg.Servers, wantServers) {
++		t.Fatalf("servers = %v, want %v", cfg.Servers, wantServers)
++	}
++	if cfg.Timeout != 3*time.Second || cfg.Attempts != 4 || cfg.NoEDNS {
++		t.Fatalf("unexpected options: %+v", cfg)
++	}
++
++	if _, err := ParseResolvConf([]byte("# empty\n")); err == nil {
++		t.Fatal("expected error when resolv.conf has no nameservers")
++	}
++}
++
++func TestSelectWindowsServersFiltersAndOrders(t *testing.T) {
++	input := []netip.Addr{
++		netip.MustParseAddr("fec0:0:0:ffff::1"),
++		netip.MustParseAddr("fec0:0:0:ffff::2"),
++		netip.MustParseAddr("fe80::1"),
++		netip.MustParseAddr("0.0.0.0"),
++		netip.MustParseAddr("::"),
++		netip.MustParseAddr("2606:4700:4700::1111"),
++		netip.MustParseAddr("192.168.1.1"),
++		netip.MustParseAddr("169.254.169.253"),
++		netip.MustParseAddr("::ffff:192.168.1.1"), // duplicate once unmapped
++		netip.MustParseAddr("1.1.1.1"),
++		netip.MustParseAddr("2606:4700:4700::1111"), // duplicate IPv6
++		netip.MustParseAddr("2001:4860:4860::8888"),
++	}
++	got := SelectWindowsServers(input)
++	want := []string{
++		"192.168.1.1:53",
++		"169.254.169.253:53",
++		"1.1.1.1:53",
++		"[2606:4700:4700::1111]:53",
++		"[2001:4860:4860::8888]:53",
++	}
++	if !slices.Equal(got, want) {
++		t.Fatalf("SelectWindowsServers() =\n got: %v\nwant: %v", got, want)
++	}
++
++	onlyDummy := []netip.Addr{
++		netip.MustParseAddr("fec0:0:0:ffff::1"),
++		netip.MustParseAddr("fec0:0:0:ffff::2"),
++		netip.MustParseAddr("fec0:0:0:ffff::3"),
++		netip.MustParseAddr("fe80::1"),
++	}
++	if got := SelectWindowsServers(onlyDummy); len(got) != 0 {
++		t.Fatalf("expected empty list for dummy/link-local addresses, got %v", got)
++	}
++}
+diff --git a/server/internal/platform/sysdns/sysdns_unix.go b/server/internal/platform/sysdns/sysdns_unix.go
+new file mode 100644
+index 0000000..f8b3afe
+--- /dev/null
++++ b/server/internal/platform/sysdns/sysdns_unix.go
+@@ -0,0 +1,14 @@
++//go:build unix
++
++package sysdns
++
++import "os"
++
++// System reads the host's DNS resolver settings from /etc/resolv.conf.
++func System() (Config, error) {
++	data, err := os.ReadFile("/etc/resolv.conf")
++	if err != nil {
++		return Config{}, err
++	}
++	return ParseResolvConf(data)
++}
+diff --git a/server/internal/platform/sysdns/sysdns_windows.go b/server/internal/platform/sysdns/sysdns_windows.go
+new file mode 100644
+index 0000000..9b9b46b
+--- /dev/null
++++ b/server/internal/platform/sysdns/sysdns_windows.go
+@@ -0,0 +1,87 @@
++//go:build windows
++
++package sysdns
++
++import (
++	"errors"
++	"net/netip"
++	"unsafe"
++
++	"golang.org/x/sys/windows"
++)
++
++// System discovers recursive DNS servers configured on active Windows network adapters.
++func System() (Config, error) {
++	addrs, err := windowsAdapterDNSServers()
++	if err != nil {
++		return Config{}, err
++	}
++	servers := SelectWindowsServers(addrs)
++	if len(servers) == 0 {
++		return Config{}, errors.New("no DNS servers configured on active Windows network adapters")
++	}
++	return Config{
++		Servers:  servers,
++		Timeout:  DefaultTimeout,
++		Attempts: DefaultAttempts,
++		NoEDNS:   true,
++	}, nil
++}
++
++func windowsAdapterDNSServers() ([]netip.Addr, error) {
++	const flags = windows.GAA_FLAG_SKIP_UNICAST |
++		windows.GAA_FLAG_SKIP_ANYCAST |
++		windows.GAA_FLAG_SKIP_MULTICAST |
++		windows.GAA_FLAG_SKIP_FRIENDLY_NAME
++
++	size := uint32(15000)
++	var buf []byte
++	for attempt := 0; attempt < 4; attempt++ {
++		buf = make([]byte, size)
++		err := windows.GetAdaptersAddresses(
++			windows.AF_UNSPEC,
++			flags,
++			0,
++			(*windows.IpAdapterAddresses)(unsafe.Pointer(&buf[0])),
++			&size,
++		)
++		if err == nil {
++			break
++		}
++		if err != windows.ERROR_BUFFER_OVERFLOW || size == 0 {
++			return nil, err
++		}
++		if attempt == 3 {
++			return nil, err
++		}
++	}
++	if size == 0 {
++		return nil, nil
++	}
++
++	var primary, loopback []netip.Addr
++	for adapter := (*windows.IpAdapterAddresses)(unsafe.Pointer(&buf[0])); adapter != nil; adapter = adapter.Next {
++		if adapter.OperStatus != windows.IfOperStatusUp {
++			continue
++		}
++		for dns := adapter.FirstDnsServerAddress; dns != nil; dns = dns.Next {
++			if dns.Address.Sockaddr == nil {
++				continue
++			}
++			ip := dns.Address.IP()
++			addr, ok := netip.AddrFromSlice(ip)
++			if !ok {
++				continue
++			}
++			if adapter.IfType == windows.IF_TYPE_SOFTWARE_LOOPBACK {
++				loopback = append(loopback, addr)
++			} else {
++				primary = append(primary, addr)
++			}
++		}
++	}
++	if len(primary) > 0 {
++		return primary, nil
++	}
++	return loopback, nil
++}
+diff --git a/server/tools/diffharness/process_linux.go b/server/tools/diffharness/process_linux.go
+new file mode 100644
+index 0000000..c957fdc
+--- /dev/null
++++ b/server/tools/diffharness/process_linux.go
+@@ -0,0 +1,20 @@
++//go:build linux
++
++package main
++
++import (
++	"os/exec"
++	"syscall"
++)
++
++func configureChildProcess(cmd *exec.Cmd) {
++	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true, Pdeathsig: syscall.SIGTERM}
++}
++
++func terminateProcessGroup(cmd *exec.Cmd) {
++	_ = syscall.Kill(-cmd.Process.Pid, syscall.SIGTERM)
++}
++
++func killProcessGroup(cmd *exec.Cmd) {
++	_ = syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
++}
+diff --git a/server/tools/diffharness/process_unix.go b/server/tools/diffharness/process_unix.go
+new file mode 100644
+index 0000000..9276d25
+--- /dev/null
++++ b/server/tools/diffharness/process_unix.go
+@@ -0,0 +1,20 @@
++//go:build unix && !linux
++
++package main
++
++import (
++	"os/exec"
++	"syscall"
++)
++
++func configureChildProcess(cmd *exec.Cmd) {
++	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
++}
++
++func terminateProcessGroup(cmd *exec.Cmd) {
++	_ = syscall.Kill(-cmd.Process.Pid, syscall.SIGTERM)
++}
++
++func killProcessGroup(cmd *exec.Cmd) {
++	_ = syscall.Kill(-cmd.Process.Pid, syscall.SIGKILL)
++}
+diff --git a/server/tools/diffharness/process_windows.go b/server/tools/diffharness/process_windows.go
+new file mode 100644
+index 0000000..2f310e7
+--- /dev/null
++++ b/server/tools/diffharness/process_windows.go
+@@ -0,0 +1,15 @@
++//go:build windows
++
++package main
++
++import "os/exec"
++
++func configureChildProcess(_ *exec.Cmd) {}
++
++func terminateProcessGroup(cmd *exec.Cmd) {
++	_ = cmd.Process.Kill()
++}
++
++func killProcessGroup(cmd *exec.Cmd) {
++	_ = cmd.Process.Kill()
++}
+diff --git a/server/tools/diffharness/servers.go b/server/tools/diffharness/servers.go
+index 5dee0fb..4084b51 100644
+--- a/server/tools/diffharness/servers.go
++++ b/server/tools/diffharness/servers.go
+@@ -14,7 +14,6 @@ import (
+ 	"regexp"
+ 	"strconv"
+ 	"strings"
+-	"syscall"
+ 	"time"
+ 
+ 	_ "github.com/jackc/pgx/v5/stdlib"
+@@ -222,7 +221,7 @@ func startServer(name, bin, dir string, store Store, env []string, origin string
+ 		return nil, err
+ 	}
+ 	cmd.Stdout, cmd.Stderr = logFile, logFile
+-	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true, Pdeathsig: syscall.SIGTERM}
++	configureChildProcess(cmd)
+ 	if err := cmd.Start(); err != nil {
+ 		return nil, err
+ 	}
+@@ -262,11 +261,11 @@ func (s *Server) Stop() {
+ 	if s.cmd.Process == nil {
+ 		return
+ 	}
+-	_ = syscall.Kill(-s.cmd.Process.Pid, syscall.SIGTERM)
++	terminateProcessGroup(s.cmd)
+ 	select {
+ 	case <-s.done:
+ 	case <-time.After(15 * time.Second):
+-		_ = syscall.Kill(-s.cmd.Process.Pid, syscall.SIGKILL)
++		killProcessGroup(s.cmd)
+ 		<-s.done
+ 	}
+ }
 -- 
-2.56.1.windows.1
+2.54.0 (Apple Git-157)
 

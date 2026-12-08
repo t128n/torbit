@@ -9,7 +9,9 @@ Reproducible Windows builds of [Orbit](https://github.com/coollabsio/orbit) with
 
 - a **native Windows Service** (`orbit service install`), no WinSW or NSSM;
 - **GitHub Enterprise** host support (GHES and GHEC with data residency);
-- an optional **Outlook bridge** (`torbit-bridge.exe`) for classic desktop Outlook.
+- an optional **Outlook bridge** (`torbit-bridge.exe`) that delivers a user's Outlook mail through [`msoutlook-mcp`](https://github.com/t128n/msoutlook-mcp).
+
+Orbit's server is written in Go; the Outlook bridge is written in Rust.
 
 `torbit` pins one upstream release tag in [`upstream.lock`](upstream.lock), applies an ordered patch series from [`patches/series`](patches/series), and publishes a Windows binary plus install scripts. Upstream source is never vendored in this repository.
 
@@ -24,17 +26,18 @@ Start with the [documentation index](docs/README.md) and [GLOSSARY.md](GLOSSARY.
 
 ## Releases
 
-Tags are `torbit-v<upstream>+<overlay>`, for example `torbit-v0.5.1+1`. `VERSION` must match the tag without the `torbit-v` prefix.
+Tags are `torbit-v<upstream>+<overlay>`, for example `torbit-v0.6.0+1`. `VERSION` must match the tag without the `torbit-v` prefix.
 
 Each release contains:
 
 - `torbit-windows-x86_64-<version>.zip`
+- `torbit-bridge-windows-x86_64-<version>.exe`
 - `SHA256SUMS`
 
 ## Layout
 
 ```text
-patches/        ordered upstream patches
+patches/        ordered upstream patches (see patches/README.md)
 scripts/        bootstrap, verify, apply, build, package, docs check
 windows/        native-service install/uninstall helpers and env example
 packages/torbit-bridge/   Outlook bridge Rust + Rune app & CLI (torbit-bridge.exe)

@@ -27,10 +27,40 @@ Test-Case 'install.ps1 handles the registry path and ACLs' {
     Assert-True ($block -notmatch 'StartsWith') 'the registry directory ACL must not depend on where the directory is'
     Assert-True ($block -match '(?m)^    Set-DirectoryAcl \$RegistryDir') 'the registry directory ACL must be applied unconditionally'
 }
+Test-Case 'install.ps1 rewrites the env file only when it is valid UTF-8' {
+    # Run the installer's own read statement: a lenient read would turn ANSI bytes into U+FFFD, which Orbit accepts.
+    $errors = $null
+    $ast = [System.Management.Automation.Language.Parser]::ParseFile((Join-Path $root 'windows/install.ps1'), [ref]$null, [ref]$errors)
+    $read = $ast.Find({ param($node)
+            $node -is [System.Management.Automation.Language.AssignmentStatementAst] -and
+            $node.Left.Extent.Text -eq '$contents' -and $node.Right.Extent.Text -match 'ReadAllText' }, $true)
+    Assert-True $read 'install.ps1 no longer reads the env file into $contents'
+    $ConfigPath = Join-Path ([IO.Path]::GetTempPath()) ('torbit-env-' + [guid]::NewGuid())
+    try {
+        [IO.File]::WriteAllBytes($ConfigPath, [byte[]](0x41, 0x3D, 0xFC, 0x0A))
+        $refused = $false
+        try { . ([scriptblock]::Create($read.Extent.Text)) } catch { $refused = $true }
+        Assert-True $refused 'an ANSI env file was read without an error'
+        [IO.File]::WriteAllBytes($ConfigPath, [byte[]](0xEF, 0xBB, 0xBF, 0x41, 0x3D, 0xC3, 0xBC, 0x0A))
+        . ([scriptblock]::Create($read.Extent.Text))
+        Assert-True ($contents -ceq "A=$([char]0xFC)`n") "a UTF-8 env file with a BOM read as [$contents]"
+    } finally { Remove-Item -LiteralPath $ConfigPath -ErrorAction SilentlyContinue }
+}
 Test-Case 'env example documents the registry path as opt-in' {
     $text = Get-Content -Raw (Join-Path $root 'windows/torbit.env.example')
     Assert-True ($text -match '(?m)^# ORBIT_MAIL_BRIDGE_REGISTRY_PATH=') 'example must carry a commented-out ORBIT_MAIL_BRIDGE_REGISTRY_PATH'
     Assert-True ($text -notmatch '(?m)^ORBIT_MAIL_BRIDGE_REGISTRY_PATH=') 'registry path must not be enabled by default'
+}
+
+Test-Case 'patches/series lists every patch file, numbered without gaps' {
+    . (Join-Path $root 'scripts/lib/common.ps1')
+    $series = @(Get-PatchSeries)
+    $files = @(Get-ChildItem (Join-Path $root 'patches') -Filter '*.patch' | ForEach-Object Name | Sort-Object)
+    Assert-True (($series -join ' ') -ceq ($files -join ' ')) "series lists [$($series -join ', ')] but patches/ has [$($files -join ', ')]"
+    for ($i = 0; $i -lt $series.Count; $i++) {
+        $number = '{0:d4}-' -f ($i + 1)
+        Assert-True ($series[$i].StartsWith($number)) "expected patch $number* at position $($i + 1), found $($series[$i])"
+    }
 }
 
 Test-Case 'package zip contains bridge and docs' {

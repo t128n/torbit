@@ -5,3 +5,5 @@
 *.md text eol=lf
 *.toml text eol=lf
 *.lock text eol=lf
+# Compared byte for byte with the copy inside the patched Orbit tree.
+tests/bridge-vectors.json text eol=lf

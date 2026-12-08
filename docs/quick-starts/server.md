@@ -9,7 +9,7 @@ This quick start assumes no prior knowledge of `torbit`.
 Download `torbit-windows-x86_64-<version>.zip` from the releases page and extract it to a temporary directory on Windows Server 2022 or 2025:
 
 ```powershell
-Expand-Archive .\torbit-windows-x86_64-0.5.1+1.zip C:\Temp\torbit
+Expand-Archive .\torbit-windows-x86_64-0.6.0+1.zip C:\Temp\torbit
 Set-Location C:\Temp\torbit
 ```
 

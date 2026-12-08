@@ -1,0 +1,2104 @@
+From 5aaf639911881814321552dcfb28914f74552276 Mon Sep 17 00:00:00 2001
+From: Torben Haack <t128n@ipv4.8shield.net>
+Date: Tue, 8 Dec 2026 08:29:22 +0100
+Subject: [PATCH] feat(mail): Torbit bridge device enrollment and
+ .bridge.invalid mailbox
+
+---
+ server/cmd/orbit/devdata.go                   |   1 +
+ server/cmd/orbit/devdata_test.go              |  13 +
+ server/internal/app/bridge_test.go            |  98 ++++
+ server/internal/app/mount_mail.go             |   8 +
+ server/internal/mailbridge/mailbridge.go      | 435 ++++++++++++++++
+ server/internal/mailbridge/mailbridge_test.go | 374 ++++++++++++++
+ server/internal/mailbridge/rename_other.go    |  13 +
+ server/internal/mailbridge/rename_windows.go  |  51 ++
+ .../mailbridge/rename_windows_test.go         |  60 +++
+ server/internal/maildns/checker.go            |   6 +
+ server/internal/maildns/checker_test.go       |  43 ++
+ server/internal/mailroutes/bridge.go          | 275 +++++++++++
+ server/internal/mailroutes/bridge_test.go     | 467 ++++++++++++++++++
+ server/internal/mailroutes/routes.go          |  10 +-
+ server/internal/platform/config/config.go     |   6 +
+ .../internal/platform/config/config_test.go   |  18 +
+ 16 files changed, 1876 insertions(+), 2 deletions(-)
+ create mode 100644 server/internal/app/bridge_test.go
+ create mode 100644 server/internal/mailbridge/mailbridge.go
+ create mode 100644 server/internal/mailbridge/mailbridge_test.go
+ create mode 100644 server/internal/mailbridge/rename_other.go
+ create mode 100644 server/internal/mailbridge/rename_windows.go
+ create mode 100644 server/internal/mailbridge/rename_windows_test.go
+ create mode 100644 server/internal/mailroutes/bridge.go
+ create mode 100644 server/internal/mailroutes/bridge_test.go
+
+diff --git a/server/cmd/orbit/devdata.go b/server/cmd/orbit/devdata.go
+index f286679..8a2b507 100644
+--- a/server/cmd/orbit/devdata.go
++++ b/server/cmd/orbit/devdata.go
+@@ -516,5 +516,6 @@ func redactedMailConfig(mail config.MailConfig) []string {
+ 	}
+ 	optional("ORBIT_MAIL_CONTENT_ORIGIN", mail.ContentOrigin)
+ 	optional("ORBIT_MAIL_ACME_ROOT_CA", text(mail.ACMERootCA))
++	optional("ORBIT_MAIL_BRIDGE_REGISTRY_PATH", text(mail.BridgeRegistryPath))
+ 	return lines
+ }
+diff --git a/server/cmd/orbit/devdata_test.go b/server/cmd/orbit/devdata_test.go
+index 23894e3..2748134 100644
+--- a/server/cmd/orbit/devdata_test.go
++++ b/server/cmd/orbit/devdata_test.go
+@@ -94,3 +94,16 @@ func TestRedactedConfigIncludesGitHubURL(t *testing.T) {
+ 		t.Fatalf("expected default ORBIT_GITHUB_URL in config show:\n%s", out)
+ 	}
+ }
++
++func TestRedactedConfigIncludesMailBridgeRegistryPathWhenSet(t *testing.T) {
++	cfg := config.Default()
++	if strings.Contains(redactedConfig(cfg), "ORBIT_MAIL_BRIDGE_REGISTRY_PATH") {
++		t.Fatal("unset ORBIT_MAIL_BRIDGE_REGISTRY_PATH should not appear in config show")
++	}
++	cfg.Mail.BridgeRegistryPath = `C:\ProgramData\Torbit\config\bridge-registry.json`
++	out := redactedConfig(cfg)
++	want := "ORBIT_MAIL_BRIDGE_REGISTRY_PATH=" + cfg.Mail.BridgeRegistryPath
++	if !strings.Contains(out, want) {
++		t.Fatalf("config show missing %q:\n%s", want, out)
++	}
++}
+diff --git a/server/internal/app/bridge_test.go b/server/internal/app/bridge_test.go
+new file mode 100644
+index 0000000..4cc8741
+--- /dev/null
++++ b/server/internal/app/bridge_test.go
+@@ -0,0 +1,98 @@
++package app
++
++import (
++	"context"
++	"crypto/sha256"
++	"encoding/base64"
++	"net/http"
++	"net/http/httptest"
++	"net/netip"
++	"path/filepath"
++	"strings"
++	"testing"
++	"testing/fstest"
++
++	"github.com/coollabsio/orbit/server/internal/apitokens"
++	"github.com/coollabsio/orbit/server/internal/platform/config"
++	"github.com/coollabsio/orbit/server/internal/platform/timestamp"
++	"github.com/coollabsio/orbit/server/internal/testdb"
++)
++
++const testBridgePublicKey = "MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEVWdz1M4dMUeIDjHe5q2Bldyuj+17hs/6Uzy0Yh472OokRcmePszhH703VTFrmEhLqMst+TROwubj/+ZKLmwl1Q=="
++
++// Full-stack test through App.Handler (platform Origin middleware + production __Host-orbit_session cookie +
++// Bearer orb_* API token + mount_mail wiring of ORBIT_MAIL_BRIDGE_REGISTRY_PATH).
++func TestAppBridgeEnrollmentWiringAndPlatformMiddleware(t *testing.T) {
++	ctx := context.Background()
++	cfg := testConfig(t)
++	cfg.Environment = config.EnvironmentProduction
++	cfg.HTTP.PublicOrigin = "https://orbit.example"
++	cfg.HTTP.TrustedProxies = []netip.Prefix{netip.MustParsePrefix("127.0.0.1/32")}
++	cfg.Mail.BridgeRegistryPath = filepath.Join(t.TempDir(), "bridge-registry.json")
++
++	// Minimal embedded frontend build so production Build succeeds without webdist assets.
++	script := "window.__orbit=1;"
++	sum := sha256.Sum256([]byte(script))
++	cspHash := "sha256-" + base64.StdEncoding.EncodeToString(sum[:])
++	frontend := fstest.MapFS{
++		"index.html":       {Data: []byte("<!doctype html><html><head><script>" + script + "</script></head><body></body></html>")},
++		"orbit-build.json": {Data: []byte(`{"contract":"` + ContractID + `","csp_script_hash":"` + cspHash + `"}`)},
++	}
++	server, err := Build(ctx, cfg, Options{Version: "0.6.0-test", Frontend: frontend})
++	if err != nil {
++		t.Fatal(err)
++	}
++	defer server.Close()
++
++	owner := testdb.User(t, server.database, "owner@example.com")
++	ws := testdb.Workspace(t, server.database, owner, "Acme")
++	sessToken := testdb.Session(t, server.database, owner)
++	if _, err := server.database.Pool().ExecContext(ctx, "UPDATE instance_settings SET mail_enabled = 1 WHERE id = 1"); err != nil {
++		t.Fatal(err)
++	}
++	issued, err := apitokens.NewStore(server.database).Create(ctx, ws, owner, "bridge",
++		apitokens.Projects{All: true}, []apitokens.Scope{apitokens.MailWrite}, false, nil, "req", timestamp.Now())
++	if err != nil {
++		t.Fatal(err)
++	}
++
++	url := "/api/v1/workspaces/" + ws.String() + "/mail/bridge/devices"
++	body := `{"name":"Workstation","public_key":"` + testBridgePublicKey + `"}`
++
++	// 1. Session cookie with matching Origin succeeds with 201 Created.
++	req := httptest.NewRequest(http.MethodPost, url, strings.NewReader(body))
++	req.RemoteAddr = "127.0.0.1:12345"
++	req.Header.Set("X-Forwarded-Proto", "https")
++	req.Header.Set("Origin", "https://orbit.example")
++	req.Header.Set("Content-Type", "application/json")
++	req.Header.Set("Cookie", "__Host-orbit_session="+sessToken)
++	rec := httptest.NewRecorder()
++	server.Handler().ServeHTTP(rec, req)
++	if rec.Code != http.StatusCreated {
++		t.Fatalf("cookie POST = %d (%s), want 201", rec.Code, rec.Body.String())
++	}
++
++	// 2. Bearer orb_* API token WITHOUT Origin header succeeds with 201 Created.
++	req2 := httptest.NewRequest(http.MethodPost, url, strings.NewReader(body))
++	req2.RemoteAddr = "127.0.0.1:12345"
++	req2.Header.Set("X-Forwarded-Proto", "https")
++	req2.Header.Set("Content-Type", "application/json")
++	req2.Header.Set("Authorization", "Bearer "+issued.Token)
++	rec2 := httptest.NewRecorder()
++	server.Handler().ServeHTTP(rec2, req2)
++	if rec2.Code != http.StatusCreated {
++		t.Fatalf("bearer POST without Origin = %d (%s), want 201", rec2.Code, rec2.Body.String())
++	}
++
++	// 3. Bearer orb_* API token WITH matching Origin header succeeds with 200 OK on GET.
++	req3 := httptest.NewRequest(http.MethodGet, url, nil)
++	req3.RemoteAddr = "127.0.0.1:12345"
++	req3.Header.Set("X-Forwarded-Proto", "https")
++	req3.Header.Set("Origin", "https://orbit.example")
++	req3.Header.Set("Authorization", "Bearer "+issued.Token)
++	rec3 := httptest.NewRecorder()
++	server.Handler().ServeHTTP(rec3, req3)
++	if rec3.Code != http.StatusOK {
++		t.Fatalf("bearer GET = %d (%s), want 200", rec3.Code, rec3.Body.String())
++	}
++}
+diff --git a/server/internal/app/mount_mail.go b/server/internal/app/mount_mail.go
+index 78bee1a..a57cffc 100644
+--- a/server/internal/app/mount_mail.go
++++ b/server/internal/app/mount_mail.go
+@@ -4,7 +4,9 @@ import (
+ 	"context"
+ 	"strings"
+ 
++	"github.com/coollabsio/orbit/server/internal/apitokens"
+ 	"github.com/coollabsio/orbit/server/internal/instance"
++	"github.com/coollabsio/orbit/server/internal/mailbridge"
+ 	"github.com/coollabsio/orbit/server/internal/mailroutes"
+ 	"github.com/coollabsio/orbit/server/internal/mailstore"
+ 	"github.com/coollabsio/orbit/server/internal/platform/jobs"
+@@ -23,8 +25,13 @@ func init() {
+ 		if m.Config.Mail.ContentOrigin != nil {
+ 			contentOrigin = strings.TrimRight(*m.Config.Mail.ContentOrigin, "/")
+ 		}
++		var bridge *mailbridge.Registry
++		if path := strings.TrimSpace(m.Config.Mail.BridgeRegistryPath); path != "" {
++			bridge = mailbridge.NewRegistry(path)
++		}
+ 		mailroutes.Register(m.Router, &mailroutes.State{
+ 			Auth:     m.Auth,
++			Tokens:   apitokens.NewStore(m.DB),
+ 			Mail:     t.Mail,
+ 			Instance: instance.NewStore(m.DB),
+ 			Settings: mailroutes.MailSettings{
+@@ -37,6 +44,7 @@ func init() {
+ 			DNS:           t.DNS,
+ 			Inbound:       t.ProviderIntake,
+ 			Certificates:  t.Certificates,
++			Bridge:        bridge,
+ 		})
+ 		mail := t.Mail
+ 		now := func(ctx context.Context) (timestamp.Millis, error) {
+diff --git a/server/internal/mailbridge/mailbridge.go b/server/internal/mailbridge/mailbridge.go
+new file mode 100644
+index 0000000..735872f
+--- /dev/null
++++ b/server/internal/mailbridge/mailbridge.go
+@@ -0,0 +1,435 @@
++// Package mailbridge manages Torbit Outlook bridge devices: the on-disk device registry file
++// (ORBIT_MAIL_BRIDGE_REGISTRY_PATH) and the personal mailbox a device delivers to.
++//
++// The registry is one JSON file holding each enrolled device's id, P-256 public key (SPKI DER,
++// standard base64) and destination mailbox address. It is written atomically (temporary file in
++// the same directory, synced, then renamed over the target) and re-read on every call, so a
++// missing file means zero devices and external replacements take effect immediately.
++//
++// Each workspace receives one verified reserved domain `<workspace id without hyphens>.bridge.invalid`
++// and each enrolled member receives a personal mailbox on it unless they already have one.
++package mailbridge
++
++import (
++	"bytes"
++	"context"
++	"crypto/ecdsa"
++	"crypto/elliptic"
++	"crypto/rand"
++	"crypto/x509"
++	"database/sql"
++	"encoding/base64"
++	"encoding/hex"
++	"encoding/json"
++	"errors"
++	"fmt"
++	"os"
++	"path/filepath"
++	"strings"
++	"sync"
++
++	"github.com/coollabsio/orbit/server/internal/access"
++	"github.com/coollabsio/orbit/server/internal/platform/db"
++	"github.com/coollabsio/orbit/server/internal/platform/id"
++	"github.com/coollabsio/orbit/server/internal/platform/jobs"
++	"github.com/coollabsio/orbit/server/internal/platform/timestamp"
++)
++
++// BridgeDomainSuffix is the suffix of the reserved bridge domain for each workspace.
++const BridgeDomainSuffix = ".bridge.invalid"
++
++// BridgeDomainName returns the reserved bridge domain name for workspaceID.
++func BridgeDomainName(workspaceID id.ID) string {
++	return strings.ReplaceAll(workspaceID.String(), "-", "") + BridgeDomainSuffix
++}
++
++// DeviceRecord is one enrolled bridge device stored in bridge-registry.json.
++// Field names and types match Torbit v0.5.1 so existing registry files upgrade without re-enrolling.
++type DeviceRecord struct {
++	// DeviceID is the lowercase hyphenated UUIDv7 used in the delivery URL.
++	DeviceID     string `json:"device_id"`
++	WorkspaceID  id.ID  `json:"workspace_id"`
++	UserID       id.ID  `json:"user_id"`
++	MembershipID id.ID  `json:"membership_id"`
++	MailboxID    id.ID  `json:"mailbox_id"`
++	// AddressID is the primary address of the mailbox the device delivers to.
++	AddressID id.ID  `json:"address_id"`
++	Name      string `json:"name"`
++	// PublicKey is the 91-byte SPKI DER uncompressed P-256 public key in standard base64.
++	PublicKey string `json:"public_key"`
++	// CreatedAt is Unix milliseconds.
++	CreatedAt int64 `json:"created_at"`
++	// RevokedAt is Unix milliseconds when revoked, or nil while active.
++	RevokedAt *int64 `json:"revoked_at"`
++}
++
++func cloneRecord(r DeviceRecord) DeviceRecord {
++	if r.RevokedAt != nil {
++		v := *r.RevokedAt
++		r.RevokedAt = &v
++	}
++	return r
++}
++
++const registryVersion uint32 = 1
++
++type registryFile struct {
++	Version uint32         `json:"version"`
++	Devices []DeviceRecord `json:"devices"`
++}
++
++// Registry reads and atomically writes the bridge device registry JSON file.
++// Safe for concurrent use within a process; mutations are serialized with a mutex.
++type Registry struct {
++	path string
++	mu   sync.Mutex
++}
++
++// NewRegistry returns a Registry backed by path.
++func NewRegistry(path string) *Registry {
++	return &Registry{path: path}
++}
++
++// Path returns the configured registry file path.
++func (r *Registry) Path() string { return r.path }
++
++// Lookup returns the device with deviceID (including revoked devices), or (nil, nil) if absent.
++func (r *Registry) Lookup(deviceID string) (*DeviceRecord, error) {
++	file, err := r.read()
++	if err != nil {
++		return nil, err
++	}
++	for _, device := range file.Devices {
++		if device.DeviceID == deviceID {
++			found := cloneRecord(device)
++			return &found, nil
++		}
++	}
++	return nil, nil
++}
++
++// ListForUser returns all devices enrolled by userID in workspaceID, oldest first (including revoked devices).
++func (r *Registry) ListForUser(workspaceID, userID id.ID) ([]DeviceRecord, error) {
++	file, err := r.read()
++	if err != nil {
++		return nil, err
++	}
++	out := make([]DeviceRecord, 0)
++	for _, device := range file.Devices {
++		if device.WorkspaceID == workspaceID && device.UserID == userID {
++			out = append(out, cloneRecord(device))
++		}
++	}
++	return out, nil
++}
++
++// Add appends record to the registry file atomically.
++func (r *Registry) Add(record DeviceRecord) error {
++	r.mu.Lock()
++	defer r.mu.Unlock()
++	file, err := r.read()
++	if err != nil {
++		return err
++	}
++	file.Devices = append(file.Devices, cloneRecord(record))
++	return r.write(file)
++}
++
++// Revoke marks deviceID revoked at now. If already revoked, its original revoked_at is preserved.
++// Returns (nil, nil) when no such device exists.
++func (r *Registry) Revoke(deviceID string, now timestamp.Millis) (*DeviceRecord, error) {
++	r.mu.Lock()
++	defer r.mu.Unlock()
++	file, err := r.read()
++	if err != nil {
++		return nil, err
++	}
++	for i := range file.Devices {
++		if file.Devices[i].DeviceID != deviceID {
++			continue
++		}
++		if file.Devices[i].RevokedAt == nil {
++			ms := now.Int64()
++			file.Devices[i].RevokedAt = &ms
++			if err := r.write(file); err != nil {
++				return nil, err
++			}
++		}
++		found := cloneRecord(file.Devices[i])
++		return &found, nil
++	}
++	return nil, nil
++}
++
++func (r *Registry) read() (*registryFile, error) {
++	data, err := readFile(r.path)
++	if errors.Is(err, os.ErrNotExist) {
++		return &registryFile{Version: registryVersion, Devices: []DeviceRecord{}}, nil
++	}
++	if err != nil {
++		return nil, fmt.Errorf("bridge registry I/O failed: %w", err)
++	}
++	var file registryFile
++	if err := json.Unmarshal(data, &file); err != nil {
++		return nil, fmt.Errorf("bridge registry is not valid JSON: %w", err)
++	}
++	if file.Version == 0 {
++		file.Version = registryVersion
++	}
++	if file.Devices == nil {
++		file.Devices = []DeviceRecord{}
++	}
++	return &file, nil
++}
++
++func (r *Registry) write(file *registryFile) error {
++	if file.Version == 0 {
++		file.Version = registryVersion
++	}
++	if file.Devices == nil {
++		file.Devices = []DeviceRecord{}
++	}
++	data, err := json.MarshalIndent(file, "", "  ")
++	if err != nil {
++		return fmt.Errorf("bridge registry JSON encode failed: %w", err)
++	}
++	if err := writeAtomically(r.path, data); err != nil {
++		return fmt.Errorf("bridge registry I/O failed: %w", err)
++	}
++	return nil
++}
++
++// writeAtomically writes data to a temporary file next to path, syncs it, and renames it over path.
++func writeAtomically(path string, data []byte) error {
++	dir := filepath.Dir(path)
++	if dir == "" {
++		dir = "."
++	}
++	if err := os.MkdirAll(dir, 0o755); err != nil {
++		return err
++	}
++	var suffix [6]byte
++	if _, err := rand.Read(suffix[:]); err != nil {
++		return err
++	}
++	base := filepath.Base(path)
++	if base == "" || base == "." || base == string(filepath.Separator) {
++		base = "registry"
++	}
++	tmp := filepath.Join(dir, fmt.Sprintf(".%s.%s.tmp", base, hex.EncodeToString(suffix[:])))
++	f, err := os.OpenFile(tmp, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
++	if err != nil {
++		return err
++	}
++	writeErr := func() error {
++		if _, err := f.Write(data); err != nil {
++			_ = f.Close()
++			return err
++		}
++		if err := f.Sync(); err != nil {
++			_ = f.Close()
++			return err
++		}
++		if err := f.Close(); err != nil {
++			return err
++		}
++		return renameFile(tmp, path)
++	}()
++	if writeErr != nil {
++		_ = os.Remove(tmp)
++		return writeErr
++	}
++	return nil
++}
++
++// spkiP256HeaderLen is the fixed header length of a P-256 SubjectPublicKeyInfo DER before the uncompressed point.
++const spkiP256HeaderLen = 26
++
++// spkiP256Len is the exact DER length: 26-byte SPKI header + 65-byte uncompressed point (0x04 || x || y).
++const spkiP256Len = spkiP256HeaderLen + 65
++
++// NormalizePublicKey validates that value (after trimming whitespace) is standard base64 of a 91-byte
++// SubjectPublicKeyInfo DER encoding of an uncompressed NIST P-256 public key. Returns canonical standard base64.
++func NormalizePublicKey(value string) (string, bool) {
++	trimmed := strings.TrimSpace(value)
++	if trimmed == "" || strings.ContainsAny(trimmed, "\r\n") {
++		return "", false
++	}
++	der, err := base64.StdEncoding.Strict().DecodeString(trimmed)
++	if err != nil || len(der) != spkiP256Len || der[spkiP256HeaderLen] != 0x04 {
++		return "", false
++	}
++	parsed, err := x509.ParsePKIXPublicKey(der)
++	if err != nil {
++		return "", false
++	}
++	pub, ok := parsed.(*ecdsa.PublicKey)
++	if !ok || pub.Curve != elliptic.P256() {
++		return "", false
++	}
++	if _, err := pub.ECDH(); err != nil {
++		return "", false
++	}
++	canonical, err := x509.MarshalPKIXPublicKey(pub)
++	if err != nil || !bytes.Equal(canonical, der) {
++		return "", false
++	}
++	return base64.StdEncoding.EncodeToString(der), true
++}
++
++var (
++	// ErrNotFound reports that the user is not a non-guest member of the workspace.
++	ErrNotFound = errors.New("not a member of the workspace")
++	// ErrUnavailable reports that the user's personal mailbox is inactive or the bridge domain is not verified.
++	ErrUnavailable = errors.New("the mailbox or the domain is not available")
++)
++
++// BridgeMailbox describes the destination mailbox and primary address for an enrolled device.
++type BridgeMailbox struct {
++	MembershipID id.ID
++	MailboxID    id.ID
++	AddressID    id.ID
++	// Address is `local_part@domain`.
++	Address string
++}
++
++// EnsureBridgeMailbox returns the member's personal mailbox, provisioning a verified
++// `<workspace_id_without_hyphens>.bridge.invalid` domain and personal mailbox if the member has none.
++// Safe to call repeatedly.
++func EnsureBridgeMailbox(ctx context.Context, database *db.Database, workspaceID, userID id.ID) (*BridgeMailbox, error) {
++	now, err := jobs.NewJobStore(database).DatabaseNow(ctx)
++	if err != nil {
++		return nil, err
++	}
++	tx, err := database.ImmediateTransaction(ctx)
++	if err != nil {
++		return nil, err
++	}
++	defer tx.Rollback()
++
++	actor, err := access.Actor(ctx, tx, workspaceID, userID)
++	if err != nil {
++		return nil, err
++	}
++	if actor == nil {
++		return nil, ErrNotFound
++	}
++
++	var membershipID id.ID
++	var displayName string
++	err = tx.QueryRowContext(ctx,
++		"SELECT ms.id AS membership_id, u.display_name FROM memberships ms "+
++			"JOIN users u ON u.id = ms.user_id WHERE ms.workspace_id = $1 AND ms.user_id = $2",
++		workspaceID, userID).Scan(&membershipID, &displayName)
++	if errors.Is(err, sql.ErrNoRows) {
++		return nil, ErrNotFound
++	}
++	if err != nil {
++		return nil, err
++	}
++
++	var (
++		existingMailboxID id.ID
++		existingStatus    string
++		existingAddressID id.ID
++		existingLocal     string
++		existingDomain    string
++	)
++	err = tx.QueryRowContext(ctx,
++		"SELECT m.id AS mailbox_id, m.status, a.id AS address_id, a.local_part, d.name "+
++			"FROM mailboxes m "+
++			"JOIN mail_addresses a ON a.mailbox_id = m.id AND a.kind = 'primary' "+
++			"JOIN mail_domains d ON d.id = a.domain_id "+
++			"WHERE m.owner_membership_id = $1",
++		membershipID).Scan(&existingMailboxID, &existingStatus, &existingAddressID, &existingLocal, &existingDomain)
++	if err != nil && !errors.Is(err, sql.ErrNoRows) {
++		return nil, err
++	}
++	if err == nil {
++		if existingStatus != "active" {
++			return nil, ErrUnavailable
++		}
++		if err := tx.Commit(); err != nil {
++			return nil, err
++		}
++		return &BridgeMailbox{
++			MembershipID: membershipID,
++			MailboxID:    existingMailboxID,
++			AddressID:    existingAddressID,
++			Address:      existingLocal + "@" + existingDomain,
++		}, nil
++	}
++
++	domainName := BridgeDomainName(workspaceID)
++	var domainID id.ID
++	var domainStatus string
++	err = tx.QueryRowContext(ctx,
++		"SELECT id, status FROM mail_domains WHERE workspace_id = $1 AND name = $2",
++		workspaceID, domainName).Scan(&domainID, &domainStatus)
++	if err != nil && !errors.Is(err, sql.ErrNoRows) {
++		return nil, err
++	}
++	if err == nil {
++		if domainStatus != "verified" {
++			return nil, ErrUnavailable
++		}
++	} else {
++		domainID = id.New()
++		var tokenBytes [16]byte
++		if _, err := rand.Read(tokenBytes[:]); err != nil {
++			return nil, err
++		}
++		if _, err := tx.ExecContext(ctx,
++			"INSERT INTO mail_domains (id, workspace_id, name, status, verify_token, verified_at, created_at, updated_at) "+
++				"VALUES ($1, $2, $3, 'verified', $4, $5, $5, $5)",
++			domainID, workspaceID, domainName, hex.EncodeToString(tokenBytes[:]), now); err != nil {
++			return nil, err
++		}
++	}
++
++	mailboxID := id.New()
++	addressID := id.New()
++	localPart := strings.ReplaceAll(membershipID.String(), "-", "")
++	mailboxName := truncateRunes(displayName, 120)
++	if mailboxName == "" {
++		mailboxName = "Torbit"
++	}
++
++	if _, err := tx.ExecContext(ctx,
++		"INSERT INTO mailboxes (id, workspace_id, kind, name, owner_membership_id, status, created_at, updated_at) "+
++			"VALUES ($1, $2, 'personal', $3, $4, 'active', $5, $5)",
++		mailboxID, workspaceID, mailboxName, membershipID, now); err != nil {
++		return nil, err
++	}
++	if _, err := tx.ExecContext(ctx,
++		"INSERT INTO mailbox_members (mailbox_id, membership_id, created_at) VALUES ($1, $2, $3)",
++		mailboxID, membershipID, now); err != nil {
++		return nil, err
++	}
++	if _, err := tx.ExecContext(ctx,
++		"INSERT INTO mail_addresses (id, domain_id, mailbox_id, local_part, kind, created_at) "+
++			"VALUES ($1, $2, $3, $4, 'primary', $5)",
++		addressID, domainID, mailboxID, localPart, now); err != nil {
++		return nil, err
++	}
++	if err := tx.Commit(); err != nil {
++		return nil, err
++	}
++	return &BridgeMailbox{
++		MembershipID: membershipID,
++		MailboxID:    mailboxID,
++		AddressID:    addressID,
++		Address:      localPart + "@" + domainName,
++	}, nil
++}
++
++func truncateRunes(s string, max int) string {
++	n := 0
++	for i := range s {
++		if n == max {
++			return s[:i]
++		}
++		n++
++	}
++	return s
++}
+diff --git a/server/internal/mailbridge/mailbridge_test.go b/server/internal/mailbridge/mailbridge_test.go
+new file mode 100644
+index 0000000..5b31d28
+--- /dev/null
++++ b/server/internal/mailbridge/mailbridge_test.go
+@@ -0,0 +1,374 @@
++package mailbridge
++
++import (
++	"context"
++	"crypto/ecdsa"
++	"crypto/ed25519"
++	"crypto/elliptic"
++	"crypto/rand"
++	"crypto/rsa"
++	"crypto/x509"
++	"encoding/base64"
++	"encoding/json"
++	"errors"
++	"os"
++	"path/filepath"
++	"strings"
++	"sync"
++	"testing"
++
++	"github.com/coollabsio/orbit/server/internal/platform/db"
++	"github.com/coollabsio/orbit/server/internal/platform/id"
++	"github.com/coollabsio/orbit/server/internal/platform/timestamp"
++	"github.com/coollabsio/orbit/server/internal/testdb"
++)
++
++// The throwaway P-256 key from tests/bridge-vectors.json (SPKI DER, standard base64).
++const testPublicKey = "MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEVWdz1M4dMUeIDjHe5q2Bldyuj+17hs/6Uzy0Yh472OokRcmePszhH703VTFrmEhLqMst+TROwubj/+ZKLmwl1Q=="
++
++func TestNormalizePublicKey(t *testing.T) {
++	got, ok := NormalizePublicKey("  " + testPublicKey + "\t\n")
++	if !ok || got != testPublicKey {
++		t.Fatalf("valid vector key: got (%q, %v), want (%q, true)", got, ok, testPublicKey)
++	}
++
++	// Freshly generated P-256 key also normalizes.
++	p256Key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
++	if err != nil {
++		t.Fatal(err)
++	}
++	p256DER, err := x509.MarshalPKIXPublicKey(&p256Key.PublicKey)
++	if err != nil {
++		t.Fatal(err)
++	}
++	p256B64 := base64.StdEncoding.EncodeToString(p256DER)
++	if got, ok := NormalizePublicKey(p256B64); !ok || got != p256B64 {
++		t.Fatalf("generated P-256 key: got (%q, %v)", got, ok)
++	}
++
++	// P-384 key must be rejected.
++	p384Key, err := ecdsa.GenerateKey(elliptic.P384(), rand.Reader)
++	if err != nil {
++		t.Fatal(err)
++	}
++	p384DER, _ := x509.MarshalPKIXPublicKey(&p384Key.PublicKey)
++
++	// Ed25519 key must be rejected.
++	edPub, _, err := ed25519.GenerateKey(rand.Reader)
++	if err != nil {
++		t.Fatal(err)
++	}
++	edDER, _ := x509.MarshalPKIXPublicKey(edPub)
++
++	// RSA key must be rejected.
++	rsaKey, err := rsa.GenerateKey(rand.Reader, 2048)
++	if err != nil {
++		t.Fatal(err)
++	}
++	rsaDER, _ := x509.MarshalPKIXPublicKey(&rsaKey.PublicKey)
++
++	// Valid P-256 SPKI DER with the last byte flipped (off-curve point).
++	offCurve := append([]byte(nil), p256DER...)
++	offCurve[len(offCurve)-1] ^= 0x01
++
++	// Compressed point byte (0x02 instead of 0x04) padded to 91 bytes.
++	compressed := append([]byte(nil), p256DER...)
++	compressed[26] = 0x02
++
++	// Embedded newline inside base64 must be rejected.
++	withNewline := testPublicKey[:20] + "\n" + testPublicKey[20:]
++
++	for name, bad := range map[string]string{
++		"empty":         "",
++		"whitespace":    "   ",
++		"not base64":    "not base64!",
++		"unpadded":      strings.TrimRight(testPublicKey, "="),
++		"embedded LF":   withNewline,
++		"91 zero bytes": base64.StdEncoding.EncodeToString(make([]byte, 91)),
++		"p384":          base64.StdEncoding.EncodeToString(p384DER),
++		"ed25519":       base64.StdEncoding.EncodeToString(edDER),
++		"rsa":           base64.StdEncoding.EncodeToString(rsaDER),
++		"off-curve":     base64.StdEncoding.EncodeToString(offCurve),
++		"compressed":    base64.StdEncoding.EncodeToString(compressed),
++	} {
++		if got, ok := NormalizePublicKey(bad); ok {
++			t.Errorf("%s: unexpectedly accepted -> %q", name, got)
++		}
++	}
++}
++
++func TestRegistryPersistenceSchemaCompatibilityAndAtomicWrites(t *testing.T) {
++	dir := t.TempDir()
++	regPath := filepath.Join(dir, "nested", "bridge-registry.json")
++	reg := NewRegistry(regPath)
++
++	if reg.Path() != regPath {
++		t.Fatalf("Path() = %q, want %q", reg.Path(), regPath)
++	}
++
++	ws := id.New()
++	u1 := id.New()
++	u2 := id.New()
++
++	// Missing file means 0 devices without creating the file.
++	found, err := reg.Lookup("missing")
++	if err != nil || found != nil {
++		t.Fatalf("missing Lookup = (%v, %v)", found, err)
++	}
++	list, err := reg.ListForUser(ws, u1)
++	if err != nil || len(list) != 0 || list == nil {
++		t.Fatalf("missing ListForUser = (%#v, %v)", list, err)
++	}
++	if _, err := os.Stat(regPath); !errors.Is(err, os.ErrNotExist) {
++		t.Fatalf("registry file should not exist yet, stat err = %v", err)
++	}
++
++	// Add two devices for u1 and one for u2.
++	rec1 := DeviceRecord{
++		DeviceID:     id.New().String(),
++		WorkspaceID:  ws,
++		UserID:       u1,
++		MembershipID: id.New(),
++		MailboxID:    id.New(),
++		AddressID:    id.New(),
++		Name:         "Laptop",
++		PublicKey:    testPublicKey,
++		CreatedAt:    1790000000000,
++		RevokedAt:    nil,
++	}
++	rec2 := DeviceRecord{
++		DeviceID:     id.New().String(),
++		WorkspaceID:  ws,
++		UserID:       u1,
++		MembershipID: rec1.MembershipID,
++		MailboxID:    rec1.MailboxID,
++		AddressID:    rec1.AddressID,
++		Name:         "Desktop",
++		PublicKey:    testPublicKey,
++		CreatedAt:    1790000005000,
++		RevokedAt:    nil,
++	}
++	recOther := DeviceRecord{
++		DeviceID:     id.New().String(),
++		WorkspaceID:  ws,
++		UserID:       u2,
++		MembershipID: id.New(),
++		MailboxID:    id.New(),
++		AddressID:    id.New(),
++		Name:         "Other PC",
++		PublicKey:    testPublicKey,
++		CreatedAt:    1790000009000,
++		RevokedAt:    nil,
++	}
++	for _, r := range []DeviceRecord{rec1, rec2, recOther} {
++		if err := reg.Add(r); err != nil {
++			t.Fatal(err)
++		}
++	}
++
++	// Verify exact v1 on-disk JSON schema (v0.5.1 compatible) and no leftover temp files.
++	raw, err := os.ReadFile(regPath)
++	if err != nil {
++		t.Fatal(err)
++	}
++	var onDisk map[string]any
++	if err := json.Unmarshal(raw, &onDisk); err != nil {
++		t.Fatal(err)
++	}
++	if onDisk["version"] != float64(1) {
++		t.Fatalf("version = %v, want 1", onDisk["version"])
++	}
++	devs := onDisk["devices"].([]any)
++	if len(devs) != 3 {
++		t.Fatalf("devices len = %d, want 3", len(devs))
++	}
++	first := devs[0].(map[string]any)
++	if first["device_id"] != rec1.DeviceID ||
++		first["workspace_id"] != ws.String() ||
++		first["user_id"] != u1.String() ||
++		first["membership_id"] != rec1.MembershipID.String() ||
++		first["mailbox_id"] != rec1.MailboxID.String() ||
++		first["address_id"] != rec1.AddressID.String() ||
++		first["name"] != "Laptop" ||
++		first["public_key"] != testPublicKey ||
++		first["created_at"] != float64(1790000000000) ||
++		first["revoked_at"] != nil {
++		t.Fatalf("unexpected on-disk device JSON: %#v", first)
++	}
++
++	entries, err := os.ReadDir(filepath.Dir(regPath))
++	if err != nil {
++		t.Fatal(err)
++	}
++	if len(entries) != 1 || entries[0].Name() != "bridge-registry.json" {
++		t.Fatalf("unexpected directory entries (temp files left behind?): %v", entries)
++	}
++
++	// ListForUser returns caller's devices oldest-first.
++	u1Devices, err := reg.ListForUser(ws, u1)
++	if err != nil || len(u1Devices) != 2 || u1Devices[0].DeviceID != rec1.DeviceID || u1Devices[1].DeviceID != rec2.DeviceID {
++		t.Fatalf("ListForUser = (%+v, %v)", u1Devices, err)
++	}
++
++	// Revoke sets revoked_at once and is idempotent on repeat calls.
++	t1 := timestamp.FromMillis(1790000010000)
++	t2 := timestamp.FromMillis(1790000099000)
++	revoked, err := reg.Revoke(rec1.DeviceID, t1)
++	if err != nil || revoked == nil || revoked.RevokedAt == nil || *revoked.RevokedAt != t1.Int64() {
++		t.Fatalf("first Revoke = (%+v, %v)", revoked, err)
++	}
++	revokedAgain, err := reg.Revoke(rec1.DeviceID, t2)
++	if err != nil || revokedAgain == nil || revokedAgain.RevokedAt == nil || *revokedAgain.RevokedAt != t1.Int64() {
++		t.Fatalf("second Revoke should preserve original revoked_at: (%+v, %v)", revokedAgain, err)
++	}
++	unknown, err := reg.Revoke("does-not-exist", t1)
++	if err != nil || unknown != nil {
++		t.Fatalf("unknown Revoke = (%+v, %v)", unknown, err)
++	}
++
++	// External replacement of the file is observed immediately on next read (including v0.5.1 JSON without version).
++	legacyJSON := `{"devices":[{"device_id":"` + rec2.DeviceID + `","workspace_id":"` + ws.String() + `","user_id":"` + u1.String() + `","membership_id":"` + rec2.MembershipID.String() + `","mailbox_id":"` + rec2.MailboxID.String() + `","address_id":"` + rec2.AddressID.String() + `","name":"From v0.5.1","public_key":"` + testPublicKey + `","created_at":1790000005000,"revoked_at":null}]}`
++	if err := os.WriteFile(regPath, []byte(legacyJSON), 0o600); err != nil {
++		t.Fatal(err)
++	}
++	lookedUp, err := reg.Lookup(rec2.DeviceID)
++	if err != nil || lookedUp == nil || lookedUp.Name != "From v0.5.1" {
++		t.Fatalf("Lookup after external edit = (%+v, %v)", lookedUp, err)
++	}
++	if gone, err := reg.Lookup(rec1.DeviceID); err != nil || gone != nil {
++		t.Fatalf("rec1 should be gone after external replacement: (%+v, %v)", gone, err)
++	}
++
++	// Corrupt JSON returns an error.
++	if err := os.WriteFile(regPath, []byte("{not json"), 0o600); err != nil {
++		t.Fatal(err)
++	}
++	if _, err := reg.Lookup(rec2.DeviceID); err == nil {
++		t.Fatal("expected error for corrupt JSON")
++	}
++}
++
++// Deliveries look devices up without a lock while a revocation replaces the registry file. On Windows the
++// two collide on the file; neither may surface that.
++func TestRegistryLookupsDuringRevocations(t *testing.T) {
++	reg := NewRegistry(filepath.Join(t.TempDir(), "bridge-registry.json"))
++	devices := make([]string, 50)
++	for i := range devices {
++		devices[i] = id.New().String()
++		record := DeviceRecord{DeviceID: devices[i], WorkspaceID: id.New(), UserID: id.New(), MembershipID: id.New(),
++			MailboxID: id.New(), AddressID: id.New(), PublicKey: testPublicKey}
++		if err := reg.Add(record); err != nil {
++			t.Fatal(err)
++		}
++	}
++
++	done := make(chan struct{})
++	var readers sync.WaitGroup
++	for range 4 {
++		readers.Go(func() {
++			for i := 0; ; i++ {
++				select {
++				case <-done:
++					return
++				default:
++				}
++				found, err := reg.Lookup(devices[i%len(devices)])
++				if err != nil || found == nil {
++					t.Errorf("Lookup during revocations = (%v, %v)", found, err)
++					return
++				}
++			}
++		})
++	}
++	for _, device := range devices {
++		if _, err := reg.Revoke(device, timestamp.Now()); err != nil {
++			t.Errorf("Revoke during lookups: %v", err)
++			break
++		}
++	}
++	close(done)
++	readers.Wait()
++
++	for _, device := range devices {
++		if found, err := reg.Lookup(device); err != nil || found == nil || found.RevokedAt == nil {
++			t.Fatalf("after revocations: (%v, %v)", found, err)
++		}
++	}
++}
++
++func TestEnsureBridgeMailboxProvisioningAndReuse(t *testing.T) {
++	testdb.EachBackendNamed(t, "go_bridge_mailbox_", func(t *testing.T, database *db.Database) {
++		ctx := context.Background()
++		owner := testdb.User(t, database, "owner@example.com")
++		workspace := testdb.Workspace(t, database, owner, "Acme")
++		member := testdb.User(t, database, "member@example.com")
++		testdb.Member(t, database, workspace, member, "member")
++		guest := testdb.User(t, database, "guest@example.com")
++		testdb.Member(t, database, workspace, guest, "guest")
++		outsider := testdb.User(t, database, "outsider@example.com")
++
++		// Guests and outsiders get ErrNotFound.
++		for name, u := range map[string]id.ID{"guest": guest, "outsider": outsider} {
++			if _, err := EnsureBridgeMailbox(ctx, database, workspace, u); !errors.Is(err, ErrNotFound) {
++				t.Fatalf("%s: got err %v, want ErrNotFound", name, err)
++			}
++		}
++
++		// First enrollment creates verified <ws>.bridge.invalid domain and personal mailbox.
++		mb1, err := EnsureBridgeMailbox(ctx, database, workspace, owner)
++		if err != nil {
++			t.Fatal(err)
++		}
++		wantDomain := BridgeDomainName(workspace)
++		if !strings.HasSuffix(mb1.Address, "@"+wantDomain) {
++			t.Fatalf("address = %q, want suffix @%s", mb1.Address, wantDomain)
++		}
++
++		// Calling again is idempotent and returns the same mailbox and address.
++		mb1Again, err := EnsureBridgeMailbox(ctx, database, workspace, owner)
++		if err != nil {
++			t.Fatal(err)
++		}
++		if *mb1Again != *mb1 {
++			t.Fatalf("second call = %+v, want %+v", mb1Again, mb1)
++		}
++
++		// Second member gets their own mailbox on the same .bridge.invalid domain.
++		mb2, err := EnsureBridgeMailbox(ctx, database, workspace, member)
++		if err != nil {
++			t.Fatal(err)
++		}
++		if mb2.MailboxID == mb1.MailboxID || mb2.Address == mb1.Address || !strings.HasSuffix(mb2.Address, "@"+wantDomain) {
++			t.Fatalf("member mailbox = %+v, owner = %+v", mb2, mb1)
++		}
++		var domainCount int
++		if err := database.Pool().QueryRowContext(ctx,
++			"SELECT COUNT(*) FROM mail_domains WHERE name = $1 AND status = 'verified' AND provider_id IS NULL",
++			wantDomain).Scan(&domainCount); err != nil {
++			t.Fatal(err)
++		}
++		if domainCount != 1 {
++			t.Fatalf("bridge domain count = %d, want 1", domainCount)
++		}
++
++		// Suspended personal mailbox returns ErrUnavailable.
++		if _, err := database.Pool().ExecContext(ctx,
++			"UPDATE mailboxes SET status = 'suspended' WHERE id = $1", mb2.MailboxID); err != nil {
++			t.Fatal(err)
++		}
++		if _, err := EnsureBridgeMailbox(ctx, database, workspace, member); !errors.Is(err, ErrUnavailable) {
++			t.Fatalf("suspended mailbox: got %v, want ErrUnavailable", err)
++		}
++
++		// Disabled bridge domain blocks provisioning for a new member with ErrUnavailable.
++		member3 := testdb.User(t, database, "member3@example.com")
++		testdb.Member(t, database, workspace, member3, "member")
++		if _, err := database.Pool().ExecContext(ctx,
++			"UPDATE mail_domains SET status = 'disabled' WHERE name = $1", wantDomain); err != nil {
++			t.Fatal(err)
++		}
++		if _, err := EnsureBridgeMailbox(ctx, database, workspace, member3); !errors.Is(err, ErrUnavailable) {
++			t.Fatalf("disabled bridge domain: got %v, want ErrUnavailable", err)
++		}
++	})
++}
+diff --git a/server/internal/mailbridge/rename_other.go b/server/internal/mailbridge/rename_other.go
+new file mode 100644
+index 0000000..639fbbe
+--- /dev/null
++++ b/server/internal/mailbridge/rename_other.go
+@@ -0,0 +1,13 @@
++//go:build !windows
++
++package mailbridge
++
++import "os"
++
++func renameFile(src, dst string) error {
++	return os.Rename(src, dst)
++}
++
++func readFile(path string) ([]byte, error) {
++	return os.ReadFile(path)
++}
+diff --git a/server/internal/mailbridge/rename_windows.go b/server/internal/mailbridge/rename_windows.go
+new file mode 100644
+index 0000000..0c4ebac
+--- /dev/null
++++ b/server/internal/mailbridge/rename_windows.go
+@@ -0,0 +1,51 @@
++//go:build windows
++
++package mailbridge
++
++import (
++	"errors"
++	"os"
++	"syscall"
++	"time"
++
++	"golang.org/x/sys/windows"
++)
++
++// retryBudget bounds the retries of one rename or read; Go's internal robustio uses the same.
++const retryBudget = 2 * time.Second
++
++// renameFile replaces dst with src. Windows refuses that while dst is open without FILE_SHARE_DELETE, which is
++// how Go opens files (a concurrent Lookup), and briefly while Windows Defender or another scanner holds it.
++func renameFile(src, dst string) error {
++	return retryTransient(func() error { return os.Rename(src, dst) })
++}
++
++// readFile is os.ReadFile, retried while a concurrent replacement of the file makes opening it fail.
++func readFile(path string) (data []byte, err error) {
++	err = retryTransient(func() error {
++		data, err = os.ReadFile(path)
++		return err
++	})
++	return data, err
++}
++
++func retryTransient(operation func() error) error {
++	deadline := time.Now().Add(retryBudget)
++	delay := time.Millisecond
++	for {
++		err := operation()
++		if err == nil || !isTransientSharingError(err) || time.Now().Add(delay).After(deadline) {
++			return err
++		}
++		time.Sleep(delay)
++		delay = min(delay*2, 100*time.Millisecond)
++	}
++}
++
++// isTransientSharingError includes access denied: it is what Windows answers for a file in use here, and a real
++// permission error only costs the retry budget before it is returned.
++func isTransientSharingError(err error) bool {
++	var errno syscall.Errno
++	return errors.As(err, &errno) && (errno == windows.ERROR_ACCESS_DENIED ||
++		errno == windows.ERROR_SHARING_VIOLATION || errno == windows.ERROR_LOCK_VIOLATION)
++}
+diff --git a/server/internal/mailbridge/rename_windows_test.go b/server/internal/mailbridge/rename_windows_test.go
+new file mode 100644
+index 0000000..327a294
+--- /dev/null
++++ b/server/internal/mailbridge/rename_windows_test.go
+@@ -0,0 +1,60 @@
++//go:build windows
++
++package mailbridge
++
++import (
++	"os"
++	"path/filepath"
++	"testing"
++	"time"
++)
++
++// os.Open does not share FILE_SHARE_DELETE, so while a lookup holds the registry open Windows refuses to
++// rename over it.
++func TestRenameFileWaitsForAReaderAndGivesUp(t *testing.T) {
++	dir := t.TempDir()
++	src, dst := filepath.Join(dir, "new"), filepath.Join(dir, "registry")
++	for _, path := range []string{src, dst} {
++		if err := os.WriteFile(path, []byte(filepath.Base(path)), 0o600); err != nil {
++			t.Fatal(err)
++		}
++	}
++
++	reader, err := os.Open(dst)
++	if err != nil {
++		t.Fatal(err)
++	}
++	released := make(chan struct{})
++	go func() {
++		defer close(released)
++		time.Sleep(200 * time.Millisecond)
++		reader.Close()
++	}()
++	if err := renameFile(src, dst); err != nil {
++		t.Fatalf("rename while a reader held the target for 200ms: %v", err)
++	}
++	<-released
++	if data, err := os.ReadFile(dst); err != nil || string(data) != "new" {
++		t.Fatalf("target = %q, %v", data, err)
++	}
++
++	// A handle that stays open ends in the error, not in an endless retry.
++	if err := os.WriteFile(src, []byte("newer"), 0o600); err != nil {
++		t.Fatal(err)
++	}
++	held, err := os.Open(dst)
++	if err != nil {
++		t.Fatal(err)
++	}
++	defer held.Close()
++	done := make(chan error, 1)
++	go func() { done <- renameFile(src, dst) }()
++	select {
++	case err := <-done:
++		if err == nil {
++			t.Fatal("rename over a held file succeeded")
++		}
++	case <-time.After(30 * time.Second):
++		t.Fatal("rename did not give up")
++	}
++}
+diff --git a/server/internal/maildns/checker.go b/server/internal/maildns/checker.go
+index 86dde47..9cacf65 100644
+--- a/server/internal/maildns/checker.go
++++ b/server/internal/maildns/checker.go
+@@ -4,6 +4,7 @@ import (
+ 	"context"
+ 	"encoding/json"
+ 	"errors"
++	"strings"
+ 
+ 	"github.com/coollabsio/orbit/server/internal/mailstore"
+ 	"github.com/coollabsio/orbit/server/internal/platform/config"
+@@ -33,6 +34,11 @@ func (c *DnsChecker) CheckDomain(ctx context.Context, domainID id.ID, now timest
+ 	if err != nil || domain == nil {
+ 		return nil, err
+ 	}
++	// The reserved domain of the Torbit bridge has no DNS: nothing to verify, nothing to suspend.
++	if strings.HasSuffix(domain.Name, ".invalid") {
++		status := domain.Status
++		return &status, nil
++	}
+ 	report := Inspect(ctx, c.dns, domain, c.hostname.Get(), c.mode)
+ 	dkimOK := report.Dkim == mailstore.RecordOk
+ 	status, err := c.repository.RecordDnsReport(ctx, domainID, report, now)
+diff --git a/server/internal/maildns/checker_test.go b/server/internal/maildns/checker_test.go
+index 2c1beb3..a7c58f2 100644
+--- a/server/internal/maildns/checker_test.go
++++ b/server/internal/maildns/checker_test.go
+@@ -74,3 +74,46 @@ func TestDnsCheckJobVerifiesAndActivatesDkim(t *testing.T) {
+ 		}
+ 	})
+ }
++
++func TestDnsCheckerSkipsInvalidDomains(t *testing.T) {
++	testdb.EachBackendNamed(t, "go_bridge_dns_", func(t *testing.T, database *db.Database) {
++		ctx := context.Background()
++		owner := testdb.User(t, database, "owner@example.com")
++		workspace := testdb.Workspace(t, database, owner, "Acme")
++		domainID := id.New()
++		now := timestamp.Now()
++		if _, err := database.Pool().ExecContext(ctx,
++			"INSERT INTO mail_domains (id, workspace_id, name, status, verify_token, verified_at, created_at, updated_at) "+
++				"VALUES ($1, $2, '01950000000070008000000000000001.bridge.invalid', 'verified', 'tok', $3, $3, $3)",
++			domainID, workspace, now); err != nil {
++			t.Fatal(err)
++		}
++
++		// Empty resolver: a real domain would lose its verify record and be suspended.
++		store := mailstore.NewStore(database, nil, [32]byte{})
++		checker := NewDnsChecker(store, NewFakeDns(), FixedHostname("mx.orbit.test"), config.MailModeDirect)
++		later := timestamp.FromMillis(now.Int64() + 25*60*60*1000)
++
++		status, err := checker.CheckDomain(ctx, domainID, later)
++		if err != nil {
++			t.Fatal(err)
++		}
++		if status == nil || *status != mailstore.DomainStatusVerified {
++			t.Fatalf("CheckDomain status = %v, want verified", status)
++		}
++		if _, err := checker.CheckDue(ctx, later); err != nil {
++			t.Fatal(err)
++		}
++
++		var dbStatus string
++		var suspendedAt *int64
++		if err := database.Pool().QueryRowContext(ctx,
++			"SELECT status, suspended_at FROM mail_domains WHERE id = $1", domainID).
++			Scan(&dbStatus, &suspendedAt); err != nil {
++			t.Fatal(err)
++		}
++		if dbStatus != "verified" || suspendedAt != nil {
++			t.Fatalf("domain modified by DNS check: status=%q suspended_at=%v", dbStatus, suspendedAt)
++		}
++	})
++}
+diff --git a/server/internal/mailroutes/bridge.go b/server/internal/mailroutes/bridge.go
+new file mode 100644
+index 0000000..80dd703
+--- /dev/null
++++ b/server/internal/mailroutes/bridge.go
+@@ -0,0 +1,275 @@
++package mailroutes
++
++// Torbit bridge devices: enroll, list, and revoke. Accepts both session cookies and personal
++// `Authorization: Bearer orb_*` API tokens. All routes return 404 while ORBIT_MAIL_BRIDGE_REGISTRY_PATH
++// is unset or instance mail is disabled. A member sees and revokes their own devices; workspace owners
++// and admins holding mail.manage can revoke any device in the workspace.
++
++import (
++	"database/sql"
++	"errors"
++	"log/slog"
++	"net/http"
++	"strings"
++	"unicode/utf8"
++
++	"github.com/coollabsio/orbit/server/internal/access"
++	"github.com/coollabsio/orbit/server/internal/apitokens"
++	"github.com/coollabsio/orbit/server/internal/httpx"
++	"github.com/coollabsio/orbit/server/internal/mailbridge"
++	"github.com/coollabsio/orbit/server/internal/mailstore"
++	"github.com/coollabsio/orbit/server/internal/platform/id"
++	"github.com/coollabsio/orbit/server/internal/platform/timestamp"
++	"github.com/coollabsio/orbit/server/internal/policy"
++	"github.com/coollabsio/orbit/server/internal/session"
++)
++
++func init() {
++	addRoutes(
++		route{
++			pattern:      "GET /api/v1/workspaces/{workspace_id}/mail/bridge/devices",
++			handler:      (*handlers).listBridgeDevices,
++			undocumented: true,
++		},
++		route{
++			pattern:      "POST /api/v1/workspaces/{workspace_id}/mail/bridge/devices",
++			handler:      (*handlers).enrollBridgeDevice,
++			undocumented: true,
++		},
++		route{
++			pattern:      "DELETE /api/v1/workspaces/{workspace_id}/mail/bridge/devices/{device_id}",
++			handler:      (*handlers).revokeBridgeDevice,
++			undocumented: true,
++		},
++	)
++}
++
++// bridgeDevice is an enrolled device returned by the bridge API. The public key stays in the registry.
++type bridgeDevice struct {
++	ID        string            `json:"id"`
++	Name      string            `json:"name"`
++	Address   string            `json:"address"`
++	MailboxID id.ID             `json:"mailbox_id"`
++	CreatedAt timestamp.Millis  `json:"created_at"`
++	RevokedAt *timestamp.Millis `json:"revoked_at"`
++}
++
++type enrollBridgeDeviceBody struct {
++	Name      string `json:"name"`
++	PublicKey string `json:"public_key"`
++}
++
++type bridgeCall struct {
++	WorkspaceID id.ID
++	UserID      id.ID
++	Actor       *policy.Actor
++}
++
++func bridgeUnauthorized() error {
++	return httpx.NewError(http.StatusUnauthorized, "authentication_required", "Authentication required",
++		"A valid session or API token is required.")
++}
++
++func (h *handlers) apiTokenStore() *apitokens.Store {
++	if h.Tokens != nil {
++		return h.Tokens
++	}
++	return apitokens.NewStore(h.Mail.Database())
++}
++
++// enterBridge enforces the bridge feature gate, authenticates via session cookie or Bearer token
++// (including personal `orb_*` API tokens), and verifies non-guest workspace membership.
++func (h *handlers) enterBridge(c *httpx.Ctx) (*bridgeCall, error) {
++	if h.Bridge == nil {
++		return nil, problem(mailstore.ErrNotFound)
++	}
++	enabled, err := h.Instance.MailEnabled(c.Context())
++	if err != nil {
++		return nil, problem(err)
++	}
++	if !enabled {
++		return nil, problem(mailstore.ErrNotFound)
++	}
++
++	token, fromCookie, ok := h.Auth.Mode().Credential(c.R.Header)
++	if !ok {
++		return nil, bridgeUnauthorized()
++	}
++
++	var userID id.ID
++	var tokenWorkspace *id.ID
++	if !fromCookie && strings.HasPrefix(token, "orb_") {
++		principal, err := h.apiTokenStore().Authenticate(c.Context(), token, nil, timestamp.Now())
++		if errors.Is(err, apitokens.ErrNotFound) {
++			return nil, bridgeUnauthorized()
++		}
++		if err != nil {
++			return nil, problem(err)
++		}
++		if principal.ServiceAccount != nil {
++			return nil, httpx.NewError(http.StatusForbidden, "bridge_personal_auth_required", "Action forbidden",
++				"Bridge device management requires a user session or personal API token.")
++		}
++		userID = principal.ActorID
++		ws := principal.WorkspaceID
++		tokenWorkspace = &ws
++	} else {
++		sess, err := h.Auth.Authenticate(c.Context(), token, timestamp.Now())
++		if errors.Is(err, session.ErrInvalidCredential) {
++			return nil, bridgeUnauthorized()
++		}
++		if err != nil {
++			return nil, problem(err)
++		}
++		userID = sess.User.ID
++	}
++
++	workspaceID, err := pathID(c, "workspace_id")
++	if err != nil {
++		return nil, err
++	}
++	if tokenWorkspace != nil && *tokenWorkspace != workspaceID {
++		return nil, problem(mailstore.ErrNotFound)
++	}
++
++	actor, err := access.Actor(c.Context(), h.Mail.Database().Pool(), workspaceID, userID)
++	if err != nil {
++		return nil, problem(err)
++	}
++	if actor == nil {
++		return nil, problem(mailstore.ErrNotFound)
++	}
++	return &bridgeCall{WorkspaceID: workspaceID, UserID: userID, Actor: actor}, nil
++}
++
++func (h *handlers) bridgeDeviceView(c *httpx.Ctx, record mailbridge.DeviceRecord) (bridgeDevice, error) {
++	var address string
++	err := h.Mail.Database().Pool().QueryRowContext(c.Context(),
++		"SELECT a.local_part || '@' || d.name FROM mail_addresses a "+
++			"JOIN mail_domains d ON d.id = a.domain_id WHERE a.id = $1",
++		record.AddressID).Scan(&address)
++	if err != nil && !errors.Is(err, sql.ErrNoRows) {
++		return bridgeDevice{}, problem(err)
++	}
++	var revokedAt *timestamp.Millis
++	if record.RevokedAt != nil {
++		ts := timestamp.FromMillis(*record.RevokedAt)
++		revokedAt = &ts
++	}
++	return bridgeDevice{
++		ID:        record.DeviceID,
++		Name:      record.Name,
++		Address:   address,
++		MailboxID: record.MailboxID,
++		CreatedAt: timestamp.FromMillis(record.CreatedAt),
++		RevokedAt: revokedAt,
++	}, nil
++}
++
++func bridgeRegistryError(err error) error {
++	slog.Error("bridge registry", "error", err)
++	return httpx.Internal(err)
++}
++
++func (h *handlers) enrollBridgeDevice(c *httpx.Ctx) error {
++	call, err := h.enterBridge(c)
++	if err != nil {
++		return err
++	}
++	var body enrollBridgeDeviceBody
++	if err := c.DecodeJSON(&body); err != nil {
++		return err
++	}
++	name := strings.TrimSpace(body.Name)
++	if name == "" || utf8.RuneCountInString(name) > 80 {
++		return problem(mailstore.Invalid("name"))
++	}
++	publicKey, ok := mailbridge.NormalizePublicKey(body.PublicKey)
++	if !ok {
++		return problem(mailstore.Invalid("public_key"))
++	}
++	mailbox, err := mailbridge.EnsureBridgeMailbox(c.Context(), h.Mail.Database(), call.WorkspaceID, call.UserID)
++	if err != nil {
++		switch {
++		case errors.Is(err, mailbridge.ErrNotFound):
++			return problem(mailstore.ErrNotFound)
++		case errors.Is(err, mailbridge.ErrUnavailable):
++			return problem(mailstore.Conflict("bridge_mailbox_unavailable"))
++		default:
++			return problem(err)
++		}
++	}
++	now, err := h.Mail.DatabaseNow(c.Context())
++	if err != nil {
++		return problem(err)
++	}
++	record := mailbridge.DeviceRecord{
++		DeviceID:     id.New().String(),
++		WorkspaceID:  call.WorkspaceID,
++		UserID:       call.UserID,
++		MembershipID: mailbox.MembershipID,
++		MailboxID:    mailbox.MailboxID,
++		AddressID:    mailbox.AddressID,
++		Name:         name,
++		PublicKey:    publicKey,
++		CreatedAt:    now.Int64(),
++		RevokedAt:    nil,
++	}
++	if err := h.Bridge.Add(record); err != nil {
++		return bridgeRegistryError(err)
++	}
++	return c.Created(bridgeDevice{
++		ID:        record.DeviceID,
++		Name:      record.Name,
++		Address:   mailbox.Address,
++		MailboxID: record.MailboxID,
++		CreatedAt: timestamp.FromMillis(record.CreatedAt),
++		RevokedAt: nil,
++	})
++}
++
++func (h *handlers) listBridgeDevices(c *httpx.Ctx) error {
++	call, err := h.enterBridge(c)
++	if err != nil {
++		return err
++	}
++	records, err := h.Bridge.ListForUser(call.WorkspaceID, call.UserID)
++	if err != nil {
++		return bridgeRegistryError(err)
++	}
++	devices := make([]bridgeDevice, 0, len(records))
++	for _, record := range records {
++		view, err := h.bridgeDeviceView(c, record)
++		if err != nil {
++			return err
++		}
++		devices = append(devices, view)
++	}
++	return c.OK(devices)
++}
++
++func (h *handlers) revokeBridgeDevice(c *httpx.Ctx) error {
++	call, err := h.enterBridge(c)
++	if err != nil {
++		return err
++	}
++	deviceID := c.Path("device_id")
++	device, err := h.Bridge.Lookup(deviceID)
++	if err != nil {
++		return bridgeRegistryError(err)
++	}
++	if device == nil || device.WorkspaceID != call.WorkspaceID {
++		return problem(mailstore.ErrNotFound)
++	}
++	if device.UserID != call.UserID && !call.Actor.Can(policy.MailManage) {
++		return problem(mailstore.ErrNotFound)
++	}
++	now, err := h.Mail.DatabaseNow(c.Context())
++	if err != nil {
++		return problem(err)
++	}
++	if _, err := h.Bridge.Revoke(device.DeviceID, now); err != nil {
++		return bridgeRegistryError(err)
++	}
++	return c.NoContent()
++}
+diff --git a/server/internal/mailroutes/bridge_test.go b/server/internal/mailroutes/bridge_test.go
+new file mode 100644
+index 0000000..f90553d
+--- /dev/null
++++ b/server/internal/mailroutes/bridge_test.go
+@@ -0,0 +1,467 @@
++package mailroutes
++
++import (
++	"context"
++	"encoding/json"
++	"io"
++	"net/http"
++	"net/http/httptest"
++	"os"
++	"path/filepath"
++	"strings"
++	"testing"
++	"time"
++
++	"github.com/coollabsio/orbit/server/internal/apitokens"
++	"github.com/coollabsio/orbit/server/internal/httpx"
++	"github.com/coollabsio/orbit/server/internal/instance"
++	"github.com/coollabsio/orbit/server/internal/mailbridge"
++	"github.com/coollabsio/orbit/server/internal/mailstore"
++	"github.com/coollabsio/orbit/server/internal/platform/db"
++	"github.com/coollabsio/orbit/server/internal/platform/files"
++	"github.com/coollabsio/orbit/server/internal/platform/id"
++	"github.com/coollabsio/orbit/server/internal/platform/timestamp"
++	"github.com/coollabsio/orbit/server/internal/session"
++	"github.com/coollabsio/orbit/server/internal/testdb"
++)
++
++const bridgeTestPublicKey = "MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEVWdz1M4dMUeIDjHe5q2Bldyuj+17hs/6Uzy0Yh472OokRcmePszhH703VTFrmEhLqMst+TROwubj/+ZKLmwl1Q=="
++
++type bridgeFixture struct {
++	t            *testing.T
++	ctx          context.Context
++	database     *db.Database
++	router       *httpx.Router
++	tokens       *apitokens.Store
++	registry     *mailbridge.Registry
++	registryPath string
++	workspace    id.ID
++	owner        id.ID
++	admin        id.ID
++	member       id.ID
++	other        id.ID
++	guest        id.ID
++	outsider     id.ID
++	cookies      map[id.ID]string
++}
++
++func newBridgeFixture(t *testing.T, database *db.Database, withRegistry, mailEnabled bool) *bridgeFixture {
++	t.Helper()
++	ctx := context.Background()
++	f := &bridgeFixture{
++		t:        t,
++		ctx:      ctx,
++		database: database,
++		cookies:  map[id.ID]string{},
++	}
++	f.owner = testdb.User(t, database, "owner@example.com")
++	f.workspace = testdb.Workspace(t, database, f.owner, "Orbit")
++	f.admin = testdb.User(t, database, "admin@example.com")
++	testdb.Member(t, database, f.workspace, f.admin, "admin")
++	f.member = testdb.User(t, database, "member@example.com")
++	testdb.Member(t, database, f.workspace, f.member, "member")
++	f.other = testdb.User(t, database, "other@example.com")
++	testdb.Member(t, database, f.workspace, f.other, "member")
++	f.guest = testdb.User(t, database, "guest@example.com")
++	testdb.Member(t, database, f.workspace, f.guest, "guest")
++	f.outsider = testdb.User(t, database, "outsider@example.com")
++
++	for _, u := range []id.ID{f.owner, f.admin, f.member, f.other, f.guest, f.outsider} {
++		f.cookies[u] = "__Host-orbit_session=" + testdb.Session(t, database, u)
++	}
++
++	mailFlag := 0
++	if mailEnabled {
++		mailFlag = 1
++	}
++	f.exec("UPDATE instance_settings SET mail_enabled = $1 WHERE id = 1", mailFlag)
++
++	uploads := files.NewUploadService(database, files.NewLocalBlobStore(t.TempDir()),
++		files.NewAttachmentMutationCoordinator(), files.DefaultUploadLimits())
++	store := mailstore.NewStore(database, uploads, rrAppKey)
++	f.tokens = apitokens.NewStore(database)
++	f.registryPath = filepath.Join(t.TempDir(), "bridge", "devices.json")
++	f.registry = mailbridge.NewRegistry(f.registryPath)
++
++	state := &State{
++		Auth:         session.NewAuthenticator(database, session.SecureCookies()),
++		Tokens:       f.tokens,
++		Mail:         store,
++		Instance:     instance.NewStore(database),
++		PublicOrigin: "https://orbit.test",
++	}
++	if withRegistry {
++		state.Bridge = f.registry
++	}
++	f.router = httpx.NewRouter()
++	Register(f.router, state)
++	return f
++}
++
++func (f *bridgeFixture) exec(query string, args ...any) {
++	f.t.Helper()
++	if _, err := f.database.Pool().ExecContext(f.ctx, query, args...); err != nil {
++		f.t.Fatalf("%s: %v", query, err)
++	}
++}
++
++func (f *bridgeFixture) membership(workspaceID, userID id.ID) id.ID {
++	f.t.Helper()
++	var ms id.ID
++	if err := f.database.Pool().QueryRowContext(f.ctx,
++		"SELECT id FROM memberships WHERE workspace_id = $1 AND user_id = $2", workspaceID, userID).Scan(&ms); err != nil {
++		f.t.Fatal(err)
++	}
++	return ms
++}
++
++func (f *bridgeFixture) createAPIToken(workspaceID, userID id.ID, scopes []apitokens.Scope, serviceAccount bool) string {
++	f.t.Helper()
++	issued, err := f.tokens.Create(f.ctx, workspaceID, userID, "bridge-test-"+id.New().String()[:8],
++		apitokens.Projects{All: true}, scopes, serviceAccount, nil, "req", timestamp.Now())
++	if err != nil {
++		f.t.Fatalf("create api token: %v", err)
++	}
++	return issued.Token
++}
++
++func (f *bridgeFixture) do(method, path, cookie, bearer, body string) rrReply {
++	f.t.Helper()
++	var reader io.Reader
++	if body != "" {
++		reader = strings.NewReader(body)
++	}
++	req := httptest.NewRequest(method, path, reader)
++	if body != "" {
++		req.Header.Set("Content-Type", "application/json")
++	}
++	if cookie != "" {
++		req.Header.Set("Cookie", cookie)
++	}
++	if bearer != "" {
++		req.Header.Set("Authorization", "Bearer "+bearer)
++	}
++	rec := httptest.NewRecorder()
++	f.router.ServeHTTP(rec, req)
++	return rrReply{status: rec.Code, header: rec.Header(), body: rec.Body.String()}
++}
++
++func (f *bridgeFixture) devicesPath(workspaceID id.ID, suffix string) string {
++	return "/api/v1/workspaces/" + workspaceID.String() + "/mail/bridge/devices" + suffix
++}
++
++func (f *bridgeFixture) enrollCookie(user id.ID, name string) rrReply {
++	payload, _ := json.Marshal(map[string]string{"name": name, "public_key": bridgeTestPublicKey})
++	return f.do(http.MethodPost, f.devicesPath(f.workspace, ""), f.cookies[user], "", string(payload))
++}
++
++func TestBridgeFeatureOffReturns404(t *testing.T) {
++	for _, tc := range []struct {
++		name         string
++		withRegistry bool
++		mailEnabled  bool
++	}{
++		{"without registry path", false, true},
++		{"with mail disabled", true, false},
++	} {
++		t.Run(tc.name, func(t *testing.T) {
++			testdb.EachBackendNamed(t, "go_bridge_off_", func(t *testing.T, database *db.Database) {
++				f := newBridgeFixture(t, database, tc.withRegistry, tc.mailEnabled)
++				cookie := f.cookies[f.owner]
++
++				if r := f.enrollCookie(f.owner, "Laptop"); r.status != http.StatusNotFound {
++					t.Fatalf("POST status = %d (%s), want 404", r.status, r.body)
++				}
++				if r := f.do(http.MethodGet, f.devicesPath(f.workspace, ""), cookie, "", ""); r.status != http.StatusNotFound {
++					t.Fatalf("GET status = %d (%s), want 404", r.status, r.body)
++				}
++				if r := f.do(http.MethodDelete, f.devicesPath(f.workspace, "/"+id.New().String()), cookie, "", ""); r.status != http.StatusNotFound {
++					t.Fatalf("DELETE status = %d (%s), want 404", r.status, r.body)
++				}
++				if _, err := os.Stat(f.registryPath); !os.IsNotExist(err) {
++					t.Fatalf("registry file should not exist when feature is off")
++				}
++			})
++		})
++	}
++}
++
++func TestBridgeSessionCookieEnrollListAndRevoke(t *testing.T) {
++	testdb.EachBackendNamed(t, "go_bridge_sess_", func(t *testing.T, database *db.Database) {
++		f := newBridgeFixture(t, database, true, true)
++
++		// Missing registry file -> empty JSON array [].
++		listReply := f.do(http.MethodGet, f.devicesPath(f.workspace, ""), f.cookies[f.member], "", "")
++		if listReply.status != http.StatusOK || strings.TrimSpace(listReply.body) != "[]" {
++			t.Fatalf("empty list = %d %q, want 200 []", listReply.status, listReply.body)
++		}
++
++		// Enroll first device with session cookie.
++		reply := f.enrollCookie(f.member, "  Work laptop  ")
++		if reply.status != http.StatusCreated {
++			t.Fatalf("enroll status = %d, want 201: %s", reply.status, reply.body)
++		}
++		dev := reply.json(t)
++		deviceID, _ := dev["id"].(string)
++		if len(deviceID) != 36 || deviceID != strings.ToLower(deviceID) {
++			t.Fatalf("device id = %q, want lowercase hyphenated UUIDv7", deviceID)
++		}
++		if _, err := id.Parse(deviceID); err != nil {
++			t.Fatalf("device id not valid UUIDv7: %v", err)
++		}
++		if dev["name"] != "Work laptop" {
++			t.Fatalf("name = %v, want trimmed 'Work laptop'", dev["name"])
++		}
++		if dev["revoked_at"] != nil {
++			t.Fatalf("revoked_at = %v, want null", dev["revoked_at"])
++		}
++		if _, hasPK := dev["public_key"]; hasPK {
++			t.Fatalf("response must not expose public_key: %v", dev)
++		}
++		createdStr, _ := dev["created_at"].(string)
++		if _, err := time.Parse(time.RFC3339Nano, createdStr); err != nil {
++			t.Fatalf("created_at %q is not RFC3339: %v", createdStr, err)
++		}
++		wantDomain := mailbridge.BridgeDomainName(f.workspace)
++		addr, _ := dev["address"].(string)
++		if !strings.HasSuffix(addr, "@"+wantDomain) {
++			t.Fatalf("address = %q, want suffix @%s", addr, wantDomain)
++		}
++
++		// Second device reuses mailbox & address; owner's device is separate.
++		reply2 := f.enrollCookie(f.member, "Desktop")
++		if reply2.status != http.StatusCreated {
++			t.Fatalf("second enroll = %d: %s", reply2.status, reply2.body)
++		}
++		dev2 := reply2.json(t)
++		if dev2["id"] == dev["id"] || dev2["address"] != dev["address"] || dev2["mailbox_id"] != dev["mailbox_id"] {
++			t.Fatalf("second device did not reuse mailbox: first=%v second=%v", dev, dev2)
++		}
++		ownerReply := f.enrollCookie(f.owner, "Owner PC")
++		if ownerReply.status != http.StatusCreated {
++			t.Fatalf("owner enroll = %d: %s", ownerReply.status, ownerReply.body)
++		}
++
++		// List shows only member's devices, oldest-first.
++		listReply = f.do(http.MethodGet, f.devicesPath(f.workspace, ""), f.cookies[f.member], "", "")
++		if listReply.status != http.StatusOK {
++			t.Fatalf("list status = %d: %s", listReply.status, listReply.body)
++		}
++		var list []map[string]any
++		if err := json.Unmarshal([]byte(listReply.body), &list); err != nil {
++			t.Fatal(err)
++		}
++		if len(list) != 2 || list[0]["id"] != dev["id"] || list[1]["id"] != dev2["id"] {
++			t.Fatalf("list = %#v", list)
++		}
++
++		// Another member cannot revoke member's device (404, no leak).
++		if r := f.do(http.MethodDelete, f.devicesPath(f.workspace, "/"+deviceID), f.cookies[f.other], "", ""); r.status != http.StatusNotFound {
++			t.Fatalf("other member revoke = %d, want 404", r.status)
++		}
++
++		// Owner of the device revokes it -> 204; idempotent on repeat and preserves revoked_at.
++		if r := f.do(http.MethodDelete, f.devicesPath(f.workspace, "/"+deviceID), f.cookies[f.member], "", ""); r.status != http.StatusNoContent {
++			t.Fatalf("self revoke = %d, want 204", r.status)
++		}
++		rec1, err := f.registry.Lookup(deviceID)
++		if err != nil || rec1 == nil || rec1.RevokedAt == nil {
++			t.Fatalf("lookup after revoke = (%+v, %v)", rec1, err)
++		}
++		firstRevokedAt := *rec1.RevokedAt
++
++		if r := f.do(http.MethodDelete, f.devicesPath(f.workspace, "/"+deviceID), f.cookies[f.member], "", ""); r.status != http.StatusNoContent {
++			t.Fatalf("repeat revoke = %d, want 204", r.status)
++		}
++		rec1Again, _ := f.registry.Lookup(deviceID)
++		if *rec1Again.RevokedAt != firstRevokedAt {
++			t.Fatalf("repeat revoke changed revoked_at: %d -> %d", firstRevokedAt, *rec1Again.RevokedAt)
++		}
++
++		// Revoked device still appears in list with RFC3339 revoked_at.
++		listReply = f.do(http.MethodGet, f.devicesPath(f.workspace, ""), f.cookies[f.member], "", "")
++		var listAfter []map[string]any
++		_ = json.Unmarshal([]byte(listReply.body), &listAfter)
++		revokedStr, _ := listAfter[0]["revoked_at"].(string)
++		if _, err := time.Parse(time.RFC3339Nano, revokedStr); err != nil {
++			t.Fatalf("listed revoked_at %q is not RFC3339: %v", revokedStr, err)
++		}
++
++		// Workspace admin (MailManage) revokes member's second device -> 204.
++		dev2ID := dev2["id"].(string)
++		if r := f.do(http.MethodDelete, f.devicesPath(f.workspace, "/"+dev2ID), f.cookies[f.admin], "", ""); r.status != http.StatusNoContent {
++			t.Fatalf("admin revoke = %d, want 204", r.status)
++		}
++		if rec2, _ := f.registry.Lookup(dev2ID); rec2 == nil || rec2.RevokedAt == nil {
++			t.Fatalf("admin revoke did not persist: %+v", rec2)
++		}
++
++		// Unknown device -> 404.
++		if r := f.do(http.MethodDelete, f.devicesPath(f.workspace, "/"+id.New().String()), f.cookies[f.owner], "", ""); r.status != http.StatusNotFound {
++			t.Fatalf("unknown device revoke = %d, want 404", r.status)
++		}
++	})
++}
++
++func TestBridgeBearerAPITokenAuth(t *testing.T) {
++	testdb.EachBackendNamed(t, "go_bridge_tok_", func(t *testing.T, database *db.Database) {
++		f := newBridgeFixture(t, database, true, true)
++
++		// Member creates a personal API token (personal export scope is available to every member).
++		memberToken := f.createAPIToken(f.workspace, f.member, []apitokens.Scope{apitokens.WorkspaceExportPersonal}, false)
++		// Admin creates a personal API token with mail:write scope.
++		adminToken := f.createAPIToken(f.workspace, f.admin, []apitokens.Scope{apitokens.MailWrite}, false)
++		// Owner creates a service account API token.
++		serviceToken := f.createAPIToken(f.workspace, f.owner, []apitokens.Scope{apitokens.TasksRead}, true)
++
++		// Second workspace to test cross-workspace isolation.
++		otherWS := testdb.Workspace(t, database, f.owner, "Other WS")
++		testdb.Member(t, database, otherWS, f.member, "member")
++
++		payload, _ := json.Marshal(map[string]string{"name": "API PC", "public_key": bridgeTestPublicKey})
++
++		// Enroll with Bearer orb_* personal token -> 201 Created.
++		enroll := f.do(http.MethodPost, f.devicesPath(f.workspace, ""), "", memberToken, string(payload))
++		if enroll.status != http.StatusCreated {
++			t.Fatalf("bearer enroll = %d: %s", enroll.status, enroll.body)
++		}
++		deviceID := enroll.json(t)["id"].(string)
++
++		// List with Bearer orb_* token -> 200 OK containing the device.
++		list := f.do(http.MethodGet, f.devicesPath(f.workspace, ""), "", memberToken, "")
++		if list.status != http.StatusOK || !strings.Contains(list.body, deviceID) {
++			t.Fatalf("bearer list = %d: %s", list.status, list.body)
++		}
++
++		// Token from workspace A cannot access workspace B -> 404.
++		if r := f.do(http.MethodPost, f.devicesPath(otherWS, ""), "", memberToken, string(payload)); r.status != http.StatusNotFound {
++			t.Fatalf("cross-workspace token POST = %d, want 404", r.status)
++		}
++		if r := f.do(http.MethodGet, f.devicesPath(otherWS, ""), "", memberToken, ""); r.status != http.StatusNotFound {
++			t.Fatalf("cross-workspace token GET = %d, want 404", r.status)
++		}
++		// Owner of workspace B cannot revoke workspace A's device via workspace B's URL -> 404.
++		if r := f.do(http.MethodDelete, f.devicesPath(otherWS, "/"+deviceID), f.cookies[f.owner], "", ""); r.status != http.StatusNotFound {
++			t.Fatalf("cross-workspace DELETE = %d, want 404", r.status)
++		}
++
++		// Service account token is rejected with 403.
++		if r := f.do(http.MethodPost, f.devicesPath(f.workspace, ""), "", serviceToken, string(payload)); r.status != http.StatusForbidden {
++			t.Fatalf("service account token POST = %d (%s), want 403", r.status, r.body)
++		}
++
++		// Admin personal API token can revoke member's device -> 204.
++		if r := f.do(http.MethodDelete, f.devicesPath(f.workspace, "/"+deviceID), "", adminToken, ""); r.status != http.StatusNoContent {
++			t.Fatalf("admin bearer revoke = %d (%s), want 204", r.status, r.body)
++		}
++
++		// Invalid, expired, or revoked Bearer API tokens -> 401.
++		if r := f.do(http.MethodGet, f.devicesPath(f.workspace, ""), "", "orb_not_real", ""); r.status != http.StatusUnauthorized {
++			t.Fatalf("invalid orb token = %d, want 401", r.status)
++		}
++		f.exec("UPDATE api_tokens SET revoked_at = 1 WHERE token_prefix = $1", memberToken[:12])
++		if r := f.do(http.MethodGet, f.devicesPath(f.workspace, ""), "", memberToken, ""); r.status != http.StatusUnauthorized {
++			t.Fatalf("revoked orb token = %d, want 401", r.status)
++		}
++	})
++}
++
++func TestBridgeGuestsNonMembersAndValidation(t *testing.T) {
++	testdb.EachBackendNamed(t, "go_bridge_val_", func(t *testing.T, database *db.Database) {
++		f := newBridgeFixture(t, database, true, true)
++		payload, _ := json.Marshal(map[string]string{"name": "PC", "public_key": bridgeTestPublicKey})
++
++		// Unauthenticated -> 401.
++		for _, method := range []string{http.MethodPost, http.MethodGet, http.MethodDelete} {
++			suffix := ""
++			body := ""
++			if method == http.MethodPost {
++				body = string(payload)
++			} else if method == http.MethodDelete {
++				suffix = "/" + id.New().String()
++			}
++			if r := f.do(method, f.devicesPath(f.workspace, suffix), "", "", body); r.status != http.StatusUnauthorized {
++				t.Fatalf("unauth %s = %d, want 401", method, r.status)
++			}
++		}
++
++		// Guests and non-members get 404 on enroll, list, AND revoke.
++		for label, u := range map[string]id.ID{"guest": f.guest, "outsider": f.outsider} {
++			if r := f.enrollCookie(u, "PC"); r.status != http.StatusNotFound {
++				t.Fatalf("%s POST = %d, want 404", label, r.status)
++			}
++			if r := f.do(http.MethodGet, f.devicesPath(f.workspace, ""), f.cookies[u], "", ""); r.status != http.StatusNotFound {
++				t.Fatalf("%s GET = %d, want 404", label, r.status)
++			}
++			if r := f.do(http.MethodDelete, f.devicesPath(f.workspace, "/"+id.New().String()), f.cookies[u], "", ""); r.status != http.StatusNotFound {
++				t.Fatalf("%s DELETE = %d, want 404", label, r.status)
++			}
++		}
++
++		// Unknown JSON field -> 400.
++		if r := f.do(http.MethodPost, f.devicesPath(f.workspace, ""), f.cookies[f.owner], "",
++			`{"name":"PC","public_key":"`+bridgeTestPublicKey+`","extra":true}`); r.status != http.StatusBadRequest {
++			t.Fatalf("unknown field = %d, want 400", r.status)
++		}
++
++		// Invalid name (blank or >80 Unicode runes) -> 422.
++		for _, badName := range []string{"", "   ", strings.Repeat("ü", 81)} {
++			body, _ := json.Marshal(map[string]string{"name": badName, "public_key": bridgeTestPublicKey})
++			if r := f.do(http.MethodPost, f.devicesPath(f.workspace, ""), f.cookies[f.owner], "", string(body)); r.status != http.StatusUnprocessableEntity {
++				t.Fatalf("bad name %q = %d, want 422", badName, r.status)
++			}
++		}
++
++		// Invalid public keys -> 422.
++		for _, badKey := range []string{"", "not base64!", strings.Repeat("AAAA", 30)} {
++			body, _ := json.Marshal(map[string]string{"name": "PC", "public_key": badKey})
++			if r := f.do(http.MethodPost, f.devicesPath(f.workspace, ""), f.cookies[f.owner], "", string(body)); r.status != http.StatusUnprocessableEntity {
++				t.Fatalf("bad key %q = %d, want 422", badKey, r.status)
++			}
++		}
++		if _, err := os.Stat(f.registryPath); !os.IsNotExist(err) {
++			t.Fatalf("invalid enrollments must not create registry file")
++		}
++
++		// Exactly 80 multi-byte Unicode runes succeeds!
++		if r := f.enrollCookie(f.owner, strings.Repeat("ü", 80)); r.status != http.StatusCreated {
++			t.Fatalf("80 unicode runes name = %d (%s), want 201", r.status, r.body)
++		}
++	})
++}
++
++func TestBridgePreservesExistingPersonalMailboxAndRejectsSuspended(t *testing.T) {
++	testdb.EachBackendNamed(t, "go_bridge_mb_", func(t *testing.T, database *db.Database) {
++		f := newBridgeFixture(t, database, true, true)
++		now := timestamp.Now()
++		domainID, mailboxID, addressID := id.New(), id.New(), id.New()
++		msID := f.membership(f.workspace, f.member)
++
++		f.exec("INSERT INTO mail_domains (id, workspace_id, name, status, verify_token, created_at, updated_at) "+
++			"VALUES ($1, $2, 'real.test', 'verified', 't', $3, $3)", domainID, f.workspace, now)
++		f.exec("INSERT INTO mailboxes (id, workspace_id, kind, name, owner_membership_id, status, created_at, updated_at) "+
++			"VALUES ($1, $2, 'personal', 'Member', $3, 'active', $4, $4)", mailboxID, f.workspace, msID, now)
++		f.exec("INSERT INTO mail_addresses (id, domain_id, mailbox_id, local_part, kind, created_at) "+
++			"VALUES ($1, $2, $3, 'member', 'primary', $4)", addressID, domainID, mailboxID, now)
++
++		r := f.enrollCookie(f.member, "Laptop")
++		if r.status != http.StatusCreated {
++			t.Fatalf("enroll = %d: %s", r.status, r.body)
++		}
++		dev := r.json(t)
++		if dev["address"] != "member@real.test" || dev["mailbox_id"] != mailboxID.String() {
++			t.Fatalf("did not preserve existing personal mailbox: %v", dev)
++		}
++		rec, _ := f.registry.Lookup(dev["id"].(string))
++		if rec == nil || rec.AddressID != addressID {
++			t.Fatalf("registry address_id mismatch: %+v", rec)
++		}
++
++		// Suspend the personal mailbox -> 409 bridge_mailbox_unavailable.
++		f.exec("UPDATE mailboxes SET status = 'suspended' WHERE id = $1", mailboxID)
++		r2 := f.enrollCookie(f.member, "Second Laptop")
++		if r2.status != http.StatusConflict || r2.code(t) != "bridge_mailbox_unavailable" {
++			t.Fatalf("suspended mailbox = %d (%s), want 409 bridge_mailbox_unavailable", r2.status, r2.body)
++		}
++	})
++}
+diff --git a/server/internal/mailroutes/routes.go b/server/internal/mailroutes/routes.go
+index 39cc488..ef5e1f5 100644
+--- a/server/internal/mailroutes/routes.go
++++ b/server/internal/mailroutes/routes.go
+@@ -13,8 +13,10 @@ import (
+ 	"net/http"
+ 	"strings"
+ 
++	"github.com/coollabsio/orbit/server/internal/apitokens"
+ 	"github.com/coollabsio/orbit/server/internal/httpx"
+ 	"github.com/coollabsio/orbit/server/internal/instance"
++	"github.com/coollabsio/orbit/server/internal/mailbridge"
+ 	"github.com/coollabsio/orbit/server/internal/mailcert"
+ 	"github.com/coollabsio/orbit/server/internal/maildns"
+ 	"github.com/coollabsio/orbit/server/internal/mailinbound"
+@@ -27,6 +29,7 @@ import (
+ // State is MailState. The transport parts (D7b) are interfaces, set by the mount; nil means the part is not set.
+ type State struct {
+ 	Auth     *session.Authenticator
++	Tokens   *apitokens.Store
+ 	Mail     *mailstore.Store
+ 	Instance *instance.Store
+ 	Settings MailSettings
+@@ -44,6 +47,8 @@ type State struct {
+ 	Inbound *mailinbound.ProviderIntake
+ 	// Certificates is the listener's certificate from Admin → Mail (certificate.go); nil: its routes answer 404.
+ 	Certificates *mailcert.MailCertificates
++	// Bridge is the Torbit bridge device registry (ORBIT_MAIL_BRIDGE_REGISTRY_PATH); nil: bridge routes answer 404.
++	Bridge *mailbridge.Registry
+ }
+ 
+ // MailSettings is what the setup page needs from the mail configuration.
+@@ -206,8 +211,9 @@ var details = map[string]string{
+ 	"link_inline":          "An image in the message body cannot be sent as a link.",
+ 	"link_origin_missing": "File links need a public address for this Orbit server (ORBIT_PUBLIC_ORIGIN or " +
+ 		"ORBIT_MAIL_CONTENT_ORIGIN).",
+-	"inline_not_image": "Only a PNG, JPEG, GIF or WebP image can go in the message body.",
+-	"reserved_address": "This address is reserved for bounces. Choose another one.",
++	"inline_not_image":           "Only a PNG, JPEG, GIF or WebP image can go in the message body.",
++	"reserved_address":           "This address is reserved for bounces. Choose another one.",
++	"bridge_mailbox_unavailable": "The personal mailbox or bridge domain is not available.",
+ }
+ 
+ // notReadyDetail is not_ready_detail; the code is the reason's own text (not_ready_code).
+diff --git a/server/internal/platform/config/config.go b/server/internal/platform/config/config.go
+index 1275bfd..ddeb84a 100644
+--- a/server/internal/platform/config/config.go
++++ b/server/internal/platform/config/config.go
+@@ -60,6 +60,7 @@ const (
+ 	mailContentOriginEnv      = "ORBIT_MAIL_CONTENT_ORIGIN"
+ 	mailACMEDirectoryEnv      = "ORBIT_MAIL_ACME_DIRECTORY"
+ 	mailACMERootCAEnv         = "ORBIT_MAIL_ACME_ROOT_CA"
++	mailBridgeRegistryPathEnv = "ORBIT_MAIL_BRIDGE_REGISTRY_PATH"
+ 	cloudEnv                  = "ORBIT_CLOUD"
+ 	stripeSecretKeyEnv        = "ORBIT_STRIPE_SECRET_KEY"
+ 	stripeSecretKeyFileEnv    = "ORBIT_STRIPE_SECRET_KEY_FILE"
+@@ -264,6 +265,9 @@ type MailConfig struct {
+ 	MaxMessageBytes uint64
+ 	DNSResolver     netip.AddrPort
+ 	ContentOrigin   *string
++	// BridgeRegistryPath is the Torbit bridge device registry file (ORBIT_MAIL_BRIDGE_REGISTRY_PATH).
++	// Empty: the bridge is off.
++	BridgeRegistryPath string
+ }
+ 
+ func (m *MailConfig) validate() error {
+@@ -840,6 +844,8 @@ func applyEnvironment(config *Config, env map[string]string) error {
+ 			config.Mail.ACMEDirectory = trimmed
+ 		case mailACMERootCAEnv:
+ 			config.Mail.ACMERootCA = value
++		case mailBridgeRegistryPathEnv:
++			config.Mail.BridgeRegistryPath = value
+ 		case appKeyEnv:
+ 			config.AppKey, err = parseAppKey(value)
+ 		case appKeyFileEnv:
+diff --git a/server/internal/platform/config/config_test.go b/server/internal/platform/config/config_test.go
+index 31e8e3e..81f6376 100644
+--- a/server/internal/platform/config/config_test.go
++++ b/server/internal/platform/config/config_test.go
+@@ -205,6 +205,24 @@ func TestLogFileReadsFromEnvironment(t *testing.T) {
+ 	}
+ }
+ 
++func TestMailBridgeRegistryPathReadsFromEnvironment(t *testing.T) {
++	cfg, err := FromEnvironment(production(nil))
++	if err != nil {
++		t.Fatal(err)
++	}
++	if cfg.Mail.BridgeRegistryPath != "" {
++		t.Fatalf("expected empty BridgeRegistryPath by default, got %q", cfg.Mail.BridgeRegistryPath)
++	}
++	want := `bridge/devices.json`
++	cfg, err = FromEnvironment(production(map[string]string{"ORBIT_MAIL_BRIDGE_REGISTRY_PATH": want}))
++	if err != nil {
++		t.Fatal(err)
++	}
++	if cfg.Mail.BridgeRegistryPath != want {
++		t.Fatalf("BridgeRegistryPath = %q, want %q", cfg.Mail.BridgeRegistryPath, want)
++	}
++}
++
+ func TestEnvFileParsesBOMCommentsExportQuotesAndErrors(t *testing.T) {
+ 	content := "\uFEFF# Orbit configuration\r\n" +
+ 		"\r\n" +
+-- 
+2.54.0 (Apple Git-157)
+

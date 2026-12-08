@@ -1,6 +1,6 @@
 # Bridge wire format (`torbit-bridge-v1`)
 
-Reference contract between the [Outlook bridge](../learn/index.md#outlook-bridge) (`packages/torbit-bridge/`, Rust) and the Orbit server patch. Both sides must pass [`tests/bridge-vectors.json`](../../tests/bridge-vectors.json) (`cargo test --locked` in `packages/torbit-bridge/`).
+Reference contract between the [Outlook bridge](../learn/index.md#outlook-bridge) (`packages/torbit-bridge/`, Rust) and the Orbit server patch. The server is the Go code added by the [patch series](../learn/index.md#the-unvendored-overlay). Both sides must pass [`tests/bridge-vectors.json`](../../tests/bridge-vectors.json).
 
 ## Request
 
@@ -48,8 +48,8 @@ The server caches `(device_id, nonce)` pairs in memory for at least `600` second
 ### Verification order
 
 ```text
-1. Feature enabled (registry path + instance mail) -> 404
-2. device_id in registry                            -> 404
+1. Feature enabled (registry path + instance mail) -> 404 (503 if unreadable)
+2. device_id in registry                            -> 404 (503 if unreadable)
 3. Device not revoked                               -> 401 (code: device_revoked)
 4. Headers present once and well-formed             -> 401
 5. Body slot (10 s) and body read (30 s)            -> 503 / 408 / 400
@@ -61,13 +61,14 @@ The server caches `(device_id, nonce)` pairs in memory for at least `600` second
 11. Store through mail intake pipeline              -> 503 on error, 200 on success
 ```
 
-The bridge treats `200` as done, retries `503` and `408` with backoff, and treats `400`, `401`, `404`, and `413` as permanent for that message. See [Outlook bridge](../learn/index.md#outlook-bridge).
+The bridge treats `200` as done. It retries network errors, `408`, `429`, and any `5xx` with backoff, and records every other status as permanent for that message. See [Outlook bridge](../learn/index.md#outlook-bridge).
 
 ### Authentication results and test vectors
 
 ```text
 Regenerate: node tests/generate-bridge-vectors.mjs > tests/bridge-vectors.json
-Verify:     cd bridge && bun test test/signing.test.ts
+Bridge:     cargo test --locked                  (in packages/torbit-bridge/)
+Server:     go test ./server/internal/mailbridge (in the patched Orbit checkout)
 ```
 
-Bridge deliveries store neutral SPF, DKIM, and DMARC verdicts (`none`) and preserve original transport headers verbatim. See [Outlook bridge](../learn/index.md#outlook-bridge) for why.
+The server tests use a copy of the vectors that patch `0005` carries; regenerate both together. Bridge deliveries store neutral SPF, DKIM, and DMARC verdicts (`none`). The server doesn't rewrite the message; the current bridge builds it without the original transport headers. See [Outlook bridge](../learn/index.md#outlook-bridge) for why.

@@ -1,0 +1,639 @@
+From 2d91d4d7132092fdbcbeb13d88b73cc102d86cd2 Mon Sep 17 00:00:00 2001
+From: Torben Haack <t128n@ipv4.8shield.net>
+Date: Tue, 8 Dec 2026 08:45:07 +0100
+Subject: [PATCH] feat(integrations): manual GitHub App registration with
+ optional OAuth client fields
+
+---
+ .../github_manual_registration_test.go        | 424 ++++++++++++++++++
+ .../integrations/manual_registration.go       | 174 +++++++
+ server/internal/integrations/routes.go        |   1 +
+ 3 files changed, 599 insertions(+)
+ create mode 100644 server/internal/integrations/github_manual_registration_test.go
+ create mode 100644 server/internal/integrations/manual_registration.go
+
+diff --git a/server/internal/integrations/github_manual_registration_test.go b/server/internal/integrations/github_manual_registration_test.go
+new file mode 100644
+index 0000000..288da76
+--- /dev/null
++++ b/server/internal/integrations/github_manual_registration_test.go
+@@ -0,0 +1,424 @@
++package integrations_test
++
++import (
++	"net/http"
++	"strings"
++	"testing"
++
++	"github.com/coollabsio/orbit/server/internal/apitokens"
++	"github.com/coollabsio/orbit/server/internal/github"
++	"github.com/coollabsio/orbit/server/internal/httpx"
++	"github.com/coollabsio/orbit/server/internal/integrations"
++	"github.com/coollabsio/orbit/server/internal/platform/githubhost"
++	"github.com/coollabsio/orbit/server/internal/session"
++	"github.com/coollabsio/orbit/server/internal/tasks"
++	"github.com/coollabsio/orbit/server/internal/testdb"
++)
++
++const (
++	testRSAPEM     = "-----BEGIN RSA PRIVATE KEY-----\nMIIEpAIBAAKCAQEAtest\n-----END RSA PRIVATE KEY-----"
++	testPKCS8PEM   = "-----BEGIN PRIVATE KEY-----\nMIIEvQIBADANBgkqtest\n-----END PRIVATE KEY-----"
++	testOpenSSHPEM = "-----BEGIN OPENSSH PRIVATE KEY-----\nb3BlbnNzaC1rZXktdjE=\n-----END OPENSSH PRIVATE KEY-----"
++)
++
++func (f *fixture) manualRegistrationPath() string {
++	return "/api/v1/workspaces/" + f.ws() + "/github/manual-registration"
++}
++
++func TestManualRegistrationWithoutOAuthClient(t *testing.T) {
++	each(t, func(t *testing.T, f *fixture) {
++		resp := f.send(http.MethodPost, f.manualRegistrationPath(), f.cookie, obj{
++			"app_id":         123456,
++			"slug":           " orbit-manual ",
++			"private_key":    "  " + testRSAPEM + "\n",
++			"webhook_secret": "  manual-hook-secret  ",
++		})
++		if resp.status != http.StatusOK {
++			t.Fatalf("manual registration = %d: %s", resp.status, resp.raw)
++		}
++		if resp.raw != "" {
++			t.Fatalf("expected empty 200 body, got %q", resp.raw)
++		}
++
++		// Workspace settings show the registered app and needs_recreate=true without OAuth client.
++		settings := f.get("/api/v1/workspaces/" + f.ws() + "/github")
++		if settings.status != http.StatusOK {
++			t.Fatalf("workspace settings = %d: %s", settings.status, settings.raw)
++		}
++		if at(settings.body, "app_slug") != "orbit-manual" ||
++			at(settings.body, "install_url") != "https://github.com/apps/orbit-manual/installations/new" ||
++			at(settings.body, "needs_recreate") != true {
++			t.Fatalf("unexpected settings: %s", settings.raw)
++		}
++
++		// Persisted secrets are encrypted at rest; OAuth client columns remain NULL.
++		var (
++			appID                     int64
++			slug                      string
++			privateKeyEnc, webhookEnc []byte
++			clientID, callbackOrigin  *string
++			clientSecretEnc           []byte
++		)
++		if err := f.db.Pool().QueryRow(
++			"SELECT app_id, slug, private_key_encrypted, webhook_secret_encrypted, client_id, client_secret_encrypted, callback_origin "+
++				"FROM github_apps WHERE workspace_id = $1", f.ws(),
++		).Scan(&appID, &slug, &privateKeyEnc, &webhookEnc, &clientID, &clientSecretEnc, &callbackOrigin); err != nil {
++			t.Fatal(err)
++		}
++		if appID != 123456 || slug != "orbit-manual" {
++			t.Fatalf("stored app = (%d, %q)", appID, slug)
++		}
++		if strings.Contains(string(privateKeyEnc), "BEGIN RSA PRIVATE KEY") || decrypt(t, privateKeyEnc) != testRSAPEM {
++			t.Fatal("private key not properly encrypted/decrypted")
++		}
++		if strings.Contains(string(webhookEnc), "manual-hook-secret") || decrypt(t, webhookEnc) != "manual-hook-secret" {
++			t.Fatal("webhook secret not properly encrypted/decrypted")
++		}
++		if clientID != nil || clientSecretEnc != nil || callbackOrigin != nil {
++			t.Fatalf("expected NULL OAuth client columns, got (%v, %v, %v)", clientID, clientSecretEnc, callbackOrigin)
++		}
++
++		// Audit event recorded.
++		if n := f.count("SELECT COUNT(*) FROM audit_events WHERE workspace_id = $1 AND action = 'github.app.registered_manually'", f.ws()); n != 1 {
++			t.Fatalf("audit count = %d, want 1", n)
++		}
++
++		// Can still upgrade later via PUT .../github/client.
++		upgrade := f.send(http.MethodPut, "/api/v1/workspaces/"+f.ws()+"/github/client", f.cookie, obj{
++			"client_id":     "Iv1.upgraded",
++			"client_secret": "upgraded-secret",
++		})
++		if upgrade.status != http.StatusNoContent {
++			t.Fatalf("upgrade = %d: %s", upgrade.status, upgrade.raw)
++		}
++		settings = f.get("/api/v1/workspaces/" + f.ws() + "/github")
++		if at(settings.body, "needs_recreate") != false {
++			t.Fatalf("expected needs_recreate=false after upgrade: %s", settings.raw)
++		}
++	})
++}
++
++func TestManualRegistrationWithOAuthClient(t *testing.T) {
++	each(t, func(t *testing.T, f *fixture) {
++		resp := f.send(http.MethodPost, f.manualRegistrationPath(), f.cookie, obj{
++			"app_id":         77,
++			"slug":           "orbit-oauth",
++			"private_key":    testPKCS8PEM,
++			"webhook_secret": "oauth-hook-secret",
++			"client_id":      " Iv23li.manual ",
++			"client_secret":  " manual-oauth-secret ",
++		})
++		if resp.status != http.StatusOK {
++			t.Fatalf("manual registration with oauth = %d: %s", resp.status, resp.raw)
++		}
++
++		settings := f.get("/api/v1/workspaces/" + f.ws() + "/github")
++		if settings.status != http.StatusOK || at(settings.body, "needs_recreate") != false {
++			t.Fatalf("expected needs_recreate=false: %d %s", settings.status, settings.raw)
++		}
++
++		// Member OAuth flow is immediately available without PUT .../github/client.
++		me := f.get(f.me())
++		if me.status != http.StatusOK || at(me.body, "status") != "disconnected" {
++			t.Fatalf("github/me = %d: %s", me.status, me.raw)
++		}
++		start := f.send(http.MethodPost, f.me(), f.cookie, obj{"client": "web"})
++		if start.status != http.StatusOK {
++			t.Fatalf("start connect = %d: %s", start.status, start.raw)
++		}
++		authorizeURL := str(at(start.body, "authorize_url"))
++		if queryParam(authorizeURL, "client_id") != "Iv23li.manual" ||
++			queryParam(authorizeURL, "redirect_uri") != origin+"/api/v1/integrations/github/user/callback" {
++			t.Fatalf("authorize_url = %q", authorizeURL)
++		}
++
++		var clientID, callbackOrigin string
++		var clientSecretEnc []byte
++		if err := f.db.Pool().QueryRow(
++			"SELECT client_id, client_secret_encrypted, callback_origin FROM github_apps WHERE workspace_id = $1",
++			f.ws(),
++		).Scan(&clientID, &clientSecretEnc, &callbackOrigin); err != nil {
++			t.Fatal(err)
++		}
++		if clientID != "Iv23li.manual" || strings.Contains(string(clientSecretEnc), "manual-oauth-secret") ||
++			decrypt(t, clientSecretEnc) != "manual-oauth-secret" || callbackOrigin != origin {
++			t.Fatalf("stored oauth = (%q, %q)", clientID, callbackOrigin)
++		}
++
++		// Webhook signed with the registered secret is accepted.
++		install := obj{
++			"action":       "created",
++			"installation": obj{"id": 1234, "app_id": 77, "account": obj{"login": "acme"}},
++			"repositories": []any{obj{"full_name": "acme/repo"}},
++		}
++		hookResp := serve(t, f.router, webhookRequestWith("oauth-hook-secret", "installation", "", install, true))
++		if hookResp.status != http.StatusOK {
++			t.Fatalf("webhook = %d: %s", hookResp.status, hookResp.raw)
++		}
++	})
++}
++
++func TestManualRegistrationGeneratesWebhookSecret(t *testing.T) {
++	each(t, func(t *testing.T, f *fixture) {
++		// Explicit empty webhook_secret with generate_webhook_secret=true and OpenSSH PEM.
++		resp := f.send(http.MethodPost, f.manualRegistrationPath(), f.cookie, obj{
++			"app_id":                  77,
++			"slug":                    "orbit-autogen",
++			"private_key":             testOpenSSHPEM,
++			"webhook_secret":          "   ",
++			"generate_webhook_secret": true,
++		})
++		if resp.status != http.StatusOK {
++			t.Fatalf("autogen empty webhook_secret = %d: %s", resp.status, resp.raw)
++		}
++		var firstEnc []byte
++		f.scalar(&firstEnc, "SELECT webhook_secret_encrypted FROM github_apps WHERE workspace_id = $1", f.ws())
++		firstSecret := decrypt(t, firstEnc)
++		if len(firstSecret) < 32 {
++			t.Fatalf("expected generated opaque webhook secret, got len %d", len(firstSecret))
++		}
++
++		// Webhook signed with generated secret succeeds.
++		install := obj{
++			"action":       "created",
++			"installation": obj{"id": 1234, "app_id": 77, "account": obj{"login": "acme"}},
++			"repositories": []any{obj{"full_name": "acme/repo"}},
++		}
++		if hookResp := serve(t, f.router, webhookRequestWith(firstSecret, "installation", "", install, true)); hookResp.status != http.StatusOK {
++			t.Fatalf("webhook with generated secret = %d: %s", hookResp.status, hookResp.raw)
++		}
++
++		// Omitted webhook_secret with generate_webhook_secret=true also generates a distinct secret.
++		f.exec("DELETE FROM github_apps WHERE workspace_id = $1", f.ws())
++		resp = f.send(http.MethodPost, f.manualRegistrationPath(), f.cookie, obj{
++			"app_id":                  78,
++			"slug":                    "orbit-autogen-omitted",
++			"private_key":             testRSAPEM,
++			"generate_webhook_secret": true,
++		})
++		if resp.status != http.StatusOK {
++			t.Fatalf("autogen omitted webhook_secret = %d: %s", resp.status, resp.raw)
++		}
++		var secondEnc []byte
++		f.scalar(&secondEnc, "SELECT webhook_secret_encrypted FROM github_apps WHERE workspace_id = $1", f.ws())
++		secondSecret := decrypt(t, secondEnc)
++		if len(secondSecret) < 32 || secondSecret == firstSecret {
++			t.Fatalf("expected distinct generated secret, got len=%d same=%v", len(secondSecret), secondSecret == firstSecret)
++		}
++	})
++}
++
++func TestManualRegistrationValidation(t *testing.T) {
++	each(t, func(t *testing.T, f *fixture) {
++		valid := func() obj {
++			return obj{
++				"app_id":         123456,
++				"slug":           "orbit-app",
++				"private_key":    testRSAPEM,
++				"webhook_secret": "hook-secret",
++			}
++		}
++		with := func(overrides obj, deletes ...string) obj {
++			m := valid()
++			for k, v := range overrides {
++				m[k] = v
++			}
++			for _, k := range deletes {
++				delete(m, k)
++			}
++			return m
++		}
++
++		cases := []struct {
++			name   string
++			body   obj
++			status int
++			code   string
++		}{
++			{"unknown field", with(obj{"extra": true}), http.StatusBadRequest, "invalid_request"},
++			{"zero app_id", with(obj{"app_id": 0}), http.StatusUnprocessableEntity, "invalid_github_app_id"},
++			{"negative app_id", with(obj{"app_id": -5}), http.StatusUnprocessableEntity, "invalid_github_app_id"},
++			{"empty slug", with(obj{"slug": "   "}), http.StatusUnprocessableEntity, "invalid_github_slug"},
++			{"slug too long", with(obj{"slug": strings.Repeat("a", 101)}), http.StatusUnprocessableEntity, "invalid_github_slug"},
++			{"slug underscore", with(obj{"slug": "orbit_app"}), http.StatusUnprocessableEntity, "invalid_github_slug"},
++			{"slug slash", with(obj{"slug": "orbit/app"}), http.StatusUnprocessableEntity, "invalid_github_slug"},
++			{"empty private key", with(obj{"private_key": "   "}), http.StatusUnprocessableEntity, "invalid_github_private_key"},
++			{"non-pem private key", with(obj{"private_key": "not-a-pem"}), http.StatusUnprocessableEntity, "invalid_github_private_key"},
++			{"public key pem", with(obj{"private_key": "-----BEGIN PUBLIC KEY-----\nabc\n-----END PUBLIC KEY-----"}), http.StatusUnprocessableEntity, "invalid_github_private_key"},
++			{"empty webhook secret without generate", with(obj{"webhook_secret": "  "}), http.StatusUnprocessableEntity, "invalid_github_webhook_secret"},
++			{"omitted webhook secret without generate", with(nil, "webhook_secret"), http.StatusUnprocessableEntity, "invalid_github_webhook_secret"},
++			{"client_id without client_secret", with(obj{"client_id": "Iv1.abc"}), http.StatusUnprocessableEntity, "invalid_github_client"},
++			{"client_secret without client_id", with(obj{"client_secret": "s3cret"}), http.StatusUnprocessableEntity, "invalid_github_client"},
++			{"client_id with nil client_secret", with(obj{"client_id": "Iv1.abc", "client_secret": nil}), http.StatusUnprocessableEntity, "invalid_github_client"},
++			{"blank client_id", with(obj{"client_id": "   ", "client_secret": "s3cret"}), http.StatusUnprocessableEntity, "invalid_github_client"},
++			{"blank client_secret", with(obj{"client_id": "Iv1.abc", "client_secret": "   "}), http.StatusUnprocessableEntity, "invalid_github_client"},
++			{"both blank client fields", with(obj{"client_id": "", "client_secret": ""}), http.StatusUnprocessableEntity, "invalid_github_client"},
++			{"invalid client_id chars", with(obj{"client_id": "Iv1 abc", "client_secret": "s3cret"}), http.StatusUnprocessableEntity, "invalid_github_client"},
++			{"client_id too long", with(obj{"client_id": strings.Repeat("a", 101), "client_secret": "s3cret"}), http.StatusUnprocessableEntity, "invalid_github_client"},
++			{"client_secret too long", with(obj{"client_id": "Iv1.abc", "client_secret": strings.Repeat("a", 201)}), http.StatusUnprocessableEntity, "invalid_github_client"},
++		}
++
++		for _, tc := range cases {
++			resp := f.send(http.MethodPost, f.manualRegistrationPath(), f.cookie, tc.body)
++			if resp.status != tc.status || at(resp.body, "code") != tc.code {
++				t.Errorf("%s: got (%d, %v), want (%d, %q) body=%s",
++					tc.name, resp.status, at(resp.body, "code"), tc.status, tc.code, resp.raw)
++			}
++		}
++
++		if n := f.count("SELECT COUNT(*) FROM github_apps WHERE workspace_id = $1", f.ws()); n != 0 {
++			t.Fatalf("expected 0 apps persisted after validation failures, got %d", n)
++		}
++	})
++}
++
++func TestManualRegistrationAuthPermissionsAndConflict(t *testing.T) {
++	each(t, func(t *testing.T, f *fixture) {
++		body := obj{
++			"app_id":         4242,
++			"slug":           "orbit-auth",
++			"private_key":    testRSAPEM,
++			"webhook_secret": "auth-hook-secret",
++		}
++
++		// Missing app key -> 503 app_key_missing.
++		noKeyRouter, _ := newRouter(f.db, nil, github.Local(f.github.base), origin, false)
++		if resp := f.sendTo(noKeyRouter, http.MethodPost, f.manualRegistrationPath(), f.cookie, body); resp.status != http.StatusServiceUnavailable || at(resp.body, "code") != "app_key_missing" {
++			t.Fatalf("missing key = %d %s", resp.status, resp.raw)
++		}
++
++		// Unauthenticated -> 401 authentication_required.
++		if resp := f.send(http.MethodPost, f.manualRegistrationPath(), "", body); resp.status != http.StatusUnauthorized || at(resp.body, "code") != "authentication_required" {
++			t.Fatalf("unauthenticated = %d %s", resp.status, resp.raw)
++		}
++
++		// Non-member -> 404 github_workspace_not_found.
++		if resp := f.send(http.MethodPost, f.manualRegistrationPath(), f.outsider(), body); resp.status != http.StatusNotFound || at(resp.body, "code") != "github_workspace_not_found" {
++			t.Fatalf("outsider = %d %s", resp.status, resp.raw)
++		}
++
++		// Regular workspace member -> 403 github_manager_required.
++		_, memberCookie := f.addMember("member@example.com")
++		if resp := f.send(http.MethodPost, f.manualRegistrationPath(), memberCookie, body); resp.status != http.StatusForbidden || at(resp.body, "code") != "github_manager_required" {
++			t.Fatalf("member = %d %s", resp.status, resp.raw)
++		}
++
++		// Workspace admin -> 200 OK.
++		admin := testdb.User(t, f.db, "admin@example.com")
++		testdb.Member(t, f.db, f.workspace, admin, "admin")
++		adminCookie := cookieFor(testdb.Session(t, f.db, admin))
++		if resp := f.send(http.MethodPost, f.manualRegistrationPath(), adminCookie, body); resp.status != http.StatusOK {
++			t.Fatalf("admin = %d %s", resp.status, resp.raw)
++		}
++
++		// Duplicate registration on same workspace -> 409 github_app_exists.
++		duplicate := obj{
++			"app_id":         9999,
++			"slug":           "orbit-second",
++			"private_key":    testRSAPEM,
++			"webhook_secret": "other-secret",
++		}
++		if resp := f.send(http.MethodPost, f.manualRegistrationPath(), f.cookie, duplicate); resp.status != http.StatusConflict || at(resp.body, "code") != "github_app_exists" {
++			t.Fatalf("duplicate = %d %s", resp.status, resp.raw)
++		}
++		if appID := f.count("SELECT app_id FROM github_apps WHERE workspace_id = $1", f.ws()); appID != 4242 {
++			t.Fatalf("existing app overwritten: app_id=%d", appID)
++		}
++	})
++}
++
++func TestManualRegistrationOfAnAppIDHeldElsewhere(t *testing.T) {
++	each(t, func(t *testing.T, f *fixture) {
++		body := func(appID int) obj {
++			return obj{"app_id": appID, "slug": "orbit-shared", "private_key": testRSAPEM, "webhook_secret": "hook-secret"}
++		}
++		if resp := f.send(http.MethodPost, f.manualRegistrationPath(), f.cookie, body(4242)); resp.status != http.StatusOK {
++			t.Fatalf("first registration = %d %s", resp.status, resp.raw)
++		}
++
++		owner := testdb.User(t, f.db, "other-owner@example.com")
++		other := testdb.Workspace(t, f.db, owner, "Other")
++		cookie := cookieFor(testdb.Session(t, f.db, owner))
++		path := "/api/v1/workspaces/" + other.String() + "/github/manual-registration"
++
++		// A workspace without an App is not told that it has one, nor which workspace holds the ID.
++		resp := f.send(http.MethodPost, path, cookie, body(4242))
++		if resp.status != http.StatusConflict || at(resp.body, "code") != "github_app_id_in_use" {
++			t.Fatalf("app ID held elsewhere = %d %s", resp.status, resp.raw)
++		}
++		if strings.Contains(resp.raw, f.ws()) || strings.Contains(resp.raw, "orbit-shared") {
++			t.Fatalf("response names the holder: %s", resp.raw)
++		}
++		if n := f.count("SELECT COUNT(*) FROM github_apps WHERE workspace_id = $1", other.String()); n != 0 {
++			t.Fatalf("apps of the refused workspace = %d", n)
++		}
++
++		// A workspace with its own App keeps github_app_exists, even for an ID held elsewhere.
++		if resp := f.send(http.MethodPost, path, cookie, body(5151)); resp.status != http.StatusOK {
++			t.Fatalf("own registration = %d %s", resp.status, resp.raw)
++		}
++		for _, appID := range []int{4242, 5151, 6161} {
++			resp := f.send(http.MethodPost, path, cookie, body(appID))
++			if resp.status != http.StatusConflict || at(resp.body, "code") != "github_app_exists" {
++				t.Errorf("app ID %d with an App already = %d %s", appID, resp.status, resp.raw)
++			}
++		}
++	})
++}
++
++func TestManualRegistrationEnterpriseHostAndBindingMismatch(t *testing.T) {
++	each(t, func(t *testing.T, f *fixture) {
++		host, err := githubhost.Parse("https://github.enterprise.test")
++		if err != nil {
++			t.Fatal(err)
++		}
++		f.exec("UPDATE torbit_github_host_binding SET origin = $1 WHERE singleton = 1", host.WebOrigin())
++
++		router := httpx.NewRouter()
++		service := github.NewService(f.db, &key, github.NewClient(github.EndpointsForHost(host)), origin)
++		integrations.Register(router, integrations.Options{
++			Auth:       session.NewAuthenticator(f.db, session.SecureCookies()),
++			Tasks:      tasks.NewStore(f.db).WithGitHubHost(host),
++			Tokens:     apitokens.NewStore(f.db),
++			Github:     service,
++			GitHubHost: host,
++		})
++
++		body := obj{
++			"app_id":         5050,
++			"slug":           "ghes-manual",
++			"private_key":    testRSAPEM,
++			"webhook_secret": "ghes-secret",
++			"client_id":      "Iv1.ghes",
++			"client_secret":  "ghes-client-secret",
++		}
++		resp := f.sendTo(router, http.MethodPost, f.manualRegistrationPath(), f.cookie, body)
++		if resp.status != http.StatusOK {
++			t.Fatalf("ghes manual registration = %d %s", resp.status, resp.raw)
++		}
++
++		// Workspace settings derive install_url from the configured GHES host.
++		settings := f.sendTo(router, http.MethodGet, "/api/v1/workspaces/"+f.ws()+"/github", f.cookie, nil)
++		wantInstallURL := "https://github.enterprise.test/apps/ghes-manual/installations/new"
++		if settings.status != http.StatusOK || at(settings.body, "install_url") != wantInstallURL || at(settings.body, "needs_recreate") != false {
++			t.Fatalf("ghes settings = %d %s", settings.status, settings.raw)
++		}
++
++		// OAuth authorize URL also targets GHES host immediately.
++		start := f.sendTo(router, http.MethodPost, f.me(), f.cookie, obj{"client": "web"})
++		if start.status != http.StatusOK || !strings.HasPrefix(str(at(start.body, "authorize_url")), "https://github.enterprise.test/login/oauth/authorize?") {
++			t.Fatalf("ghes authorize = %d %s", start.status, start.raw)
++		}
++
++		// Flipping host binding -> 503 github_host_mismatch.
++		f.exec("DELETE FROM github_apps WHERE workspace_id = $1", f.ws())
++		f.exec("UPDATE torbit_github_host_binding SET origin = 'https://github.com' WHERE singleton = 1")
++		mismatch := f.sendTo(router, http.MethodPost, f.manualRegistrationPath(), f.cookie, body)
++		if mismatch.status != http.StatusServiceUnavailable || at(mismatch.body, "code") != "github_host_mismatch" {
++			t.Fatalf("host mismatch = %d %s", mismatch.status, mismatch.raw)
++		}
++		if n := f.count("SELECT COUNT(*) FROM github_apps WHERE workspace_id = $1", f.ws()); n != 0 {
++			t.Fatalf("expected 0 apps after host mismatch, got %d", n)
++		}
++	})
++}
+diff --git a/server/internal/integrations/manual_registration.go b/server/internal/integrations/manual_registration.go
+new file mode 100644
+index 0000000..a3211fc
+--- /dev/null
++++ b/server/internal/integrations/manual_registration.go
+@@ -0,0 +1,174 @@
++package integrations
++
++import (
++	"net/http"
++	"strings"
++
++	"github.com/coollabsio/orbit/server/internal/httpx"
++	"github.com/coollabsio/orbit/server/internal/identity"
++	"github.com/coollabsio/orbit/server/internal/platform/db"
++	"github.com/coollabsio/orbit/server/internal/platform/secretbox"
++	"github.com/coollabsio/orbit/server/internal/platform/timestamp"
++)
++
++type manualRegistrationBody struct {
++	AppID                 int64   `json:"app_id"`
++	Slug                  string  `json:"slug"`
++	PrivateKey            string  `json:"private_key"`
++	WebhookSecret         *string `json:"webhook_secret"`
++	GenerateWebhookSecret bool    `json:"generate_webhook_secret" default:""`
++	ClientID              *string `json:"client_id"`
++	ClientSecret          *string `json:"client_secret"`
++}
++
++func (h *routes) registerGithubAppManually(c *httpx.Ctx) error {
++	var body manualRegistrationBody
++	if err := decode(c, &body); err != nil {
++		return err
++	}
++	key, err := h.appKey()
++	if err != nil {
++		return err
++	}
++	workspace := c.Path("workspace_id")
++	_, _, canManage, err := h.workspaceAccess(c, workspace)
++	if err != nil {
++		return err
++	}
++	if err := requireManager(canManage); err != nil {
++		return err
++	}
++	if err := h.checkGithubBinding(c); err != nil {
++		return err
++	}
++
++	if body.AppID <= 0 {
++		return problem(http.StatusUnprocessableEntity, "invalid_github_app_id", "Invalid GitHub App ID",
++			"GitHub App ID must be a positive number.")
++	}
++
++	slug := strings.TrimSpace(body.Slug)
++	if slug == "" || len(slug) > 100 || !validOrganization(slug) {
++		return problem(http.StatusUnprocessableEntity, "invalid_github_slug", "Invalid GitHub App slug",
++			"Slug must be 1-100 alphanumeric characters or hyphens.")
++	}
++
++	privateKey := strings.TrimSpace(body.PrivateKey)
++	if privateKey == "" ||
++		(!strings.Contains(privateKey, "-----BEGIN RSA PRIVATE KEY-----") &&
++			!strings.Contains(privateKey, "-----BEGIN PRIVATE KEY-----") &&
++			!strings.Contains(privateKey, "-----BEGIN OPENSSH PRIVATE KEY-----")) {
++		return problem(http.StatusUnprocessableEntity, "invalid_github_private_key", "Invalid private key",
++			"Private key must be in PEM format (RSA, PKCS#8, or OpenSSH).")
++	}
++
++	webhookSecret := ""
++	if body.WebhookSecret != nil {
++		webhookSecret = strings.TrimSpace(*body.WebhookSecret)
++	}
++	if webhookSecret == "" && !body.GenerateWebhookSecret {
++		return problem(http.StatusUnprocessableEntity, "invalid_github_webhook_secret", "Invalid webhook secret",
++			"Webhook secret cannot be empty. Set generate_webhook_secret to true to auto-generate one.")
++	}
++
++	var (
++		clientID              *string
++		encryptedClientSecret []byte
++		callbackOrigin        *string
++	)
++	if body.ClientID != nil || body.ClientSecret != nil {
++		if body.ClientID == nil || body.ClientSecret == nil {
++			return problem(http.StatusUnprocessableEntity, "invalid_github_client", "Invalid OAuth client",
++				"Provide both a valid Client ID and client secret from the app's settings on GitHub.")
++		}
++		trimmedID := strings.TrimSpace(*body.ClientID)
++		trimmedSecret := strings.TrimSpace(*body.ClientSecret)
++		if !validGithubClientToken(trimmedID, 100) || !validGithubClientToken(trimmedSecret, 200) {
++			return problem(http.StatusUnprocessableEntity, "invalid_github_client", "Invalid OAuth client",
++				"Provide both a valid Client ID and client secret from the app's settings on GitHub.")
++		}
++		if encryptedClientSecret, err = secretbox.EncryptSecret(key, trimmedSecret); err != nil {
++			return internal(err)
++		}
++		clientID = &trimmedID
++		callbackOrigin = h.manualCallbackOrigin(c)
++	}
++
++	if webhookSecret == "" {
++		webhookSecret = identity.GenerateOpaqueToken()
++	}
++
++	encryptedPrivateKey, err := secretbox.EncryptSecret(key, privateKey)
++	if err != nil {
++		return internal(err)
++	}
++	encryptedWebhookSecret, err := secretbox.EncryptSecret(key, webhookSecret)
++	if err != nil {
++		return internal(err)
++	}
++
++	tx, err := h.db.ImmediateTransaction(c.Context())
++	if err != nil {
++		return internal(err)
++	}
++	defer tx.Rollback()
++	if err := h.checkGithubBindingTx(c, tx); err != nil {
++		return err
++	}
++	// The write lock keeps this answer true until the insert, so a unique violation there is about app_id.
++	var registered int
++	if err := tx.QueryRowContext(c.Context(), "SELECT COUNT(*) FROM github_apps WHERE workspace_id = $1",
++		workspace).Scan(&registered); err != nil {
++		return internal(err)
++	}
++	if registered > 0 {
++		return problem(http.StatusConflict, "github_app_exists", "GitHub App exists",
++			"This workspace already has a GitHub App. Delete it first if you want to register a different one.")
++	}
++	_, err = tx.ExecContext(c.Context(),
++		"INSERT INTO github_apps (workspace_id, app_id, slug, private_key_encrypted, webhook_secret_encrypted, "+
++			"created_at, client_id, client_secret_encrypted, callback_origin) "+
++			"VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)",
++		workspace, body.AppID, slug, encryptedPrivateKey, encryptedWebhookSecret, timestamp.Now().Int64(),
++		clientID, nullable(encryptedClientSecret), callbackOrigin,
++	)
++	if db.IsUniqueViolation(err) {
++		return problem(http.StatusConflict, "github_app_id_in_use", "GitHub App ID in use",
++			"This GitHub App ID is already registered on this Orbit instance. Register a different GitHub App.")
++	}
++	if err != nil {
++		return internal(err)
++	}
++	if err := recordGithubChange(c, tx, workspace, "github.app.registered_manually"); err != nil {
++		return err
++	}
++	if err := tx.Commit(); err != nil {
++		return internal(err)
++	}
++	c.Log().Info("GitHub App registered manually", "workspace_id", workspace, "app_id", body.AppID, "slug", slug)
++	return c.Status(http.StatusOK)
++}
++
++func (h *routes) manualCallbackOrigin(c *httpx.Ctx) *string {
++	if origin, err := h.registrationOrigin(c); err == nil {
++		return &origin
++	}
++	if len(h.Github.PublicOrigin) <= maxURLChars {
++		if origin, ok := httpsOrigin(h.Github.PublicOrigin); ok {
++			return &origin
++		}
++	}
++	return nil
++}
++
++func validGithubClientToken(value string, max int) bool {
++	if value == "" || len(value) > max {
++		return false
++	}
++	for i := 0; i < len(value); i++ {
++		if c := value[i]; !(isAlnum(c) || c == '.' || c == '_' || c == '-') {
++			return false
++		}
++	}
++	return true
++}
+diff --git a/server/internal/integrations/routes.go b/server/internal/integrations/routes.go
+index 51c8e3e..1baecb5 100644
+--- a/server/internal/integrations/routes.go
++++ b/server/internal/integrations/routes.go
+@@ -68,6 +68,7 @@ func Register(r *httpx.Router, o Options) {
+ 	r.Handle("DELETE /api/v1/workspaces/{workspace_id}/projects/{project_id}/github", h.deleteGithubProjectConnection)
+ 	r.Handle("GET /api/v1/workspaces/{workspace_id}/github", h.githubWorkspaceSettings)
+ 	r.Handle("POST /api/v1/workspaces/{workspace_id}/github/manifest", h.startGithubManifest)
++	r.HandleUndocumented("POST /api/v1/workspaces/{workspace_id}/github/manual-registration", h.registerGithubAppManually)
+ 	r.Handle("PUT /api/v1/workspaces/{workspace_id}/github/client", h.saveGithubAppClient)
+ 	r.Handle("GET /api/v1/workspaces/{workspace_id}/github/me", h.githubConnection)
+ 	r.Handle("POST /api/v1/workspaces/{workspace_id}/github/me", h.startGithubConnection)
+-- 
+2.54.0 (Apple Git-157)
+

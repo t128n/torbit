@@ -1,37 +1,53 @@
 # Patch inventory
 
-Base: **Orbit v0.5.0**, commit `596f7b665caa2175e11b08b385e0e64ac24a4edf`.
+Base: **Orbit v0.6.0**, commit `0b1a26ec9ecc886559c16ead2668a55da0c6dfa9`. The server is Go.
+
+The series is linear: each patch is built on top of all earlier ones, and
+[`series`](series) lists every patch in apply order.
 
 | Patch | Upstream | Contents |
 |---|---|---|
-| `0001-feat-windows-native-service.patch` | #81 | Native SCM service, `--name`/`--env-file`, `ORBIT_LOG_FILE`, Windows backup rename fixes |
-| `0002-feat-github-enterprise-host.patch` | #82 | Configurable GHES/GHEC host, derived endpoints, host binding |
-| `0003-feat-outbound-proxy-support.patch` | local | Reqwest system-proxy support for outbound requests |
-| `0004-feat-manual-github-app-registration.patch` | local | Manual GitHub App registration API for GHES without manifest flow |
-| `0005-feat-bridge-device-enrollment.patch` | local | Torbit bridge device registry, enrollment API and `.invalid` mailbox |
-| `0006-feat-bridge-signed-delivery.patch` | local | Signed bridge delivery endpoint |
-| `0007-feat-web-fork-notice.patch` | local | Dismissible "unofficial fork of Orbit" toast shown when the web app opens |
-| `0008-fix-mail-html-frame-coop.patch` | local | Sandboxed mail view document gets `COOP: unsafe-none` and base CSP allows `frame-src 'self'` so the reading pane iframe renders |
-| `0009-chore-web-pele-diagrams.patch` | local | Mermaid diagrams drawn by Pele (pele.run) instead of Mermaid.js |
+| `0001-feat-windows-native-service.patch` | #81 | Windows portability, native SCM service, env file, `ORBIT_LOG_FILE`, Windows DNS server discovery |
+| `0002-feat-github-enterprise-host.patch` | #82 | Configurable GHES/GHEC host, derived endpoints, host binding, outbound proxy regression test |
+| `0003-feat-manual-github-app-registration.patch` | local | Manual GitHub App registration API, with optional OAuth client credentials |
+| `0004-feat-bridge-device-enrollment.patch` | local | Bridge device registry, enrollment API, `.bridge.invalid` mailbox |
+| `0005-feat-bridge-signed-delivery.patch` | local | Signed bridge delivery endpoint |
+| `0006-feat-web-fork-notice.patch` | local | Dismissible "unofficial fork of Orbit" toast shown when the web app opens |
+| `0007-fix-mail-html-frame-coop.patch` | local | Sandboxed mail view document gets `COOP: unsafe-none` so the reading pane iframe renders |
+| `0008-chore-web-pele-diagrams.patch` | local | Mermaid diagrams drawn by Pele (pele.run) instead of Mermaid.js |
 
-Polling is not included.
+Not included: the outbound proxy patch of the `v0.5.x` series (Go's default
+transport already reads `HTTPS_PROXY`, `HTTP_PROXY` and `NO_PROXY`; 0002 tests
+this), the chat GIF picker, and polling.
+
+Torbit-only endpoints are registered as undocumented routes. No patch changes
+Orbit's OpenAPI file, adds a migration, or breaks the downward package-layer
+rule; `TestRoutesMatchOpenAPI` and `TestPackagesImportOnlyDownward` check the
+first and last.
 
 ## 0001 details
 
-Code:
+Code, under `server/`:
 
-- `apps/server/src/windows_service.rs` — SCM dispatcher, `service install` /
-  `uninstall`, control handler wired to the existing shutdown token.
-- `apps/server/src/cli.rs` — `orbit service install|uninstall --name`,
-  `--env-file`.
-- `apps/server/src/main.rs` — early dispatch and env-file loading.
-- `crates/platform/src/observability.rs` — `ORBIT_LOG_FILE` (append, falls back
-  to stdout).
-- `crates/platform/src/config.rs` — `ORBIT_LOG_FILE` and `ORBIT_ENV_FILE`.
-- `crates/platform/src/backup.rs` — Windows restore fixes: `FILE_SHARE_DELETE`
-  on the staged database handle, retry on `ERROR_SHARING_VIOLATION` from
-  antivirus scanning.
-- `apps/server/Cargo.toml`, `Cargo.lock` — `windows-service 0.8.1`, target-gated.
+- `cmd/orbit/service*.go` — `orbit service install|uninstall`, the
+  `__service-run` dispatcher, and SCM `Stop`/`Shutdown` wired to graceful
+  shutdown.
+- `cmd/orbit/main.go`, `cmd/orbit/clap.go` — `--env-file` and `ORBIT_ENV_FILE`
+  for every command. Values from the file replace process variables and are
+  exported to the process, so `RUST_LOG` and the proxy variables work too.
+- `cmd/orbit/exec_*.go` — `orbit db` runs a child process on Windows.
+- `cmd/orbit/devdata.go` — the development reset checks rooted paths without a
+  drive letter (`\data`) on the current drive.
+- `internal/platform/config/` — the env file parser; `ORBIT_LOG_FILE`.
+- `internal/platform/db/` — `LockFileEx` database lock, hard-link check, and
+  `file:///C:/...` SQLite URIs.
+- `internal/platform/backup/` — `LockFileEx`, `FILE_SHARE_DELETE` on staged
+  files, retry on sharing violations.
+- `internal/platform/observability/` — `ORBIT_LOG_FILE` (append, falls back to
+  stdout).
+- `internal/platform/sysdns/` — DNS servers from `/etc/resolv.conf` or the
+  active Windows adapters, used by `internal/mail` and `internal/maildns`.
+- `tools/diffharness/` — build constraints so the module compiles for Windows.
 
 The env file is recorded in the service launch arguments, so a reboot does not
 depend on machine-wide `ORBIT_*` variables:
@@ -42,20 +58,16 @@ orbit.exe __service-run --name Orbit --env-file C:\ProgramData\Torbit\config\tor
 
 ## 0002 details
 
-Code:
+Code, under `server/internal/`:
 
-- `crates/platform/src/github.rs` — `GitHubHost`, host validation and derived
-  endpoints.
-- `crates/platform/src/config.rs` — `ORBIT_GITHUB_URL`.
-- `apps/server/src/sign_in_providers.rs`, `auth_routes/`, `repositories/` —
-  GitHub OAuth and 2FA use the configured host.
-- `apps/server/src/integration_routes.rs` — App manifest, installation and
-  webhook URLs use the configured host.
-- `apps/server/src/task_routes.rs`, `repositories/tasks.rs` — issue/pull URLs
-  use the configured host.
-- `crates/platform/src/http/security.rs` — CSP `form-action` includes the host.
-- `apps/server/src/github_binding.rs` — refuses to change hosts after GitHub
-  data exists.
+- `platform/githubhost/` — host validation and derived endpoints.
+- `platform/githubbinding/` — the immutable host binding.
+- `platform/config/` — `ORBIT_GITHUB_URL`.
+- `app/`, `identity/`, `integrations/`, `github/`, `tasks/`, `admin/`,
+  `tokenapi/` — sign-in, 2FA, App manifest, installation, API and issue/pull URLs
+  use the configured host; handlers answer `503 github_host_mismatch` when the
+  binding differs.
+- `httpx/security.go` — CSP `form-action` includes the host.
 
 The binding table is created by code, not by a migration:
 
@@ -72,146 +84,107 @@ avoids a collision if upstream ever adds its own binding table.
 Before the rebrand the table was `worbit_github_host_binding`. At startup, in one
 write transaction, an old table is renamed with `ALTER TABLE ... RENAME TO` when
 the new one does not exist (this keeps the row, so the host binding stays
-immutable); otherwise the new table is created if missing. The step is
-idempotent and safe on fresh installs. A worbit build cannot find the renamed
-table, see `docs/upgrade.md`.
+immutable). The step is idempotent and safe on fresh installs. A worbit build
+cannot find the renamed table.
+
+Proxy tests: `github/proxy_test.go` and `identity/proxy_test.go`.
 
 ## 0003 details
 
-- Enables Reqwest's `system-proxy` feature for the server and platform crates.
-- Documents the service-process proxy configuration required for GitHub's
-  outbound HTTPS requests.
-- Adds `apps/server/tests/system_proxy.rs`, which verifies the GitHub OAuth
-  client sends HTTPS requests through `HTTPS_PROXY`.
+`internal/integrations/manual_registration.go` adds an endpoint for situations
+where the manifest flow is not available:
+
+```text
+POST /api/v1/workspaces/{workspace_id}/github/manual-registration
+```
+
+Fields: `app_id`, `slug`, `private_key`, `webhook_secret`, optional
+`generate_webhook_secret`, and optional `client_id` with `client_secret` (both or
+neither). Unknown fields are rejected. See
+[Configure GitHub Enterprise](../docs/guides/github-enterprise.md#3-manual-github-app-import-when-manifest-flow-is-blocked).
 
 ## 0004 details
 
-Adds a manual GitHub App registration endpoint for situations where the manifest
-flow is not available:
+Device enrollment for the Torbit Outlook bridge. Off unless
+`ORBIT_MAIL_BRIDGE_REGISTRY_PATH` is set and mail is on for the instance;
+otherwise the routes answer 404.
 
-```
-POST /api/v1/workspaces/{workspace_id}/github/manual-registration
-{
-    "app_id": 123456,
-    "slug": "orbit-app",
-    "private_key": "-----BEGIN RSA PRIVATE KEY-----\n...",
-    "webhook_secret": "your-webhook-secret"
-}
-```
-
-Use cases:
-- GitHub Enterprise where manifest creation requires organization membership
-- Personal account apps that cannot use the manifest flow
-- Re-registering an existing app after credential rotation
-
-The app must already exist on GitHub with the correct configuration:
-- Permissions: `issues:read`, `pull_requests:read`
-- Events: `issues`, `pull_request`
-- Webhook URL: `{ORBIT_PUBLIC_ORIGIN}/api/v1/integrations/github/webhook`
-
-After registration, install the app at:
-`{GITHUB_HOST}/apps/{slug}/installations/new`
-
-## 0005 details
-
-Device enrollment for the Torbit Outlook bridge (spec #6, see `docs/bridge-spike.md` and
-`docs/bridge-signing.md`). Off unless `ORBIT_MAIL_BRIDGE_REGISTRY_PATH` is set and mail is
-on for the instance; then the routes answer 404.
-
-```
+```text
 POST   /api/v1/workspaces/{workspace_id}/mail/bridge/devices            {name, public_key}
 GET    /api/v1/workspaces/{workspace_id}/mail/bridge/devices
 DELETE /api/v1/workspaces/{workspace_id}/mail/bridge/devices/{device_id}
 ```
 
-- Session auth only. A member sees and revokes their own devices; a workspace owner or
-  admin can revoke any device of the workspace.
-- The registry is one JSON file, written atomically; a missing file means no devices. The
-  delivery endpoint (ticket #10) looks devices up with `mail_bridge::BridgeRegistry::lookup`.
-- Each workspace gets a verified domain `<workspace id without hyphens>.bridge.invalid` and each
-  enrolled member a personal mailbox on it (a member with a personal mailbox keeps it).
-- `DnsChecker::check_domain` skips `*.invalid` domains, so the daily check never suspends it.
-- Tests: `apps/server/tests/mail_bridge.rs`. The generated SDK in `packages/api` is not
-  regenerated by this patch.
+- A session cookie or a personal `orb_*` API token of the same workspace. Token
+  scopes are not checked. Service-account tokens get 403.
+- A member sees and revokes their own devices; a mail manager can revoke any
+  device of the workspace.
+- The registry (`internal/mailbridge/`) is one JSON file in the `v0.5.x` format,
+  written atomically; a missing file means no devices.
+- Each workspace gets a verified domain
+  `<workspace id without hyphens>.bridge.invalid` and each enrolled member a
+  personal mailbox on it (a member with a personal mailbox keeps it).
+- The mail DNS checker (`internal/maildns/checker.go`) skips `*.invalid`.
 
-## Generating a patch
+## 0005 details
 
-Use `git format-patch` from the authoring fork; do not edit the `.patch` file.
+`POST /api/v1/mail/inbound/bridge/{device_id}`, format `torbit-bridge-v1`
+([reference](../docs/reference/bridge-signing.md)). Verification is in
+`internal/mailbridge/delivery.go` and `internal/mailroutes/bridge.go`; accepted
+messages enter `internal/mailintake` with a `bridge` source and neutral
+authentication results. `internal/mailbridge/testdata/bridge-vectors.json` is a
+copy of [`tests/bridge-vectors.json`](../tests/bridge-vectors.json); keep the two
+identical.
 
-```bash
-git format-patch v0.3.0..release/cx-v0.3.0 \
-  --output-directory ../torbit/patches
-```
-
-Keep the subject, author, date, and body. Rename to
-`NNNN-type-slug.patch` and add the name to `series`.
-
-## Rebase notes
-
-`verify.ps1` checks the whole series cumulatively. When a patch fails:
-
-1. Reproduce on the authoring branch with `git am -3`.
-2. Resolve conflicts with `git rerere` enabled.
-3. Build and run the Windows tests.
-4. Re-export the patch and rerun `verify.ps1`.
-
-Do not add a custom migration for torbit-only schema. Create an unmanaged
-`torbit_*` table at startup instead. Upstream is already past `0099` on `main`;
-a custom migration makes the database unreadable by stock Orbit.
-
-## 0007 details
+## 0006 details
 
 `apps/web/src/app/ForkNotice.tsx` shows a toast when the web app opens: "torbit is
 Torben's unofficial fork of Orbit and is not affiliated with or supported by
 coollabsio." It links upstream Orbit and this repository. Dismissing it (button,
 close or swipe) stores `torbit:fork-notice-dismissed:v1` in `localStorage`; with
 blocked storage it shows every time. The logic is in `forkNoticeState.ts`, with
-unit tests. Orbit has no About or version page, so there is nothing else to
-change. The mobile app is not built by this repository, so it is not ported.
+unit tests. The mobile app is not built by this repository, so it is not ported.
+
+## 0007 details
+
+Orbit sets `Cross-Origin-Opener-Policy: same-origin` on every response. An iframe
+must not load such a response, so the web reading pane showed a broken document
+instead of `/api/v1/mail/content/{token}` (torbit issue #23). A handler that sets
+its own CSP (the sandboxed mail view document) now gets
+`Cross-Origin-Opener-Policy: unsafe-none` and no `X-Frame-Options`; every other
+response is unchanged. The `frame-src 'self'` half of the `v0.5.x` patch is part
+of Orbit `v0.6.0`. Code: `server/internal/httpx/security.go`. The fix is generic
+and belongs upstream.
 
 ## 0008 details
-
-`add_security_headers` set `Cross-Origin-Opener-Policy: same-origin` on every
-response. Per the HTML Living Standard, a nested browsing context (an iframe)
-must not load a `same-origin` response, so browsers aborted the navigation of
-`/api/v1/mail/content/{token}` and the web reading pane showed a broken
-document instead of the message body (torbit issue #23).
-
-Additionally, the base Content Security Policy defined `frame-src` without
-`'self'` (`frame-src blob: https://www.youtube-nocookie.com https://player.vimeo.com`),
-preventing browsers from framing the app's own `/api/v1/mail/content/{token}` endpoint
-(torbit issue #29).
-
-A handler that sets its own CSP (the sandboxed mail view document, the only
-one) now gets `Cross-Origin-Opener-Policy: unsafe-none` instead, like its
-framing rules; its sandbox CSP keeps the frame from reaching the app. Every
-other response still isolates its opener. The base CSP also includes `'self'`
-in `frame-src`. Tests:
-`crates/platform/src/http/security.rs`,
-`crates/platform/tests/http_security.rs` and the real document in
-`apps/server/tests/mail_content.rs`. The fix is generic and belongs upstream;
-the authoring branch is `fix/mail-html-frame-coop` on
-[`t128n/orbit`](https://github.com/t128n/orbit).
-
-## 0009 details
 
 Mermaid diagrams (code blocks in tasks, comments, chat and docs) are drawn by
 [Pele](https://pele.run) instead of Mermaid.js: same Mermaid syntax, a tenth of
 the bundle (230 kB against 1.6 MB gzip), no dependencies. Code:
 
 - `apps/web/src/components/common/MermaidDiagram.tsx` — `render()` draws the
-  SVG synchronously. Mermaid's `<style>` in the SVG lost to the production CSP
-  (`style-src 'self'`), which took a copy of the rules into a constructed style
-  sheet and a second drawing; Pele references `--pele-*` variables instead and
-  writes no `<style>`, so all of that is gone. Its style attributes are allowed
-  (`style-src-attr 'unsafe-inline'`).
-- `apps/web/src/index.css` — the `--pele-*` variables mapped to the app colours
-  on the root of every picture (class `pele`). The theme switches live, without
-  the second render per theme Mermaid needed; the series colours (pie slices,
-  git branches) keep Pele's defaults.
-- `apps/web/package.json`, `bun.lock` — `pele ^1.13.0` for `mermaid ^12.2.0`.
+  SVG synchronously. Pele references `--pele-*` variables and writes no
+  `<style>`; its style attributes are allowed (`style-src-attr
+  'unsafe-inline'`).
+- `apps/web/src/index.css` — the `--pele-*` variables mapped to the app colours.
+- `apps/web/package.json`, `bun.lock` — `pele` for `mermaid`.
 
-The `mermaid` code fence, the language detection (`packages/editor`) and the
-diagram types are unchanged; the drawing cache keeps a chat message that scrolls
-back into view at once.
+## Changing a patch
 
+Work on a linear stack of commits on the pinned tag, one commit per patch, and
+export with `git format-patch`; never edit a `.patch` file. See
+[Maintain the patch series](../docs/guides/patches.md).
+
+```bash
+git switch -c stack v0.6.0
+git am ../torbit/patches/0*.patch
+# edit, then: git commit --fixup <commit> && git rebase --autosquash v0.6.0
+git format-patch -1 --stdout <commit> > ../torbit/patches/NNNN-type-slug.patch
+```
+
+`verify.ps1` checks the listed series cumulatively. A patch that applies alone,
+or on a partial series, is not verified.
+
+Do not add a custom migration for torbit-only schema. Create an unmanaged
+`torbit_*` table at startup instead; a custom migration makes the database
+unreadable by stock Orbit.

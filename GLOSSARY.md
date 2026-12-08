@@ -11,7 +11,7 @@ Canonical terms for `torbit`. Use each term in this one sense and with this exac
 - **upstream lock**: The `upstream.lock` file at the repository root that pins the exact **upstream** repository URL, tag, and commit SHA.
 - **authoring fork**: The `t128n/orbit` fork where patches are authored and rebased before being exported to `patches/`.
 - **patch series**: The ordered set of `.patch` files in `patches/` listed in `patches/series`.
-- **unmanaged table**: A database table created in application code with a `torbit_*` prefix instead of an **Orbit** SQLx migration, keeping `schema_migrations` identical to **upstream**.
+- **unmanaged table**: A database table created in application code with a `torbit_*` prefix instead of an **Orbit** schema migration, keeping `schema_migrations` identical to **upstream**.
 
 ## Server and Windows Service
 
@@ -22,10 +22,12 @@ Canonical terms for `torbit`. Use each term in this one sense and with this exac
 
 ## Outlook bridge
 
-- **Outlook bridge**: The `torbit-bridge.exe` CLI that reads mail from classic desktop Outlook via **msoutlook-mcp** and delivers it to **Orbit** over HTTPS.
-- **msoutlook-mcp**: The local daemon (`msoutlook-mcp.exe` 0.2.0 or later) that owns the single COM session to classic desktop Outlook.
-- **device**: A single Windows user's enrolled **Outlook bridge** installation, identified by a UUID (`device_id`) and an ECDSA P-256 key stored in Windows CNG.
-- **enrollment**: The one-time registration of a **device** public key with **Orbit** using a session or API token.
+- **Outlook bridge**: `torbit-bridge.exe`, a CLI and desktop app that reads a user's inbox through **msoutlook-mcp** and delivers it to **Orbit** over HTTPS.
+- **msoutlook-mcp**: The Node.js MCP server from `t128n/msoutlook-mcp` (0.3.0 or later) that reads mail from Microsoft Graph as the signed-in user. The **Outlook bridge** starts it as a child process and talks to it over stdio.
+- **device**: A single user's enrolled **Outlook bridge** installation, identified by a UUID (`device_id`) and an ECDSA P-256 key stored as a file in the **bridge folder**.
+- **bridge folder**: The per-user directory where the **Outlook bridge** keeps its config, delivery state, log, and device key.
+- **enrollment**: The one-time registration of a **device** public key with **Orbit** using a session cookie or a personal API token.
+- **sweep**: One pass of the **Outlook bridge** that lists new inbox mail and delivers it.
 - **device registry**: The JSON file at `ORBIT_MAIL_BRIDGE_REGISTRY_PATH` where **Orbit** stores enrolled **devices** and their public keys.
-- **logon task**: A per-user Windows Task Scheduler task that starts **msoutlook-mcp** or the **Outlook bridge** in the signed-in user's session.
+- **logon task**: The per-user Windows Task Scheduler task `Torbit Bridge` that starts the **Outlook bridge** desktop app when you sign in.
 - **bridge wire format**: The `torbit-bridge-v1` signed HTTP request contract between the **Outlook bridge** and **Orbit**.

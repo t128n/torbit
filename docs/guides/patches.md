@@ -6,18 +6,20 @@ This guide assumes you understand [The unvendored overlay](../learn/index.md#the
 
 ## 1. Rebase in the authoring fork
 
-In your clone of `t128n/orbit`:
+In your clone of `t128n/orbit`, replay the whole series as one linear stack of commits on the new tag (here `v0.7.0`):
 
 ```bash
 git fetch upstream --tags
-git switch -c rebase/v0.6.0 upstream/v0.6.0
-git cherry-pick <feature-commits>
+git switch -c rebase/v0.7.0 v0.7.0
+git config rerere.enabled true
+git am -3 ../torbit/patches/0*.patch
 ```
 
-Resolve conflicts with `git rerere` enabled, build and test on Windows, then export the series:
+When a patch conflicts, resolve it and run `git am --continue`. Build and test the whole stack with Go, then export it:
 
 ```bash
-git format-patch upstream/v0.6.0..HEAD --output-directory ../torbit/patches
+go build ./... && go vet ./... && go test ./...
+git format-patch v0.7.0..HEAD --output-directory ../torbit/patches
 ```
 
 ## 2. Update `torbit` metadata
@@ -29,6 +31,18 @@ git format-patch upstream/v0.6.0..HEAD --output-directory ../torbit/patches
 ## 3. Rules for keeping the series small
 
 - Keep one feature per patch and put new code in new modules.
-- Never add SQLx migrations; use an [unmanaged table](../learn/index.md#unmanaged-database-tables) with a `torbit_*` prefix.
+- Never add database migrations; use an [unmanaged table](../learn/index.md#unmanaged-database-tables) with a `torbit_*` prefix.
 - Never hand-edit `.patch` files; re-export from `t128n/orbit`.
 - Delete a patch when upstream accepts the feature.
+
+## 4. Verify the whole series
+
+Check the exported files, not only the branch they came from:
+
+1. [`bootstrap.ps1`](../reference/scripts.md#bootstrapps1) then [`verify.ps1`](../reference/scripts.md#verifyps1) applies every patch in `patches/series` in order and stops at the first failure.
+2. Run the Go tests on the fully applied tree. Patches that apply cleanly can still conflict in behavior.
+3. Set `ORBIT_TEST_POSTGRES_URL` to a Postgres server to run the database tests on both backends.
+
+A patch checked alone, or on a partial series, is not verified. The packaging tests fail when a patch file is missing from `patches/series`.
+
+Upstream's `server/internal/mail/smtp` tests fail intermittently and hang on macOS without any `torbit` patch, and CI excludes that package.

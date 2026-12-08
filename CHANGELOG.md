@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.6.0+1
+
+- Rebase onto upstream Orbit `v0.6.0`, which rewrote the server in Go. `orbit.exe` is now built with Go `1.27.3` without CGO; Rust is only needed for `torbit-bridge`.
+- Rewrite the server patches in Go and renumber the series to `0001`-`0008`.
+- Drop the outbound proxy patch: Go reads `HTTPS_PROXY`, `HTTP_PROXY` and `NO_PROXY` itself.
+- Add Windows portability fixes and Windows DNS server discovery (patch 0001).
+- Manual GitHub App registration accepts optional `client_id` and `client_secret` (patch 0003).
+- Bridge device enrollment, listing and revocation accept a session cookie or a personal API token (patch 0004).
+- Build `torbit-bridge` on Windows CI with Rust `1.98.1`; `1.97.1` could not compile it.
+
 ## 0.5.1+2
 
 - Replace the TypeScript/Bun Outlook bridge (`bridge/`) with a unified Rust application in `packages/torbit-bridge/` built with `tokio`, `reqwest`, `p256`, and Rune (`rune-kit` + `rune-theme-opencode`).

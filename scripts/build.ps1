@@ -9,7 +9,11 @@ $ErrorActionPreference = "Stop"
 . "$PSScriptRoot/lib/common.ps1"
 
 $repo = Resolve-OrbitRepo -RepoPath $RepoPath
-foreach ($command in @("bun", "cargo")) {
+$requiredCommands = @("go")
+if (-not $SkipWeb) {
+    $requiredCommands = @("bun", "go")
+}
+foreach ($command in $requiredCommands) {
     if (-not (Get-Command $command -ErrorAction SilentlyContinue)) {
         throw "$command is not on PATH"
     }
@@ -17,7 +21,15 @@ foreach ($command in @("bun", "cargo")) {
 
 $revision = (& git -C $repo rev-parse --short=12 HEAD).Trim()
 Assert-LastExitCode "git rev-parse"
-$env:ORBIT_BUILD_REVISION = $revision
+
+$webPackageJson = Join-Path $repo "apps/web/package.json"
+$orbitVersion = ((Get-Content -LiteralPath $webPackageJson -Raw | ConvertFrom-Json).version).Trim()
+if (-not $orbitVersion) {
+    throw "could not read version from $webPackageJson"
+}
+
+$binary = Join-Path $repo "target/release/orbit.exe"
+$binaryDir = Split-Path -Parent $binary
 
 Push-Location $repo
 try {
@@ -36,14 +48,30 @@ try {
         }
     }
 
-    Write-Step "Building orbit.exe (revision $revision)"
-    & cargo build --locked --release -p orbit-server
-    Assert-LastExitCode "cargo build"
+    $webDist = Join-Path $repo "apps/web/dist"
+    if (-not (Test-Path $webDist)) {
+        throw "missing $webDist; build the web frontend before running with -SkipWeb"
+    }
+
+    New-Item -ItemType Directory -Force $binaryDir | Out-Null
+
+    Write-Step "Building orbit.exe (Orbit $orbitVersion, revision $revision)"
+    $previousCgo = $env:CGO_ENABLED
+    $env:CGO_ENABLED = "0"
+    try {
+        & go build -trimpath -tags webdist -ldflags "-s -w -X main.version=$orbitVersion" -o $binary ./server/cmd/orbit
+        Assert-LastExitCode "go build"
+    } finally {
+        if ($null -eq $previousCgo) {
+            Remove-Item Env:CGO_ENABLED -ErrorAction SilentlyContinue
+        } else {
+            $env:CGO_ENABLED = $previousCgo
+        }
+    }
 } finally {
     Pop-Location
 }
 
-$binary = Join-Path $repo "target/release/orbit.exe"
 if (-not (Test-Path $binary)) {
     throw "build finished without $binary"
 }

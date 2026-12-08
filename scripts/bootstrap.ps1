@@ -18,8 +18,8 @@ if (-not (Test-Path (Join-Path $RepoPath ".git"))) {
         New-Item -ItemType Directory -Force $parent | Out-Null
     }
     if (Test-Path $RepoPath) {
-        # Swatinem/rust-cache restores .work/orbit/target before this script runs.
-        # Initialize the checkout in place so the cached target survives.
+        # Preserve any pre-existing build cache directories inside $RepoPath
+        # by initializing the checkout in place.
         Write-Step "Initializing a checkout in the existing cache directory $RepoPath"
         Invoke-Git $RepoPath init -b main
         Invoke-Git $RepoPath remote add origin $lock.Repository

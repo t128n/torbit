@@ -1,0 +1,2156 @@
+From 6e63f806c3c88f6a942408957c951fb6eabd8845 Mon Sep 17 00:00:00 2001
+From: Torben Haack <t128n@ipv4.8shield.net>
+Date: Tue, 8 Dec 2026 08:43:51 +0100
+Subject: [PATCH] feat(mail): Torbit bridge signed delivery endpoint
+
+---
+ server/internal/app/bridge_test.go            | 136 ++++
+ server/internal/app/mount_mail.go             |  19 +-
+ server/internal/mailbridge/delivery.go        | 325 ++++++++
+ server/internal/mailbridge/delivery_test.go   | 231 ++++++
+ .../mailbridge/testdata/bridge-vectors.json   | 241 ++++++
+ server/internal/mailintake/intake.go          |   4 +
+ server/internal/mailintake/intake_test.go     |  41 +
+ server/internal/mailroutes/bridge.go          | 233 ++++++
+ .../mailroutes/bridge_delivery_test.go        | 738 ++++++++++++++++++
+ server/internal/mailroutes/routes.go          |  10 +-
+ 10 files changed, 1969 insertions(+), 9 deletions(-)
+ create mode 100644 server/internal/mailbridge/delivery.go
+ create mode 100644 server/internal/mailbridge/delivery_test.go
+ create mode 100644 server/internal/mailbridge/testdata/bridge-vectors.json
+ create mode 100644 server/internal/mailroutes/bridge_delivery_test.go
+
+diff --git a/server/internal/app/bridge_test.go b/server/internal/app/bridge_test.go
+index 4cc8741..b3bec31 100644
+--- a/server/internal/app/bridge_test.go
++++ b/server/internal/app/bridge_test.go
+@@ -1,19 +1,29 @@
+ package app
+ 
+ import (
++	"bytes"
+ 	"context"
++	"crypto/ecdsa"
++	"crypto/elliptic"
++	"crypto/rand"
+ 	"crypto/sha256"
++	"crypto/x509"
+ 	"encoding/base64"
++	"encoding/json"
+ 	"net/http"
+ 	"net/http/httptest"
+ 	"net/netip"
+ 	"path/filepath"
++	"strconv"
+ 	"strings"
+ 	"testing"
+ 	"testing/fstest"
++	"time"
+ 
+ 	"github.com/coollabsio/orbit/server/internal/apitokens"
++	"github.com/coollabsio/orbit/server/internal/mailbridge"
+ 	"github.com/coollabsio/orbit/server/internal/platform/config"
++	"github.com/coollabsio/orbit/server/internal/platform/id"
+ 	"github.com/coollabsio/orbit/server/internal/platform/timestamp"
+ 	"github.com/coollabsio/orbit/server/internal/testdb"
+ )
+@@ -96,3 +106,129 @@ func TestAppBridgeEnrollmentWiringAndPlatformMiddleware(t *testing.T) {
+ 		t.Fatalf("bearer GET = %d (%s), want 200", rec3.Code, rec3.Body.String())
+ 	}
+ }
++
++// Full-stack test through App.Handler (platform Origin exemption for /api/v1/mail/inbound/,
++// platform 2 MiB body limit, route precedence over /api/v1/mail/inbound/{kind}/{provider_id},
++// and end-to-end signed delivery persisting a receipt and mail.ingest job).
++func TestAppBridgeSignedDeliveryNoOriginAndRoutePrecedence(t *testing.T) {
++	ctx := context.Background()
++	cfg := testConfig(t)
++	cfg.Environment = config.EnvironmentProduction
++	cfg.HTTP.PublicOrigin = "https://orbit.example"
++	cfg.HTTP.TrustedProxies = []netip.Prefix{netip.MustParsePrefix("127.0.0.1/32")}
++	cfg.Mail.BridgeRegistryPath = filepath.Join(t.TempDir(), "bridge-registry.json")
++
++	script := "window.__orbit=1;"
++	sum := sha256.Sum256([]byte(script))
++	cspHash := "sha256-" + base64.StdEncoding.EncodeToString(sum[:])
++	frontend := fstest.MapFS{
++		"index.html":       {Data: []byte("<!doctype html><html><head><script>" + script + "</script></head><body></body></html>")},
++		"orbit-build.json": {Data: []byte(`{"contract":"` + ContractID + `","csp_script_hash":"` + cspHash + `"}`)},
++	}
++	server, err := Build(ctx, cfg, Options{Version: "0.6.0-test", Frontend: frontend})
++	if err != nil {
++		t.Fatal(err)
++	}
++	defer server.Close()
++
++	owner := testdb.User(t, server.database, "owner@example.com")
++	ws := testdb.Workspace(t, server.database, owner, "Acme")
++	sessToken := testdb.Session(t, server.database, owner)
++	if _, err := server.database.Pool().ExecContext(ctx, "UPDATE instance_settings SET mail_enabled = 1 WHERE id = 1"); err != nil {
++		t.Fatal(err)
++	}
++
++	// Generate a P-256 keypair and enroll the device.
++	priv, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
++	if err != nil {
++		t.Fatal(err)
++	}
++	spki, err := x509.MarshalPKIXPublicKey(&priv.PublicKey)
++	if err != nil {
++		t.Fatal(err)
++	}
++	enrollBody, _ := json.Marshal(map[string]string{
++		"name":       "Outlook PC",
++		"public_key": base64.StdEncoding.EncodeToString(spki),
++	})
++	enrollReq := httptest.NewRequest(http.MethodPost, "/api/v1/workspaces/"+ws.String()+"/mail/bridge/devices", bytes.NewReader(enrollBody))
++	enrollReq.RemoteAddr = "127.0.0.1:12345"
++	enrollReq.Header.Set("X-Forwarded-Proto", "https")
++	enrollReq.Header.Set("Origin", "https://orbit.example")
++	enrollReq.Header.Set("Content-Type", "application/json")
++	enrollReq.Header.Set("Cookie", "__Host-orbit_session="+sessToken)
++	enrollRec := httptest.NewRecorder()
++	server.Handler().ServeHTTP(enrollRec, enrollReq)
++	if enrollRec.Code != http.StatusCreated {
++		t.Fatalf("enroll = %d (%s), want 201", enrollRec.Code, enrollRec.Body.String())
++	}
++	var enrolled struct {
++		ID string `json:"id"`
++	}
++	if err := json.Unmarshal(enrollRec.Body.Bytes(), &enrolled); err != nil {
++		t.Fatal(err)
++	}
++
++	postSigned := func(nonce string, mime []byte) *httptest.ResponseRecorder {
++		ts := strconv.FormatInt(time.Now().Unix(), 10)
++		text := mailbridge.SignedString(ts, nonce, enrolled.ID, mime)
++		digest := sha256.Sum256([]byte(text))
++		r, s, err := ecdsa.Sign(rand.Reader, priv, digest[:])
++		if err != nil {
++			t.Fatal(err)
++		}
++		var sig [64]byte
++		r.FillBytes(sig[:32])
++		s.FillBytes(sig[32:])
++
++		req := httptest.NewRequest(http.MethodPost, "/api/v1/mail/inbound/bridge/"+enrolled.ID, bytes.NewReader(mime))
++		req.RemoteAddr = "127.0.0.1:12345"
++		req.Header.Set("X-Forwarded-Proto", "https")
++		req.Header.Set("Content-Type", "message/rfc822")
++		// Intentionally NO Origin header (torbit-bridge never sends one).
++		req.Header.Set("X-Torbit-Timestamp", ts)
++		req.Header.Set("X-Torbit-Nonce", nonce)
++		req.Header.Set("X-Torbit-Signature", base64.StdEncoding.EncodeToString(sig[:]))
++		rec := httptest.NewRecorder()
++		server.Handler().ServeHTTP(rec, req)
++		return rec
++	}
++
++	// 1. Valid delivery without Origin succeeds with 200 OK {"error":"stored"} and persists receipt + mail.ingest job.
++	mime := []byte("From: sender@example.test\r\nTo: receiver@example.test\r\nSubject: Bridge E2E\r\n\r\nHello!\r\n")
++	rec := postSigned("fullstack-nonce-01", mime)
++	if rec.Code != http.StatusOK || strings.TrimSpace(rec.Body.String()) != `{"error":"stored"}` {
++		t.Fatalf("delivery without Origin = %d (%s), want 200 stored", rec.Code, rec.Body.String())
++	}
++	var receiptCount, jobCount int64
++	if err := server.database.Pool().QueryRowContext(ctx, "SELECT COUNT(*) FROM mail_receipts WHERE source = 'bridge'").Scan(&receiptCount); err != nil {
++		t.Fatal(err)
++	}
++	if err := server.database.Pool().QueryRowContext(ctx, "SELECT COUNT(*) FROM jobs WHERE kind = 'mail.ingest'").Scan(&jobCount); err != nil {
++		t.Fatal(err)
++	}
++	if receiptCount != 1 || jobCount != 1 {
++		t.Fatalf("receipts=%d jobs=%d, want 1 and 1", receiptCount, jobCount)
++	}
++
++	// 2. Exact 2 MiB body passes through platform middleware; 2 MiB + 1 is refused with 413.
++	exact := bytes.Repeat([]byte("a"), mailbridge.MaxMessageBytes)
++	if r := postSigned("fullstack-nonce-02", exact); r.Code != http.StatusOK {
++		t.Fatalf("exact 2 MiB through platform = %d (%s), want 200", r.Code, r.Body.String())
++	}
++	over := bytes.Repeat([]byte("a"), mailbridge.MaxMessageBytes+1)
++	if r := postSigned("fullstack-nonce-03", over); r.Code != http.StatusRequestEntityTooLarge {
++		t.Fatalf("over 2 MiB through platform = %d (%s), want 413", r.Code, r.Body.String())
++	}
++
++	// 3. Route precedence: /api/v1/mail/inbound/bridge/{id} hits bridge handler, while
++	// /api/v1/mail/inbound/cloudflare/{id} hits provider inbound handler.
++	provReq := httptest.NewRequest(http.MethodPost, "/api/v1/mail/inbound/cloudflare/"+id.New().String(), strings.NewReader("x"))
++	provReq.RemoteAddr = "127.0.0.1:12345"
++	provReq.Header.Set("X-Forwarded-Proto", "https")
++	provRec := httptest.NewRecorder()
++	server.Handler().ServeHTTP(provRec, provReq)
++	if provRec.Code != http.StatusNotFound || !strings.Contains(provRec.Body.String(), "no such mail provider") {
++		t.Fatalf("provider route = %d (%s), want 404 no such mail provider", provRec.Code, provRec.Body.String())
++	}
++}
+diff --git a/server/internal/app/mount_mail.go b/server/internal/app/mount_mail.go
+index a57cffc..73528dd 100644
+--- a/server/internal/app/mount_mail.go
++++ b/server/internal/app/mount_mail.go
+@@ -26,8 +26,10 @@ func init() {
+ 			contentOrigin = strings.TrimRight(*m.Config.Mail.ContentOrigin, "/")
+ 		}
+ 		var bridge *mailbridge.Registry
++		var bridgeDelivery *mailbridge.Delivery
+ 		if path := strings.TrimSpace(m.Config.Mail.BridgeRegistryPath); path != "" {
+ 			bridge = mailbridge.NewRegistry(path)
++			bridgeDelivery = mailbridge.NewDelivery(t.Mail)
+ 		}
+ 		mailroutes.Register(m.Router, &mailroutes.State{
+ 			Auth:     m.Auth,
+@@ -37,14 +39,15 @@ func init() {
+ 			Settings: mailroutes.MailSettings{
+ 				Enabled: m.Config.Mail.Enabled, Mode: m.Config.Mail.Mode, Hostname: t.Hostname,
+ 			},
+-			PublicOrigin:  strings.TrimRight(m.Config.HTTP.PublicOrigin, "/"),
+-			ContentOrigin: contentOrigin,
+-			ImageProxy:    t.ImageProxy,
+-			Listener:      t.Status,
+-			DNS:           t.DNS,
+-			Inbound:       t.ProviderIntake,
+-			Certificates:  t.Certificates,
+-			Bridge:        bridge,
++			PublicOrigin:   strings.TrimRight(m.Config.HTTP.PublicOrigin, "/"),
++			ContentOrigin:  contentOrigin,
++			ImageProxy:     t.ImageProxy,
++			Listener:       t.Status,
++			DNS:            t.DNS,
++			Inbound:        t.ProviderIntake,
++			Certificates:   t.Certificates,
++			Bridge:         bridge,
++			BridgeDelivery: bridgeDelivery,
+ 		})
+ 		mail := t.Mail
+ 		now := func(ctx context.Context) (timestamp.Millis, error) {
+diff --git a/server/internal/mailbridge/delivery.go b/server/internal/mailbridge/delivery.go
+new file mode 100644
+index 0000000..fd625a3
+--- /dev/null
++++ b/server/internal/mailbridge/delivery.go
+@@ -0,0 +1,325 @@
++package mailbridge
++
++// Signed delivery (`docs/reference/bridge-signing.md` of the Torbit repository, format `torbit-bridge-v1`).
++
++import (
++	"context"
++	"crypto/ecdsa"
++	"crypto/elliptic"
++	"crypto/sha256"
++	"crypto/x509"
++	"encoding/base64"
++	"encoding/hex"
++	"errors"
++	"fmt"
++	"io"
++	"math/big"
++	"net"
++	"net/http"
++	"os"
++	"strconv"
++	"strings"
++	"sync"
++	"time"
++
++	"github.com/coollabsio/orbit/server/internal/mailinbound"
++	"github.com/coollabsio/orbit/server/internal/mailintake"
++	"github.com/coollabsio/orbit/server/internal/mailstore"
++)
++
++const (
++	// SigningFormat is the first line of the torbit-bridge-v1 signed string.
++	SigningFormat = "torbit-bridge-v1"
++	// WindowSecs is the maximum allowed clock skew in seconds between client and server.
++	WindowSecs int64 = 300
++	// NonceMemorySecs is how long a (device_id, nonce) pair is remembered (twice the window).
++	NonceMemorySecs int64 = 600
++	// MaxMessageBytes is the maximum raw RFC 5322 MIME payload a bridge delivery may carry (2 MiB).
++	MaxMessageBytes = 2 * 1024 * 1024
++
++	defaultBodiesAtOnce = 4
++	defaultSlotWait     = 10 * time.Second
++	defaultReadTimeout  = 30 * time.Second
++)
++
++var (
++	// ErrMalformedHeaders reports missing, duplicate, or syntactically invalid X-Torbit-* headers.
++	ErrMalformedHeaders = errors.New("malformed bridge headers")
++	// ErrBodyTooLarge reports a delivery body exceeding MaxMessageBytes.
++	ErrBodyTooLarge = errors.New("bridge message too large")
++	// ErrBodyTimedOut reports a delivery body that did not finish within the read timeout.
++	ErrBodyTimedOut = errors.New("bridge body read timed out")
++	// ErrBodyBroken reports a delivery body whose stream failed before completion.
++	ErrBodyBroken = errors.New("bridge body unreadable")
++)
++
++// SignedHeaders holds the parsed values of the three required X-Torbit-* delivery headers.
++type SignedHeaders struct {
++	Timestamp int64
++	// TimestampText is the exact header text (part of the signed string).
++	TimestampText string
++	Nonce         string
++	// Signature is the raw 64-byte IEEE-P1363 ECDSA signature (r || s).
++	Signature [64]byte
++}
++
++// ParseSignedHeaders validates and parses X-Torbit-Timestamp, X-Torbit-Nonce, and X-Torbit-Signature.
++// Timestamp must be 1..=12 ASCII digits without a leading zero; nonce must be 8..=64 characters
++// from [A-Za-z0-9_-]; signature must be standard padded base64 of exactly 64 bytes (IEEE-P1363 r || s).
++func ParseSignedHeaders(ts, nonce, sig string) (SignedHeaders, error) {
++	if !validTimestamp(ts) || !validNonce(nonce) {
++		return SignedHeaders{}, ErrMalformedHeaders
++	}
++	if strings.ContainsAny(sig, "\r\n") {
++		return SignedHeaders{}, ErrMalformedHeaders
++	}
++	decoded, err := base64.StdEncoding.Strict().DecodeString(sig)
++	if err != nil || len(decoded) != 64 {
++		return SignedHeaders{}, ErrMalformedHeaders
++	}
++	parsedTS, err := strconv.ParseInt(ts, 10, 64)
++	if err != nil {
++		return SignedHeaders{}, ErrMalformedHeaders
++	}
++	var rawSig [64]byte
++	copy(rawSig[:], decoded)
++	return SignedHeaders{
++		Timestamp:     parsedTS,
++		TimestampText: ts,
++		Nonce:         nonce,
++		Signature:     rawSig,
++	}, nil
++}
++
++func validTimestamp(ts string) bool {
++	if len(ts) == 0 || len(ts) > 12 || ts[0] == '0' {
++		return false
++	}
++	for i := 0; i < len(ts); i++ {
++		if ts[i] < '0' || ts[i] > '9' {
++			return false
++		}
++	}
++	return true
++}
++
++func validNonce(nonce string) bool {
++	if len(nonce) < 8 || len(nonce) > 64 {
++		return false
++	}
++	for i := 0; i < len(nonce); i++ {
++		b := nonce[i]
++		isAlphaNum := (b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9')
++		if !isAlphaNum && b != '-' && b != '_' {
++			return false
++		}
++	}
++	return true
++}
++
++// SignedString constructs the 5-line LF-separated UTF-8 string signed by a bridge device.
++func SignedString(timestampText, nonce, deviceID string, body []byte) string {
++	sum := sha256.Sum256(body)
++	return fmt.Sprintf("%s\n%s\n%s\n%s\n%s",
++		SigningFormat, timestampText, nonce, deviceID, hex.EncodeToString(sum[:]))
++}
++
++// SignatureValid verifies that signature (64-byte IEEE-P1363 r || s) is a valid ECDSA P-256 / SHA-256
++// signature over signed under the device's 91-byte SPKI DER public key (standard base64).
++func SignatureValid(publicKeyBase64, signed string, signature [64]byte) bool {
++	if strings.ContainsAny(publicKeyBase64, "\r\n") {
++		return false
++	}
++	der, err := base64.StdEncoding.Strict().DecodeString(publicKeyBase64)
++	if err != nil || len(der) != spkiP256Len || der[spkiP256HeaderLen] != 0x04 {
++		return false
++	}
++	parsed, err := x509.ParsePKIXPublicKey(der)
++	if err != nil {
++		return false
++	}
++	pub, ok := parsed.(*ecdsa.PublicKey)
++	if !ok || pub.Curve != elliptic.P256() {
++		return false
++	}
++	digest := sha256.Sum256([]byte(signed))
++	r := new(big.Int).SetBytes(signature[:32])
++	s := new(big.Int).SetBytes(signature[32:])
++	return ecdsa.Verify(pub, digest[:], r, s)
++}
++
++// WithinWindow reports whether timestamp is within +/- WindowSecs of nowSecs.
++func WithinWindow(nowSecs, timestamp int64) bool {
++	diff := nowSecs - timestamp
++	if diff < 0 {
++		diff = -diff
++	}
++	return diff <= WindowSecs
++}
++
++type nonceKey struct {
++	deviceID string
++	nonce    string
++}
++
++// Delivery manages bridge signed-delivery state: its own MailIntake, concurrent body slots,
++// in-memory (device_id, nonce) replay cache, and clock.
++type Delivery struct {
++	intake      *mailintake.MailIntake
++	noncesMu    sync.Mutex
++	nonces      map[nonceKey]int64
++	bodies      chan struct{}
++	slotWait    time.Duration
++	readTimeout time.Duration
++	fixedNow    *int64
++}
++
++// NewDelivery builds a Delivery with default concurrency (4), slot wait (10s), and read timeout (30s).
++func NewDelivery(mail *mailstore.Store) *Delivery {
++	var intake *mailintake.MailIntake
++	if mail != nil {
++		intake = mailintake.New(mail, uint64(MaxMessageBytes)+mailinbound.TraceHeadroom)
++	}
++	return &Delivery{
++		intake:      intake,
++		nonces:      map[nonceKey]int64{},
++		bodies:      make(chan struct{}, defaultBodiesAtOnce),
++		slotWait:    defaultSlotWait,
++		readTimeout: defaultReadTimeout,
++	}
++}
++
++// WithLimits configures concurrent body slots, slot wait timeout, and body read timeout (for tests).
++func (d *Delivery) WithLimits(bodies int, slotWait, readTimeout time.Duration) *Delivery {
++	if bodies < 1 {
++		bodies = 1
++	}
++	d.bodies = make(chan struct{}, bodies)
++	d.slotWait = slotWait
++	d.readTimeout = readTimeout
++	return d
++}
++
++// WithFixedNow pins the server clock to nowSecs Unix seconds (for tests).
++func (d *Delivery) WithFixedNow(nowSecs int64) *Delivery {
++	v := nowSecs
++	d.fixedNow = &v
++	return d
++}
++
++// NowSecs returns the current server Unix timestamp in seconds.
++func (d *Delivery) NowSecs() int64 {
++	if d.fixedNow != nil {
++		return *d.fixedNow
++	}
++	return time.Now().Unix()
++}
++
++// ReadTimeout returns the maximum time allowed to read a single delivery body.
++func (d *Delivery) ReadTimeout() time.Duration {
++	return d.readTimeout
++}
++
++// Intake returns the dedicated MailIntake for bridge deliveries.
++func (d *Delivery) Intake() *mailintake.MailIntake {
++	return d.intake
++}
++
++// BodyPermit acquires one concurrent body-reading slot, waiting at most slotWait.
++// Returns (release, true) when acquired or (nil, false) on wait timeout or context cancellation.
++func (d *Delivery) BodyPermit(ctx context.Context) (release func(), ok bool) {
++	timer := time.NewTimer(d.slotWait)
++	defer timer.Stop()
++	select {
++	case d.bodies <- struct{}{}:
++		return func() { <-d.bodies }, true
++	case <-timer.C:
++		return nil, false
++	case <-ctx.Done():
++		return nil, false
++	}
++}
++
++// ReadBodyDirect reads up to MaxMessageBytes from body synchronously.
++// Use when the underlying connection already enforces a read deadline via http.ResponseController.
++func (d *Delivery) ReadBodyDirect(body io.Reader) ([]byte, error) {
++	if body == nil {
++		return []byte{}, nil
++	}
++	data, err := io.ReadAll(io.LimitReader(body, MaxMessageBytes+1))
++	if err != nil {
++		var maxErr *http.MaxBytesError
++		if errors.As(err, &maxErr) {
++			return nil, ErrBodyTooLarge
++		}
++		if errors.Is(err, os.ErrDeadlineExceeded) {
++			return nil, ErrBodyTimedOut
++		}
++		var netErr net.Error
++		if errors.As(err, &netErr) && netErr.Timeout() {
++			return nil, ErrBodyTimedOut
++		}
++		return nil, ErrBodyBroken
++	}
++	if len(data) > MaxMessageBytes {
++		return nil, ErrBodyTooLarge
++	}
++	return data, nil
++}
++
++type bodyReadResult struct {
++	data []byte
++	err  error
++}
++
++// ReadBody reads up to MaxMessageBytes from body within the configured read timeout.
++func (d *Delivery) ReadBody(ctx context.Context, body io.ReadCloser) ([]byte, error) {
++	if body == nil {
++		return []byte{}, nil
++	}
++	ch := make(chan bodyReadResult, 1)
++	go func() {
++		data, err := d.ReadBodyDirect(body)
++		ch <- bodyReadResult{data: data, err: err}
++	}()
++	timer := time.NewTimer(d.readTimeout)
++	defer timer.Stop()
++	select {
++	case res := <-ch:
++		return res.data, res.err
++	case <-timer.C:
++		_ = body.Close()
++		return nil, ErrBodyTimedOut
++	case <-ctx.Done():
++		_ = body.Close()
++		if errors.Is(ctx.Err(), context.DeadlineExceeded) {
++			return nil, ErrBodyTimedOut
++		}
++		return nil, ErrBodyBroken
++	}
++}
++
++// RememberNonce records (deviceID, nonce) at nowSecs and prunes expired entries.
++// Returns false if the pair was already seen within NonceMemorySecs.
++func (d *Delivery) RememberNonce(deviceID, nonce string, nowSecs int64) bool {
++	d.noncesMu.Lock()
++	defer d.noncesMu.Unlock()
++	for k, seen := range d.nonces {
++		if nowSecs-seen > NonceMemorySecs {
++			delete(d.nonces, k)
++		}
++	}
++	key := nonceKey{deviceID: deviceID, nonce: nonce}
++	if _, exists := d.nonces[key]; exists {
++		return false
++	}
++	d.nonces[key] = nowSecs
++	return true
++}
++
++// ForgetNonce removes (deviceID, nonce) so the bridge may retry after a transient 503 storage failure.
++func (d *Delivery) ForgetNonce(deviceID, nonce string) {
++	d.noncesMu.Lock()
++	delete(d.nonces, nonceKey{deviceID: deviceID, nonce: nonce})
++	d.noncesMu.Unlock()
++}
+diff --git a/server/internal/mailbridge/delivery_test.go b/server/internal/mailbridge/delivery_test.go
+new file mode 100644
+index 0000000..3784a22
+--- /dev/null
++++ b/server/internal/mailbridge/delivery_test.go
+@@ -0,0 +1,231 @@
++package mailbridge
++
++import (
++	"bytes"
++	"context"
++	"crypto/ecdsa"
++	"crypto/elliptic"
++	"crypto/rand"
++	"crypto/sha256"
++	"encoding/base64"
++	"encoding/json"
++	"errors"
++	"io"
++	"net/http"
++	"os"
++	"path/filepath"
++	"strings"
++	"testing"
++	"time"
++)
++
++type bridgeVectorFile struct {
++	Format              string             `json:"format"`
++	NowUnix             int64              `json:"now_unix"`
++	WindowSeconds       int64              `json:"window_seconds"`
++	DeviceID            string             `json:"device_id"`
++	PublicKeySPKIBase64 string             `json:"public_key_spki_base64"`
++	PrivateKeyPKCS8B64  string             `json:"private_key_pkcs8_base64"`
++	Vectors             []bridgeVectorCase `json:"vectors"`
++}
++
++type bridgeVectorCase struct {
++	Name                   string            `json:"name"`
++	Path                   string            `json:"path"`
++	Headers                map[string]string `json:"headers"`
++	BodyBase64             string            `json:"body_base64"`
++	SignedStringOfOriginal string            `json:"signed_string_of_original"`
++	Expect                 struct {
++		SignatureValid    bool `json:"signature_valid"`
++		TimestampInWindow bool `json:"timestamp_in_window"`
++		Status            int  `json:"status"`
++	} `json:"expect"`
++}
++
++func loadBridgeVectors(t *testing.T) bridgeVectorFile {
++	t.Helper()
++	raw, err := os.ReadFile(filepath.Join("testdata", "bridge-vectors.json"))
++	if err != nil {
++		t.Fatalf("read testdata/bridge-vectors.json: %v", err)
++	}
++	// When running inside torbit's .work/orbit checkout, verify testdata has not drifted from tests/bridge-vectors.json.
++	if repoCopy, err := os.ReadFile(filepath.Join("..", "..", "..", "..", "..", "tests", "bridge-vectors.json")); err == nil {
++		if !bytes.Equal(raw, repoCopy) {
++			t.Fatalf("testdata/bridge-vectors.json differs from repository tests/bridge-vectors.json")
++		}
++	}
++	var vf bridgeVectorFile
++	if err := json.Unmarshal(raw, &vf); err != nil {
++		t.Fatalf("parse bridge-vectors.json: %v", err)
++	}
++	if len(vf.Vectors) < 13 {
++		t.Fatalf("expected at least 13 vectors, got %d", len(vf.Vectors))
++	}
++	return vf
++}
++
++func TestBridgeSigningVectors(t *testing.T) {
++	vf := loadBridgeVectors(t)
++	if vf.Format != SigningFormat {
++		t.Fatalf("format = %q, want %q", vf.Format, SigningFormat)
++	}
++	if vf.WindowSeconds != WindowSecs {
++		t.Fatalf("window = %d, want %d", vf.WindowSeconds, WindowSecs)
++	}
++
++	for _, v := range vf.Vectors {
++		t.Run(v.Name, func(t *testing.T) {
++			body, err := base64.StdEncoding.DecodeString(v.BodyBase64)
++			if err != nil {
++				t.Fatalf("decode body_base64: %v", err)
++			}
++			headers, err := ParseSignedHeaders(
++				v.Headers["X-Torbit-Timestamp"],
++				v.Headers["X-Torbit-Nonce"],
++				v.Headers["X-Torbit-Signature"],
++			)
++			if err != nil {
++				t.Fatalf("ParseSignedHeaders: %v", err)
++			}
++			parts := strings.Split(v.Path, "/")
++			deviceID := parts[len(parts)-1]
++			signed := SignedString(headers.TimestampText, headers.Nonce, deviceID, body)
++			if v.Expect.SignatureValid && signed != v.SignedStringOfOriginal {
++				t.Fatalf("SignedString =\n%q\nwant\n%q", signed, v.SignedStringOfOriginal)
++			}
++			gotSig := SignatureValid(vf.PublicKeySPKIBase64, signed, headers.Signature)
++			if gotSig != v.Expect.SignatureValid {
++				t.Fatalf("SignatureValid = %v, want %v", gotSig, v.Expect.SignatureValid)
++			}
++			gotWindow := WithinWindow(vf.NowUnix, headers.Timestamp)
++			if gotWindow != v.Expect.TimestampInWindow {
++				t.Fatalf("WithinWindow(%d, %d) = %v, want %v", vf.NowUnix, headers.Timestamp, gotWindow, v.Expect.TimestampInWindow)
++			}
++		})
++	}
++}
++
++func TestParseSignedHeadersRejectsMalformedAndASN1DER(t *testing.T) {
++	validSig := base64.StdEncoding.EncodeToString(make([]byte, 64))
++
++	// Valid baseline.
++	if _, err := ParseSignedHeaders("1790000000", "valid_nonce-1", validSig); err != nil {
++		t.Fatalf("valid headers rejected: %v", err)
++	}
++
++	// Bad timestamps.
++	for _, ts := range []string{"", "0", "01790000000", "+1790000000", "-1790000000", "1234567890123", "179000000a"} {
++		if _, err := ParseSignedHeaders(ts, "valid_nonce-1", validSig); !errors.Is(err, ErrMalformedHeaders) {
++			t.Errorf("timestamp %q: err = %v, want ErrMalformedHeaders", ts, err)
++		}
++	}
++
++	// Bad nonces.
++	for _, nonce := range []string{"", "short77", strings.Repeat("a", 65), "bad space!", "bad/slash"} {
++		if _, err := ParseSignedHeaders("1790000000", nonce, validSig); !errors.Is(err, ErrMalformedHeaders) {
++			t.Errorf("nonce %q: err = %v, want ErrMalformedHeaders", nonce, err)
++		}
++	}
++
++	// ASN.1 DER signature (typically 70-72 bytes) must be rejected (only fixed 64-byte IEEE-P1363 is valid).
++	key, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
++	if err != nil {
++		t.Fatal(err)
++	}
++	digest := sha256.Sum256([]byte("hello"))
++	derSig, err := ecdsa.SignASN1(rand.Reader, key, digest[:])
++	if err != nil {
++		t.Fatal(err)
++	}
++	for _, sig := range []string{
++		"",
++		"not-base64!",
++		base64.RawStdEncoding.EncodeToString(make([]byte, 64)), // missing padding
++		base64.StdEncoding.EncodeToString(make([]byte, 63)),
++		base64.StdEncoding.EncodeToString(make([]byte, 65)),
++		base64.StdEncoding.EncodeToString(derSig),
++	} {
++		if _, err := ParseSignedHeaders("1790000000", "valid_nonce-1", sig); !errors.Is(err, ErrMalformedHeaders) {
++			t.Errorf("sig %q: err = %v, want ErrMalformedHeaders", sig, err)
++		}
++	}
++}
++
++func TestDeliveryNonceReplayTTLAndForget(t *testing.T) {
++	d := NewDelivery(nil)
++	if !d.RememberNonce("dev-1", "nonce-0001", 1000) {
++		t.Fatal("first RememberNonce should succeed")
++	}
++	if d.RememberNonce("dev-1", "nonce-0001", 1000+NonceMemorySecs) {
++		t.Fatal("replay at exact TTL boundary should be refused")
++	}
++	// Another device may reuse the same nonce value.
++	if !d.RememberNonce("dev-2", "nonce-0001", 1000) {
++		t.Fatal("different device with same nonce should succeed")
++	}
++	// After TTL passes (> 600s), the entry expires and is pruned.
++	if !d.RememberNonce("dev-1", "nonce-0001", 1000+NonceMemorySecs+1) {
++		t.Fatal("expired nonce should be accepted again")
++	}
++	// Forgetting a nonce lets a retry succeed immediately.
++	d.ForgetNonce("dev-1", "nonce-0001")
++	if !d.RememberNonce("dev-1", "nonce-0001", 1000+NonceMemorySecs+1) {
++		t.Fatal("forgotten nonce should be accepted on retry")
++	}
++}
++
++type failingReader struct{ err error }
++
++func (f failingReader) Read([]byte) (int, error) { return 0, f.err }
++func (f failingReader) Close() error             { return nil }
++
++func TestDeliveryLimitsAndReadBody(t *testing.T) {
++	d := NewDelivery(nil).WithLimits(1, 50*time.Millisecond, 100*time.Millisecond)
++
++	release, ok := d.BodyPermit(context.Background())
++	if !ok {
++		t.Fatal("expected first permit")
++	}
++	if _, ok := d.BodyPermit(context.Background()); ok {
++		t.Fatal("second permit should time out while slot is held")
++	}
++	release()
++	release2, ok := d.BodyPermit(context.Background())
++	if !ok {
++		t.Fatal("expected permit after release")
++	}
++	release2()
++
++	// Exact 2 MiB body succeeds.
++	exact := bytes.Repeat([]byte("a"), MaxMessageBytes)
++	got, err := d.ReadBody(context.Background(), io.NopCloser(bytes.NewReader(exact)))
++	if err != nil || len(got) != MaxMessageBytes {
++		t.Fatalf("exact limit ReadBody = (%d, %v), want (%d, nil)", len(got), err, MaxMessageBytes)
++	}
++
++	// 2 MiB + 1 fails with ErrBodyTooLarge.
++	over := bytes.Repeat([]byte("a"), MaxMessageBytes+1)
++	if _, err := d.ReadBody(context.Background(), io.NopCloser(bytes.NewReader(over))); !errors.Is(err, ErrBodyTooLarge) {
++		t.Fatalf("over limit err = %v, want ErrBodyTooLarge", err)
++	}
++
++	// http.MaxBytesError also maps to ErrBodyTooLarge.
++	if _, err := d.ReadBody(context.Background(), failingReader{&http.MaxBytesError{Limit: MaxMessageBytes}}); !errors.Is(err, ErrBodyTooLarge) {
++		t.Fatalf("MaxBytesError = %v, want ErrBodyTooLarge", err)
++	}
++
++	// Broken stream fails with ErrBodyBroken.
++	if _, err := d.ReadBody(context.Background(), failingReader{errors.New("connection reset")}); !errors.Is(err, ErrBodyBroken) {
++		t.Fatalf("broken err = %v, want ErrBodyBroken", err)
++	}
++
++	// Stalled pipe times out with ErrBodyTimedOut.
++	pr, pw := io.Pipe()
++	defer pw.Close()
++	go func() {
++		_, _ = pw.Write([]byte("Subject: slow\r\n"))
++	}()
++	if _, err := d.ReadBody(context.Background(), pr); !errors.Is(err, ErrBodyTimedOut) {
++		t.Fatalf("stalled err = %v, want ErrBodyTimedOut", err)
++	}
++}
+diff --git a/server/internal/mailbridge/testdata/bridge-vectors.json b/server/internal/mailbridge/testdata/bridge-vectors.json
+new file mode 100644
+index 0000000..1664a03
+--- /dev/null
++++ b/server/internal/mailbridge/testdata/bridge-vectors.json
+@@ -0,0 +1,241 @@
++{
++  "format": "torbit-bridge-v1",
++  "note": "TEST VECTORS. The private key is a throwaway and must never be used outside tests.",
++  "algorithm": "ECDSA P-256 / SHA-256, signature IEEE-P1363 r||s (64 bytes), standard base64 with padding",
++  "now_unix": 1790000000,
++  "window_seconds": 300,
++  "device_id": "7c1d2e3a-4b5f-4a6b-8c7d-9e0f1a2b3c4d",
++  "public_key_spki_base64": "MFkwEwYHKoZIzj0CAQYIKoZIzj0DAQcDQgAEp7m9dLQOXqZyJPNJJmTUk41UVe91TsRSMXZM96GBNpf5QxfT15O/YACHUK2zVaFM/AZkXrybV1iKRt8VWKv1fA==",
++  "private_key_pkcs8_base64": "MIGHAgEAMBMGByqGSM49AgEGCCqGSM49AwEHBG0wawIBAQQgItPluPNmyBob6SAEYKRRe6xm/rMDCWnqIFCyH3SaBo6hRANCAASnub10tA5epnIk80kmZNSTjVRV73VOxFIxdkz3oYE2l/lDF9PXk79gAIdQrbNVoUz8BmRevJtXWIpG3xVYq/V8",
++  "stateful_cases_not_in_vectors": [
++    "unknown device (404)",
++    "revoked device (401)",
++    "repeated nonce (401)",
++    "body over 2 MiB (413)",
++    "feature off (404)",
++    "storage/quota/db failure (503)"
++  ],
++  "vectors": [
++    {
++      "name": "valid-simple",
++      "description": "Plain ASCII MIME body.",
++      "path": "/api/v1/mail/inbound/bridge/7c1d2e3a-4b5f-4a6b-8c7d-9e0f1a2b3c4d",
++      "headers": {
++        "X-Torbit-Timestamp": "1790000000",
++        "X-Torbit-Nonce": "AAECAwQFBgcICQoLDA0ODw",
++        "X-Torbit-Signature": "KbD7DedDaJj2Jb6mD8staZBYx8ixiaxyP8I+t11bqBlfJ9iOV/HkxPKrNhneH52scLXLwR2pImLsyYjn813dlw=="
++      },
++      "body_base64": "RnJvbTogYUBleGFtcGxlLmNvbQ0KVG86IGJAZXhhbXBsZS5pbnZhbGlkDQpTdWJqZWN0OiBIZWxsbw0KTWVzc2FnZS1JRDogPDFAZXhhbXBsZS5jb20+DQoNCkhpIHRoZXJlLg0K",
++      "signed_string_of_original": "torbit-bridge-v1\n1790000000\nAAECAwQFBgcICQoLDA0ODw\n7c1d2e3a-4b5f-4a6b-8c7d-9e0f1a2b3c4d\nca8937c296923988645eb7132a9a2d85b3e5828abaf48e8793a3682c159041a8",
++      "expect": {
++        "signature_valid": true,
++        "timestamp_in_window": true,
++        "status": 200
++      }
++    },
++    {
++      "name": "valid-empty-body",
++      "description": "Empty body hashes to the SHA-256 of zero bytes.",
++      "path": "/api/v1/mail/inbound/bridge/7c1d2e3a-4b5f-4a6b-8c7d-9e0f1a2b3c4d",
++      "headers": {
++        "X-Torbit-Timestamp": "1790000000",
++        "X-Torbit-Nonce": "n-empty_0001",
++        "X-Torbit-Signature": "qS7YSJSlZ07DXI15r+6YjsMt/h8PiRLCMwLfS9UD0yJYx1pjLxIDhIdy94TjEBJ7ikNEThyMTEiJHmfLapf+og=="
++      },
++      "body_base64": "",
++      "signed_string_of_original": "torbit-bridge-v1\n1790000000\nn-empty_0001\n7c1d2e3a-4b5f-4a6b-8c7d-9e0f1a2b3c4d\ne3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
++      "expect": {
++        "signature_valid": true,
++        "timestamp_in_window": true,
++        "status": 200
++      }
++    },
++    {
++      "name": "valid-utf8",
++      "description": "UTF-8 body with non-ASCII bytes.",
++      "path": "/api/v1/mail/inbound/bridge/7c1d2e3a-4b5f-4a6b-8c7d-9e0f1a2b3c4d",
++      "headers": {
++        "X-Torbit-Timestamp": "1790000000",
++        "X-Torbit-Nonce": "n-utf8_0002",
++        "X-Torbit-Signature": "T8SPj+vLvsXCN++CnkUxPOIiWMub2UrHy4jZu2AzMIJbW3sObZQdGl+qzYtmwwELwC3YRpXPJEixpPsinEF9sQ=="
++      },
++      "body_base64": "U3ViamVjdDogPT9VVEYtOD9CP3c1eHRiR0YxZEE9PT89DQpDb250ZW50LVR5cGU6IHRleHQvcGxhaW47IGNoYXJzZXQ9dXRmLTgNCg0KR3LDvMOfZSDinJMNCg==",
++      "signed_string_of_original": "torbit-bridge-v1\n1790000000\nn-utf8_0002\n7c1d2e3a-4b5f-4a6b-8c7d-9e0f1a2b3c4d\n52c34f0bb81dc55fdd179307d208211054aa2707dba4ff258b25ce281e5ab72f",
++      "expect": {
++        "signature_valid": true,
++        "timestamp_in_window": true,
++        "status": 200
++      }
++    },
++    {
++      "name": "valid-binary",
++      "description": "Body with all 256 byte values.",
++      "path": "/api/v1/mail/inbound/bridge/7c1d2e3a-4b5f-4a6b-8c7d-9e0f1a2b3c4d",
++      "headers": {
++        "X-Torbit-Timestamp": "1790000000",
++        "X-Torbit-Nonce": "n-binary_0003",
++        "X-Torbit-Signature": "YekW5H7blUUGNL99lugLe6yqZ6XXQYIKKarH62WNs3S5S4vaBmz+O8wJqe1XxSMNY9iuwm8cU1ZApsUNWES5Gw=="
++      },
++      "body_base64": "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8gISIjJCUmJygpKissLS4vMDEyMzQ1Njc4OTo7PD0+P0BBQkNERUZHSElKS0xNTk9QUVJTVFVWV1hZWltcXV5fYGFiY2RlZmdoaWprbG1ub3BxcnN0dXZ3eHl6e3x9fn+AgYKDhIWGh4iJiouMjY6PkJGSk5SVlpeYmZqbnJ2en6ChoqOkpaanqKmqq6ytrq+wsbKztLW2t7i5uru8vb6/wMHCw8TFxsfIycrLzM3Oz9DR0tPU1dbX2Nna29zd3t/g4eLj5OXm5+jp6uvs7e7v8PHy8/T19vf4+fr7/P3+/w==",
++      "signed_string_of_original": "torbit-bridge-v1\n1790000000\nn-binary_0003\n7c1d2e3a-4b5f-4a6b-8c7d-9e0f1a2b3c4d\n40aff2e9d2d8922e47afd4648e6967497158785fbd1da870e7110266bf944880",
++      "expect": {
++        "signature_valid": true,
++        "timestamp_in_window": true,
++        "status": 200
++      }
++    },
++    {
++      "name": "valid-window-edge-past",
++      "description": "Timestamp exactly 300 s before server time is accepted.",
++      "path": "/api/v1/mail/inbound/bridge/7c1d2e3a-4b5f-4a6b-8c7d-9e0f1a2b3c4d",
++      "headers": {
++        "X-Torbit-Timestamp": "1789999700",
++        "X-Torbit-Nonce": "n-edge-past",
++        "X-Torbit-Signature": "YoJfVjOTPjADQuxOjP9HmoG7ByFfgMCJ1eg69BA7eKQEiBvsBq1yWrILyOiEKCcQJFm6lXOAxG44Hlx3aB45GQ=="
++      },
++      "body_base64": "RnJvbTogYUBleGFtcGxlLmNvbQ0KVG86IGJAZXhhbXBsZS5pbnZhbGlkDQpTdWJqZWN0OiBIZWxsbw0KTWVzc2FnZS1JRDogPDFAZXhhbXBsZS5jb20+DQoNCkhpIHRoZXJlLg0K",
++      "signed_string_of_original": "torbit-bridge-v1\n1789999700\nn-edge-past\n7c1d2e3a-4b5f-4a6b-8c7d-9e0f1a2b3c4d\nca8937c296923988645eb7132a9a2d85b3e5828abaf48e8793a3682c159041a8",
++      "expect": {
++        "signature_valid": true,
++        "timestamp_in_window": true,
++        "status": 200
++      }
++    },
++    {
++      "name": "valid-window-edge-future",
++      "description": "Timestamp exactly 300 s after server time is accepted.",
++      "path": "/api/v1/mail/inbound/bridge/7c1d2e3a-4b5f-4a6b-8c7d-9e0f1a2b3c4d",
++      "headers": {
++        "X-Torbit-Timestamp": "1790000300",
++        "X-Torbit-Nonce": "n-edge-future",
++        "X-Torbit-Signature": "TDbTxn09Ajk6qqGwEBBrOtNA2LgiZ1JFU9bK4g8MgxiFJiUV2uRLoZIZkZhottyxkIh30Li3DBqMeSe70D7rnw=="
++      },
++      "body_base64": "RnJvbTogYUBleGFtcGxlLmNvbQ0KVG86IGJAZXhhbXBsZS5pbnZhbGlkDQpTdWJqZWN0OiBIZWxsbw0KTWVzc2FnZS1JRDogPDFAZXhhbXBsZS5jb20+DQoNCkhpIHRoZXJlLg0K",
++      "signed_string_of_original": "torbit-bridge-v1\n1790000300\nn-edge-future\n7c1d2e3a-4b5f-4a6b-8c7d-9e0f1a2b3c4d\nca8937c296923988645eb7132a9a2d85b3e5828abaf48e8793a3682c159041a8",
++      "expect": {
++        "signature_valid": true,
++        "timestamp_in_window": true,
++        "status": 200
++      }
++    },
++    {
++      "name": "invalid-tampered-body",
++      "description": "Body changed after signing.",
++      "path": "/api/v1/mail/inbound/bridge/7c1d2e3a-4b5f-4a6b-8c7d-9e0f1a2b3c4d",
++      "headers": {
++        "X-Torbit-Timestamp": "1790000000",
++        "X-Torbit-Nonce": "n-tamper-0004",
++        "X-Torbit-Signature": "/PmgB0I2LIztzZR7lpJ5jl5xpAdvEYBcYXVuSt86KdV5R+9sjHP0LNWcJxjjHDAGBWfVgQyMa84BOhLp8HDsnQ=="
++      },
++      "body_base64": "RnJvbTogYUBleGFtcGxlLmNvbQ0KVG86IGJAZXhhbXBsZS5pbnZhbGlkDQpTdWJqZWN0OiBIZWxsbw0KTWVzc2FnZS1JRDogPDFAZXhhbXBsZS5jb20+DQoNCkhpIHRoZXJlIQ0K",
++      "signed_string_of_original": "torbit-bridge-v1\n1790000000\nn-tamper-0004\n7c1d2e3a-4b5f-4a6b-8c7d-9e0f1a2b3c4d\nca8937c296923988645eb7132a9a2d85b3e5828abaf48e8793a3682c159041a8",
++      "expect": {
++        "signature_valid": false,
++        "timestamp_in_window": true,
++        "status": 401
++      }
++    },
++    {
++      "name": "invalid-wrong-device-id",
++      "description": "Signed for one device id, delivered to the path of another. Verified with the key registered for the path device.",
++      "path": "/api/v1/mail/inbound/bridge/0f9e8d7c-6b5a-4c3d-9e2f-1a0b9c8d7e6f",
++      "headers": {
++        "X-Torbit-Timestamp": "1790000000",
++        "X-Torbit-Nonce": "n-wrongdev-05",
++        "X-Torbit-Signature": "UDw5PuJUBj83p3SF7eLhlFIVhlMBkpK/pZlxXZolrVPiAuo5fYQNdqYW/tWefC1bz4AuVuBlD2qn6tXHqQIbvA=="
++      },
++      "body_base64": "RnJvbTogYUBleGFtcGxlLmNvbQ0KVG86IGJAZXhhbXBsZS5pbnZhbGlkDQpTdWJqZWN0OiBIZWxsbw0KTWVzc2FnZS1JRDogPDFAZXhhbXBsZS5jb20+DQoNCkhpIHRoZXJlLg0K",
++      "signed_string_of_original": "torbit-bridge-v1\n1790000000\nn-wrongdev-05\n7c1d2e3a-4b5f-4a6b-8c7d-9e0f1a2b3c4d\nca8937c296923988645eb7132a9a2d85b3e5828abaf48e8793a3682c159041a8",
++      "expect": {
++        "signature_valid": false,
++        "timestamp_in_window": true,
++        "status": 401
++      }
++    },
++    {
++      "name": "invalid-wrong-timestamp",
++      "description": "Timestamp header changed after signing (still inside the window).",
++      "path": "/api/v1/mail/inbound/bridge/7c1d2e3a-4b5f-4a6b-8c7d-9e0f1a2b3c4d",
++      "headers": {
++        "X-Torbit-Timestamp": "1790000001",
++        "X-Torbit-Nonce": "n-wrongts-006",
++        "X-Torbit-Signature": "7F7XMk94ay/UZ3gTV5aKxVFZzcj6XAbI7X6LLAh5tU5Dthkx52KAiJrOTSFMONch0U69u0CKfPL99T9cOXzTzw=="
++      },
++      "body_base64": "RnJvbTogYUBleGFtcGxlLmNvbQ0KVG86IGJAZXhhbXBsZS5pbnZhbGlkDQpTdWJqZWN0OiBIZWxsbw0KTWVzc2FnZS1JRDogPDFAZXhhbXBsZS5jb20+DQoNCkhpIHRoZXJlLg0K",
++      "signed_string_of_original": "torbit-bridge-v1\n1790000000\nn-wrongts-006\n7c1d2e3a-4b5f-4a6b-8c7d-9e0f1a2b3c4d\nca8937c296923988645eb7132a9a2d85b3e5828abaf48e8793a3682c159041a8",
++      "expect": {
++        "signature_valid": false,
++        "timestamp_in_window": true,
++        "status": 401
++      }
++    },
++    {
++      "name": "invalid-wrong-nonce",
++      "description": "Nonce header differs from the nonce that was signed.",
++      "path": "/api/v1/mail/inbound/bridge/7c1d2e3a-4b5f-4a6b-8c7d-9e0f1a2b3c4d",
++      "headers": {
++        "X-Torbit-Timestamp": "1790000000",
++        "X-Torbit-Nonce": "n-wrongnonce7",
++        "X-Torbit-Signature": "2NVQzO/e+5rUabkVk4WcXrn6yfYgufXVw1PyG9KWD4IYMGTPcRhxeoERPrBI1lLl6jnUGyNvCj20/wbfpADdkg=="
++      },
++      "body_base64": "RnJvbTogYUBleGFtcGxlLmNvbQ0KVG86IGJAZXhhbXBsZS5pbnZhbGlkDQpTdWJqZWN0OiBIZWxsbw0KTWVzc2FnZS1JRDogPDFAZXhhbXBsZS5jb20+DQoNCkhpIHRoZXJlLg0K",
++      "signed_string_of_original": "torbit-bridge-v1\n1790000000\nn-wrongnonce7\n7c1d2e3a-4b5f-4a6b-8c7d-9e0f1a2b3c4d\nca8937c296923988645eb7132a9a2d85b3e5828abaf48e8793a3682c159041a8",
++      "expect": {
++        "signature_valid": false,
++        "timestamp_in_window": true,
++        "status": 401
++      }
++    },
++    {
++      "name": "invalid-signature-garbage",
++      "description": "Well-formed 64-byte signature that was never produced by the key.",
++      "path": "/api/v1/mail/inbound/bridge/7c1d2e3a-4b5f-4a6b-8c7d-9e0f1a2b3c4d",
++      "headers": {
++        "X-Torbit-Timestamp": "1790000000",
++        "X-Torbit-Nonce": "n-garbage-008",
++        "X-Torbit-Signature": "BwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBwcHBw=="
++      },
++      "body_base64": "RnJvbTogYUBleGFtcGxlLmNvbQ0KVG86IGJAZXhhbXBsZS5pbnZhbGlkDQpTdWJqZWN0OiBIZWxsbw0KTWVzc2FnZS1JRDogPDFAZXhhbXBsZS5jb20+DQoNCkhpIHRoZXJlLg0K",
++      "signed_string_of_original": "torbit-bridge-v1\n1790000000\nn-garbage-008\n7c1d2e3a-4b5f-4a6b-8c7d-9e0f1a2b3c4d\nca8937c296923988645eb7132a9a2d85b3e5828abaf48e8793a3682c159041a8",
++      "expect": {
++        "signature_valid": false,
++        "timestamp_in_window": true,
++        "status": 401
++      }
++    },
++    {
++      "name": "invalid-expired",
++      "description": "Correctly signed, but 301 s in the past.",
++      "path": "/api/v1/mail/inbound/bridge/7c1d2e3a-4b5f-4a6b-8c7d-9e0f1a2b3c4d",
++      "headers": {
++        "X-Torbit-Timestamp": "1789999699",
++        "X-Torbit-Nonce": "n-expired-009",
++        "X-Torbit-Signature": "UPlzcxjJVKuBqGzuKk+eTD1xe1VJtozV8Hy8Z4a2aMJcjZkFIbIZQVuvB6WGKaKxGwb0DKEtnBecla1QyMyuZw=="
++      },
++      "body_base64": "RnJvbTogYUBleGFtcGxlLmNvbQ0KVG86IGJAZXhhbXBsZS5pbnZhbGlkDQpTdWJqZWN0OiBIZWxsbw0KTWVzc2FnZS1JRDogPDFAZXhhbXBsZS5jb20+DQoNCkhpIHRoZXJlLg0K",
++      "signed_string_of_original": "torbit-bridge-v1\n1789999699\nn-expired-009\n7c1d2e3a-4b5f-4a6b-8c7d-9e0f1a2b3c4d\nca8937c296923988645eb7132a9a2d85b3e5828abaf48e8793a3682c159041a8",
++      "expect": {
++        "signature_valid": true,
++        "timestamp_in_window": false,
++        "status": 401
++      }
++    },
++    {
++      "name": "invalid-future",
++      "description": "Correctly signed, but 301 s in the future.",
++      "path": "/api/v1/mail/inbound/bridge/7c1d2e3a-4b5f-4a6b-8c7d-9e0f1a2b3c4d",
++      "headers": {
++        "X-Torbit-Timestamp": "1790000301",
++        "X-Torbit-Nonce": "n-future-0010",
++        "X-Torbit-Signature": "uK7+o7REejPpaSvpjAHkEu5+hKOENgTBDeLA6U6hAzc69kRNbiY2g8fuZ2pAdmpJKakINeHBeFV1cle0xE/wPA=="
++      },
++      "body_base64": "RnJvbTogYUBleGFtcGxlLmNvbQ0KVG86IGJAZXhhbXBsZS5pbnZhbGlkDQpTdWJqZWN0OiBIZWxsbw0KTWVzc2FnZS1JRDogPDFAZXhhbXBsZS5jb20+DQoNCkhpIHRoZXJlLg0K",
++      "signed_string_of_original": "torbit-bridge-v1\n1790000301\nn-future-0010\n7c1d2e3a-4b5f-4a6b-8c7d-9e0f1a2b3c4d\nca8937c296923988645eb7132a9a2d85b3e5828abaf48e8793a3682c159041a8",
++      "expect": {
++        "signature_valid": true,
++        "timestamp_in_window": false,
++        "status": 401
++      }
++    }
++  ]
++}
+diff --git a/server/internal/mailintake/intake.go b/server/internal/mailintake/intake.go
+index f10f6aa..1e8d4d6 100644
+--- a/server/internal/mailintake/intake.go
++++ b/server/internal/mailintake/intake.go
+@@ -40,6 +40,8 @@ const (
+ 	// SourceLocal is a message sent by a mailbox of this instance to one of its own domains (local delivery,
+ 	// spec D11): no SMTP peer and no checks. The receipt's auth is {"local":true}.
+ 	SourceLocal
++	// SourceBridge is a Torbit bridge device (signed HTTPS delivery).
++	SourceBridge
+ )
+ 
+ // Source is how a message arrived; Provider is set for SourceProvider.
+@@ -55,6 +57,8 @@ func (s Source) AsStr() string {
+ 		return "smtp"
+ 	case SourceLocal:
+ 		return "local"
++	case SourceBridge:
++		return "bridge"
+ 	}
+ 	return string(s.Provider)
+ }
+diff --git a/server/internal/mailintake/intake_test.go b/server/internal/mailintake/intake_test.go
+index b62d9ff..f5b4d39 100644
+--- a/server/internal/mailintake/intake_test.go
++++ b/server/internal/mailintake/intake_test.go
+@@ -399,3 +399,44 @@ func TestAHealthTestRecordsItsResultWithoutAReceipt(t *testing.T) {
+ 		}
+ 	})
+ }
++
++func TestAcceptBridgeSourceStoresBridgeAndNeutralAuth(t *testing.T) {
++	testdb.EachBackendNamed(t, "go_bridge_intake_", func(t *testing.T, database *db.Database) {
++		f := newIntakeFixture(t, database, 52_428_800)
++		_, address := f.address(f.first, "bridge.invalid", "member")
++		msg := InboundMessage{
++			Source:     Source{Kind: SourceBridge},
++			Raw:        intakeRaw,
++			MailFrom:   nil,
++			Recipients: []Recipient{to(f.first, address, "bridge:dev-1")},
++			PeerIP:     netip.AddrFrom4([4]byte{0, 0, 0, 0}),
++			Helo:       "bridge:dev-1",
++			TLS:        nil,
++			Auth: mail.AuthOutcome{
++				Spf:   mail.VerdictNone,
++				Dkim:  mail.VerdictNone,
++				Dmarc: mail.DmarcVerdictNone,
++			},
++		}
++		if msg.Source.AsStr() != "bridge" {
++			t.Fatalf("Source.AsStr() = %q, want bridge", msg.Source.AsStr())
++		}
++		ids, err := f.intake.Accept(f.ctx, msg)
++		if err != nil || len(ids) != 1 {
++			t.Fatalf("Accept = (%v, %v), want 1 receipt", ids, err)
++		}
++		var source, authJSON string
++		if err := database.Pool().QueryRowContext(f.ctx,
++			"SELECT source, auth FROM mail_receipts WHERE id = $1", ids[0]).Scan(&source, &authJSON); err != nil {
++			t.Fatal(err)
++		}
++		if source != "bridge" {
++			t.Fatalf("source = %q, want bridge", source)
++		}
++		auth := jsonValue(t, authJSON)
++		dmarc, _ := auth["dmarc"].(map[string]any)
++		if auth["spf"] != "none" || auth["dkim"] != "none" || dmarc["result"] != "none" {
++			t.Fatalf("auth = %s, want neutral spf/dkim/dmarc none", authJSON)
++		}
++	})
++}
+diff --git a/server/internal/mailroutes/bridge.go b/server/internal/mailroutes/bridge.go
+index 80dd703..6828e1a 100644
+--- a/server/internal/mailroutes/bridge.go
++++ b/server/internal/mailroutes/bridge.go
+@@ -6,17 +6,23 @@ package mailroutes
+ // and admins holding mail.manage can revoke any device in the workspace.
+ 
+ import (
++	"context"
+ 	"database/sql"
+ 	"errors"
++	"fmt"
+ 	"log/slog"
+ 	"net/http"
++	"net/netip"
+ 	"strings"
++	"time"
+ 	"unicode/utf8"
+ 
+ 	"github.com/coollabsio/orbit/server/internal/access"
+ 	"github.com/coollabsio/orbit/server/internal/apitokens"
+ 	"github.com/coollabsio/orbit/server/internal/httpx"
++	"github.com/coollabsio/orbit/server/internal/mail"
+ 	"github.com/coollabsio/orbit/server/internal/mailbridge"
++	"github.com/coollabsio/orbit/server/internal/mailintake"
+ 	"github.com/coollabsio/orbit/server/internal/mailstore"
+ 	"github.com/coollabsio/orbit/server/internal/platform/id"
+ 	"github.com/coollabsio/orbit/server/internal/platform/timestamp"
+@@ -26,6 +32,12 @@ import (
+ 
+ func init() {
+ 	addRoutes(
++		// A literal `bridge` segment wins over `/api/v1/mail/inbound/{kind}/{provider_id}`: the bridge is not a provider.
++		route{
++			pattern:      "POST /api/v1/mail/inbound/bridge/{device_id}",
++			handler:      (*handlers).deliverBridgeMessage,
++			undocumented: true,
++		},
+ 		route{
+ 			pattern:      "GET /api/v1/workspaces/{workspace_id}/mail/bridge/devices",
+ 			handler:      (*handlers).listBridgeDevices,
+@@ -273,3 +285,224 @@ func (h *handlers) revokeBridgeDevice(c *httpx.Ctx) error {
+ 	}
+ 	return c.NoContent()
+ }
++
++// deliverBridgeMessage handles POST /api/v1/mail/inbound/bridge/{device_id} (format torbit-bridge-v1).
++// Checks, in order: bridge & mail enabled (404/503), device exists (404/503), device not revoked
++// (401 code=device_revoked), headers present once and well-formed (401), body slot (503) and body
++// read (413 over 2 MiB, 408 timeout, 400 broken), signature (401), timestamp window (401), active
++// non-guest member & active mailbox (401/503), nonce replay (401), then mail intake (503 to retry,
++// forgetting the nonce, or 200 stored).
++func (h *handlers) deliverBridgeMessage(c *httpx.Ctx) error {
++	delivery := h.bridgeDelivery
++	if h.Bridge == nil || delivery == nil {
++		return webhookReply(c, http.StatusNotFound, "not found")
++	}
++	ctx := c.Context()
++	enabled, err := h.Instance.MailEnabled(ctx)
++	if err != nil {
++		slog.Warn("bridge delivery: instance settings", "error", err)
++		return webhookReply(c, http.StatusServiceUnavailable, "try again later")
++	}
++	if !enabled {
++		return webhookReply(c, http.StatusNotFound, "not found")
++	}
++
++	// The device id comes from the URL: never log it verbatim.
++	deviceID := c.Path("device_id")
++	logged := logSafeDeviceID(deviceID)
++	device, err := h.Bridge.Lookup(deviceID)
++	if err != nil {
++		slog.Error("bridge delivery: registry", "error", err)
++		return webhookReply(c, http.StatusServiceUnavailable, "try again later")
++	}
++	if device == nil {
++		slog.Warn("bridge delivery refused: unknown device", "device", logged)
++		return webhookReply(c, http.StatusNotFound, "not found")
++	}
++	if device.RevokedAt != nil {
++		slog.Warn("bridge delivery refused: revoked", "device", logged)
++		// The one 401 that says why: the bridge stops retrying and tells the user to enroll again.
++		return c.JSON(http.StatusUnauthorized, map[string]string{
++			"error":  "device revoked",
++			"code":   "device_revoked",
++			"detail": "This device was revoked. Enroll the bridge again to deliver mail.",
++		})
++	}
++
++	signed, ok := signedDeliveryHeaders(c.R.Header)
++	if !ok {
++		return refuseBridge(c, logged, "malformed headers")
++	}
++
++	release, ok := delivery.BodyPermit(ctx)
++	if !ok {
++		slog.Warn("bridge delivery: no free body slot", "device", logged)
++		return webhookReply(c, http.StatusServiceUnavailable, "try again later")
++	}
++	defer release()
++
++	// The signature covers SHA-256(raw body), so the entire body must be read before verifying.
++	var raw []byte
++	var readErr error
++	rc := http.NewResponseController(c.W)
++	if deadlineErr := rc.SetReadDeadline(time.Now().Add(delivery.ReadTimeout())); deadlineErr == nil {
++		defer func() { _ = rc.SetReadDeadline(time.Time{}) }()
++		raw, readErr = delivery.ReadBodyDirect(c.R.Body)
++	} else {
++		raw, readErr = delivery.ReadBody(ctx, c.R.Body)
++	}
++	if readErr != nil {
++		switch {
++		case errors.Is(readErr, mailbridge.ErrBodyTooLarge):
++			slog.Warn("bridge delivery refused: body over the limit", "device", logged)
++			return webhookReply(c, http.StatusRequestEntityTooLarge, "message too large")
++		case errors.Is(readErr, mailbridge.ErrBodyTimedOut):
++			slog.Warn("bridge delivery: body too slow", "device", logged)
++			return webhookReply(c, http.StatusRequestTimeout, "request timed out")
++		default:
++			slog.Warn("bridge delivery refused: body unreadable", "device", logged)
++			return webhookReply(c, http.StatusBadRequest, "bad request")
++		}
++	}
++
++	signedText := mailbridge.SignedString(signed.TimestampText, signed.Nonce, deviceID, raw)
++	if !mailbridge.SignatureValid(device.PublicKey, signedText, signed.Signature) {
++		return refuseBridge(c, logged, "bad signature")
++	}
++	now := delivery.NowSecs()
++	if !mailbridge.WithinWindow(now, signed.Timestamp) {
++		return refuseBridge(c, logged, "timestamp outside the window")
++	}
++
++	// Checked after signature verification so unauthenticated callers cannot trigger database reads.
++	active, err := h.bridgeOwnerActive(ctx, device)
++	if err != nil {
++		slog.Warn("bridge delivery: owner check", "error", err)
++		return webhookReply(c, http.StatusServiceUnavailable, "try again later")
++	}
++	if !active {
++		return refuseBridge(c, logged, "member or mailbox no longer active")
++	}
++
++	if !delivery.RememberNonce(deviceID, signed.Nonce, now) {
++		return refuseBridge(c, logged, "nonce used before")
++	}
++
++	received := time.Now().UTC().Format("Mon, 2 Jan 2006 15:04:05 +0000")
++	// The only header Orbit adds: where the message came from. No Authentication-Results header:
++	// no sender check ran, and the device signature says nothing about the message's From header.
++	trace := fmt.Sprintf("Received: from torbit-bridge (device %s) by Orbit with HTTPS;\r\n\t%s\r\n", deviceID, received)
++	message := make([]byte, len(trace)+len(raw))
++	copy(message, trace)
++	copy(message[len(trace):], raw)
++
++	_, err = delivery.Intake().Accept(ctx, mailintake.InboundMessage{
++		Source:   mailintake.Source{Kind: mailintake.SourceBridge},
++		Raw:      message,
++		TraceLen: len(trace),
++		MailFrom: nil,
++		Recipients: []mailintake.Recipient{{
++			Kind:        mailintake.RecipientMailbox,
++			WorkspaceID: device.WorkspaceID,
++			AddressID:   device.AddressID,
++			Rcpt:        "bridge:" + deviceID,
++		}},
++		PeerIP: netip.AddrFrom4([4]byte{0, 0, 0, 0}),
++		Helo:   "bridge:" + deviceID,
++		TLS:    nil,
++		Auth:   neutralBridgeAuth(),
++	})
++	if err == nil {
++		return webhookReply(c, http.StatusOK, "stored")
++	}
++	if errors.Is(err, mailintake.ErrTooLarge) {
++		return webhookReply(c, http.StatusRequestEntityTooLarge, "message too large")
++	}
++	// Not stored: forget the nonce so the bridge can retry with the same signed request.
++	delivery.ForgetNonce(deviceID, signed.Nonce)
++	slog.Warn("bridge delivery not stored", "device", logged, "error", err)
++	return webhookReply(c, http.StatusServiceUnavailable, "try again later")
++}
++
++// signedDeliveryHeaders extracts the three X-Torbit-* headers, each required to appear exactly once.
++func signedDeliveryHeaders(headers http.Header) (mailbridge.SignedHeaders, bool) {
++	one := func(name string) (string, bool) {
++		values := headers.Values(name)
++		if len(values) != 1 || !visibleASCII(values[0]) {
++			return "", false
++		}
++		return values[0], true
++	}
++	ts, ok1 := one("X-Torbit-Timestamp")
++	nonce, ok2 := one("X-Torbit-Nonce")
++	sig, ok3 := one("X-Torbit-Signature")
++	if !ok1 || !ok2 || !ok3 {
++		return mailbridge.SignedHeaders{}, false
++	}
++	parsed, err := mailbridge.ParseSignedHeaders(ts, nonce, sig)
++	if err != nil {
++		return mailbridge.SignedHeaders{}, false
++	}
++	return parsed, true
++}
++
++// neutralBridgeAuth returns neutral SPF/DKIM/DMARC verdicts: no sender check ran, so the message is
++// neither marked as passing nor rejected/spammed as a DMARC failure.
++func neutralBridgeAuth() mail.AuthOutcome {
++	return mail.AuthOutcome{
++		Spf:   mail.VerdictNone,
++		Dkim:  mail.VerdictNone,
++		Dmarc: mail.DmarcVerdictNone,
++	}
++}
++
++func refuseBridge(c *httpx.Ctx, loggedDevice, reason string) error {
++	slog.Warn("bridge delivery refused", "device", loggedDevice, "reason", reason)
++	return webhookReply(c, http.StatusUnauthorized, "unauthorized")
++}
++
++const loggedDeviceIDMaxRunes = 64
++
++// logSafeDeviceID sanitizes a URL device_id for logging: truncated to 64 runes (plus "...") and any
++// character outside [A-Za-z0-9_-] replaced with '?'.
++func logSafeDeviceID(deviceID string) string {
++	var b strings.Builder
++	count := 0
++	truncated := false
++	for _, r := range deviceID {
++		if count == loggedDeviceIDMaxRunes {
++			truncated = true
++			break
++		}
++		if (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || (r >= '0' && r <= '9') || r == '-' || r == '_' {
++			b.WriteRune(r)
++		} else {
++			b.WriteByte('?')
++		}
++		count++
++	}
++	if truncated {
++		b.WriteString("...")
++	}
++	return b.String()
++}
++
++func (h *handlers) bridgeOwnerActive(ctx context.Context, device *mailbridge.DeviceRecord) (bool, error) {
++	pool := h.Mail.Database().Pool()
++	actor, err := access.Actor(ctx, pool, device.WorkspaceID, device.UserID)
++	if err != nil {
++		return false, err
++	}
++	if actor == nil {
++		return false, nil
++	}
++	var status string
++	err = pool.QueryRowContext(ctx, "SELECT status FROM mailboxes WHERE id = $1", device.MailboxID).Scan(&status)
++	if errors.Is(err, sql.ErrNoRows) {
++		return false, nil
++	}
++	if err != nil {
++		return false, err
++	}
++	return status == "active", nil
++}
+diff --git a/server/internal/mailroutes/bridge_delivery_test.go b/server/internal/mailroutes/bridge_delivery_test.go
+new file mode 100644
+index 0000000..865980a
+--- /dev/null
++++ b/server/internal/mailroutes/bridge_delivery_test.go
+@@ -0,0 +1,738 @@
++package mailroutes
++
++import (
++	"bytes"
++	"context"
++	"crypto/ecdsa"
++	"crypto/elliptic"
++	"crypto/rand"
++	"crypto/sha256"
++	"crypto/x509"
++	"encoding/base64"
++	"encoding/json"
++	"errors"
++	"io"
++	"net/http"
++	"net/http/httptest"
++	"os"
++	"path/filepath"
++	"strings"
++	"sync/atomic"
++	"testing"
++	"time"
++
++	"github.com/coollabsio/orbit/server/internal/httpx"
++	"github.com/coollabsio/orbit/server/internal/instance"
++	"github.com/coollabsio/orbit/server/internal/mailbridge"
++	"github.com/coollabsio/orbit/server/internal/mailstore"
++	"github.com/coollabsio/orbit/server/internal/platform/db"
++	"github.com/coollabsio/orbit/server/internal/platform/files"
++	"github.com/coollabsio/orbit/server/internal/platform/id"
++	"github.com/coollabsio/orbit/server/internal/platform/timestamp"
++	"github.com/coollabsio/orbit/server/internal/session"
++	"github.com/coollabsio/orbit/server/internal/testdb"
++)
++
++const otherVectorDevice = "0f9e8d7c-6b5a-4c3d-9e2f-1a0b9c8d7e6f"
++
++type deliveryVectorFile struct {
++	NowUnix             int64                `json:"now_unix"`
++	DeviceID            string               `json:"device_id"`
++	PublicKeySPKIBase64 string               `json:"public_key_spki_base64"`
++	PrivateKeyPKCS8B64  string               `json:"private_key_pkcs8_base64"`
++	Vectors             []deliveryVectorCase `json:"vectors"`
++}
++
++type deliveryVectorCase struct {
++	Name       string            `json:"name"`
++	Path       string            `json:"path"`
++	Headers    map[string]string `json:"headers"`
++	BodyBase64 string            `json:"body_base64"`
++	Expect     struct {
++		Status int `json:"status"`
++	} `json:"expect"`
++}
++
++func loadDeliveryVectors(t *testing.T) deliveryVectorFile {
++	t.Helper()
++	raw, err := os.ReadFile(filepath.Join("..", "mailbridge", "testdata", "bridge-vectors.json"))
++	if err != nil {
++		t.Fatalf("read bridge-vectors.json: %v", err)
++	}
++	var vf deliveryVectorFile
++	if err := json.Unmarshal(raw, &vf); err != nil {
++		t.Fatalf("parse bridge-vectors.json: %v", err)
++	}
++	return vf
++}
++
++func (vf deliveryVectorFile) signingKey(t *testing.T) *ecdsa.PrivateKey {
++	t.Helper()
++	der, err := base64.StdEncoding.DecodeString(vf.PrivateKeyPKCS8B64)
++	if err != nil {
++		t.Fatal(err)
++	}
++	parsed, err := x509.ParsePKCS8PrivateKey(der)
++	if err != nil {
++		t.Fatal(err)
++	}
++	key, ok := parsed.(*ecdsa.PrivateKey)
++	if !ok || key.Curve != elliptic.P256() {
++		t.Fatalf("expected P-256 private key")
++	}
++	return key
++}
++
++func signP1363(t *testing.T, key *ecdsa.PrivateKey, msg []byte) string {
++	t.Helper()
++	digest := sha256.Sum256(msg)
++	r, s, err := ecdsa.Sign(rand.Reader, key, digest[:])
++	if err != nil {
++		t.Fatal(err)
++	}
++	var sig [64]byte
++	r.FillBytes(sig[:32])
++	s.FillBytes(sig[32:])
++	return base64.StdEncoding.EncodeToString(sig[:])
++}
++
++type switchableBlobStore struct {
++	*files.LocalBlobStore
++	fail *atomic.Bool
++}
++
++func (s switchableBlobStore) Install(ctx context.Context, upload *files.StagedUpload) (files.StoredObject, error) {
++	if s.fail.Load() {
++		return files.StoredObject{}, &files.IOError{Path: "blobs", Err: errors.New("disk full")}
++	}
++	return s.LocalBlobStore.Install(ctx, upload)
++}
++
++type bridgeDeliveryReq struct {
++	path    string
++	headers [][2]string
++	body    []byte
++}
++
++type bridgeDeliveryFixture struct {
++	t            *testing.T
++	ctx          context.Context
++	database     *db.Database
++	store        *mailstore.Store
++	router       *httpx.Router
++	registry     *mailbridge.Registry
++	registryPath string
++	failBlob     *atomic.Bool
++	vectors      deliveryVectorFile
++	privKey      *ecdsa.PrivateKey
++	workspace    id.ID
++	owner        id.ID
++	member       id.ID
++	ownerCookie  string
++	ownerMailbox id.ID
++	otherMailbox id.ID
++	device       string
++}
++
++type deliveryLimits struct {
++	bodies      int
++	slotWait    time.Duration
++	readTimeout time.Duration
++}
++
++func newBridgeDeliveryFixture(t *testing.T, database *db.Database, registryOn, mailOn bool, limits *deliveryLimits) *bridgeDeliveryFixture {
++	t.Helper()
++	ctx := context.Background()
++	vf := loadDeliveryVectors(t)
++	f := &bridgeDeliveryFixture{
++		t:        t,
++		ctx:      ctx,
++		database: database,
++		failBlob: &atomic.Bool{},
++		vectors:  vf,
++		privKey:  vf.signingKey(t),
++		device:   vf.DeviceID,
++	}
++
++	f.owner = testdb.User(t, database, "owner@example.com")
++	f.workspace = testdb.Workspace(t, database, f.owner, "Orbit")
++	f.member = testdb.User(t, database, "member@example.com")
++	testdb.Member(t, database, f.workspace, f.member, "member")
++	f.ownerCookie = "__Host-orbit_session=" + testdb.Session(t, database, f.owner)
++
++	mailFlag := 0
++	if mailOn {
++		mailFlag = 1
++	}
++	f.exec("UPDATE instance_settings SET mail_enabled = $1 WHERE id = 1", mailFlag)
++
++	blobStore := switchableBlobStore{LocalBlobStore: files.NewLocalBlobStore(t.TempDir()), fail: f.failBlob}
++	uploads := files.NewUploadService(database, blobStore, files.NewAttachmentMutationCoordinator(), files.DefaultUploadLimits())
++	f.store = mailstore.NewStore(database, uploads, rrAppKey)
++	f.registryPath = filepath.Join(t.TempDir(), "bridge", "devices.json")
++	f.registry = mailbridge.NewRegistry(f.registryPath)
++
++	state := &State{
++		Auth:         session.NewAuthenticator(database, session.SecureCookies()),
++		Mail:         f.store,
++		Instance:     instance.NewStore(database),
++		PublicOrigin: "https://orbit.test",
++	}
++	if registryOn {
++		delivery := mailbridge.NewDelivery(f.store).WithFixedNow(vf.NowUnix)
++		if limits != nil {
++			delivery = delivery.WithLimits(limits.bodies, limits.slotWait, limits.readTimeout)
++		}
++		state.Bridge = f.registry
++		state.BridgeDelivery = delivery
++	}
++
++	now := timestamp.Now().Int64()
++	for i, pair := range []struct {
++		user     id.ID
++		deviceID string
++	}{
++		{f.owner, f.device},
++		{f.member, otherVectorDevice},
++	} {
++		mb, err := mailbridge.EnsureBridgeMailbox(ctx, database, f.workspace, pair.user)
++		if err != nil {
++			t.Fatalf("ensure bridge mailbox: %v", err)
++		}
++		if err := f.registry.Add(mailbridge.DeviceRecord{
++			DeviceID:     pair.deviceID,
++			WorkspaceID:  f.workspace,
++			UserID:       pair.user,
++			MembershipID: mb.MembershipID,
++			MailboxID:    mb.MailboxID,
++			AddressID:    mb.AddressID,
++			Name:         "Test",
++			PublicKey:    vf.PublicKeySPKIBase64,
++			CreatedAt:    now,
++		}); err != nil {
++			t.Fatalf("registry.Add: %v", err)
++		}
++		if i == 0 {
++			f.ownerMailbox = mb.MailboxID
++		} else {
++			f.otherMailbox = mb.MailboxID
++		}
++	}
++
++	f.router = httpx.NewRouter()
++	Register(f.router, state)
++	return f
++}
++
++func (f *bridgeDeliveryFixture) exec(query string, args ...any) {
++	f.t.Helper()
++	if _, err := f.database.Pool().ExecContext(f.ctx, query, args...); err != nil {
++		f.t.Fatalf("%s: %v", query, err)
++	}
++}
++
++func (f *bridgeDeliveryFixture) count(query string, args ...any) int64 {
++	f.t.Helper()
++	var n int64
++	if err := f.database.Pool().QueryRowContext(f.ctx, query, args...).Scan(&n); err != nil {
++		f.t.Fatalf("%s: %v", query, err)
++	}
++	return n
++}
++
++func (f *bridgeDeliveryFixture) receipts() int64 {
++	return f.count("SELECT COUNT(*) FROM mail_receipts")
++}
++
++func (f *bridgeDeliveryFixture) vector(name string) (bridgeDeliveryReq, int) {
++	f.t.Helper()
++	for _, v := range f.vectors.Vectors {
++		if v.Name != name {
++			continue
++		}
++		body, err := base64.StdEncoding.DecodeString(v.BodyBase64)
++		if err != nil {
++			f.t.Fatal(err)
++		}
++		var headers [][2]string
++		for k, val := range v.Headers {
++			headers = append(headers, [2]string{k, val})
++		}
++		return bridgeDeliveryReq{path: v.Path, headers: headers, body: body}, v.Expect.Status
++	}
++	f.t.Fatalf("unknown vector %q", name)
++	return bridgeDeliveryReq{}, 0
++}
++
++func (f *bridgeDeliveryFixture) signed(device string, ts int64, nonce string, body []byte) bridgeDeliveryReq {
++	tsStr := strings.TrimSpace(json.Number(string(mustJSONInt(ts))).String())
++	text := mailbridge.SignedString(tsStr, nonce, device, body)
++	sig := signP1363(f.t, f.privKey, []byte(text))
++	return bridgeDeliveryReq{
++		path: "/api/v1/mail/inbound/bridge/" + device,
++		headers: [][2]string{
++			{"X-Torbit-Timestamp", tsStr},
++			{"X-Torbit-Nonce", nonce},
++			{"X-Torbit-Signature", sig},
++		},
++		body: body,
++	}
++}
++
++func mustJSONInt(v int64) []byte {
++	b, _ := json.Marshal(v)
++	return b
++}
++
++func (f *bridgeDeliveryFixture) nowSigned(nonce string, body []byte) bridgeDeliveryReq {
++	return f.signed(f.device, f.vectors.NowUnix, nonce, body)
++}
++
++func (f *bridgeDeliveryFixture) post(req bridgeDeliveryReq) int {
++	status, _ := f.postWith(req, io.NopCloser(bytes.NewReader(req.body)))
++	return status
++}
++
++func (f *bridgeDeliveryFixture) postWith(req bridgeDeliveryReq, body io.ReadCloser) (int, map[string]any) {
++	f.t.Helper()
++	httpReq := httptest.NewRequest(http.MethodPost, req.path, body)
++	httpReq.Header.Set("Content-Type", "message/rfc822")
++	for _, kv := range req.headers {
++		httpReq.Header.Add(kv[0], kv[1])
++	}
++	rec := httptest.NewRecorder()
++	f.router.ServeHTTP(rec, httpReq)
++	var reply map[string]any
++	if err := json.Unmarshal(rec.Body.Bytes(), &reply); err != nil {
++		f.t.Fatalf("status %d invalid JSON %q: %v", rec.Code, rec.Body.String(), err)
++	}
++	if rec.Code == http.StatusUnauthorized && reply["code"] != "device_revoked" {
++		if strings.TrimSpace(rec.Body.String()) != `{"error":"unauthorized"}` {
++			f.t.Fatalf("non-revoked 401 must be neutral: got %q", rec.Body.String())
++		}
++	}
++	return rec.Code, reply
++}
++
++func (f *bridgeDeliveryFixture) ingestAll() {
++	f.t.Helper()
++	rows, err := f.database.Pool().QueryContext(f.ctx, "SELECT id FROM mail_receipts ORDER BY id")
++	if err != nil {
++		f.t.Fatal(err)
++	}
++	var ids []id.ID
++	for rows.Next() {
++		var rid id.ID
++		if err := rows.Scan(&rid); err != nil {
++			f.t.Fatal(err)
++		}
++		ids = append(ids, rid)
++	}
++	_ = rows.Close()
++	for _, rid := range ids {
++		if _, err := f.store.Ingest(f.ctx, rid, timestamp.Now()); err != nil {
++			f.t.Fatalf("ingest %s: %v", rid, err)
++		}
++	}
++}
++
++func (f *bridgeDeliveryFixture) api(path string) map[string]any {
++	f.t.Helper()
++	req := httptest.NewRequest(http.MethodGet, "/api/v1/workspaces/"+f.workspace.String()+"/mail"+path, nil)
++	req.Header.Set("Cookie", f.ownerCookie)
++	rec := httptest.NewRecorder()
++	f.router.ServeHTTP(rec, req)
++	if rec.Code != http.StatusOK {
++		f.t.Fatalf("GET %s = %d: %s", path, rec.Code, rec.Body.String())
++	}
++	var out map[string]any
++	if err := json.Unmarshal(rec.Body.Bytes(), &out); err != nil {
++		f.t.Fatal(err)
++	}
++	return out
++}
++
++func (f *bridgeDeliveryFixture) threads(mailbox id.ID, folder string) []any {
++	page := f.api("/threads?folder=" + folder + "&mailbox_id=" + mailbox.String())
++	items, _ := page["items"].([]any)
++	return items
++}
++
++func TestBridgeDeliveryAllSharedVectors(t *testing.T) {
++	testdb.EachBackendNamed(t, "go_bridge_vec_", func(t *testing.T, database *db.Database) {
++		f := newBridgeDeliveryFixture(t, database, true, true, nil)
++		for _, v := range f.vectors.Vectors {
++			req, want := f.vector(v.Name)
++			if got := f.post(req); got != want {
++				t.Fatalf("vector %s: status = %d, want %d", v.Name, got, want)
++			}
++		}
++		if got := f.receipts(); got != 6 {
++			t.Fatalf("receipts = %d, want 6", got)
++		}
++	})
++}
++
++func TestBridgeDeliveryInboxAttachmentNeutralAuthAndOrigin(t *testing.T) {
++	testdb.EachBackendNamed(t, "go_bridge_inbox_", func(t *testing.T, database *db.Database) {
++		f := newBridgeDeliveryFixture(t, database, true, true, nil)
++		body := []byte("From: Ann <ann@sender.test>\r\nTo: Owner <owner@example.com>\r\n" +
++			"Subject: Quarterly report\r\nMessage-ID: <q1@sender.test>\r\nMIME-Version: 1.0\r\n" +
++			"Content-Type: multipart/mixed; boundary=\"b\"\r\n\r\n" +
++			"--b\r\nContent-Type: text/plain\r\n\r\nThe numbers are attached.\r\n" +
++			"--b\r\nContent-Type: application/pdf\r\nContent-Disposition: attachment; filename=\"report.pdf\"\r\n" +
++			"Content-Transfer-Encoding: base64\r\n\r\nJVBERi0xLjQK\r\n--b--\r\n")
++		status, reply := f.postWith(f.nowSigned("success-nonce-01", body), io.NopCloser(bytes.NewReader(body)))
++		if status != http.StatusOK || reply["error"] != "stored" {
++			t.Fatalf("delivery = %d %v, want 200 stored", status, reply)
++		}
++		f.ingestAll()
++
++		inbox := f.threads(f.ownerMailbox, "inbox")
++		if len(inbox) != 1 {
++			t.Fatalf("inbox len = %d, want 1", len(inbox))
++		}
++		thread0 := inbox[0].(map[string]any)
++		if thread0["subject"] != "Quarterly report" {
++			t.Fatalf("subject = %v", thread0["subject"])
++		}
++		if spam := f.threads(f.ownerMailbox, "spam"); len(spam) != 0 {
++			t.Fatalf("spam len = %d, want 0", len(spam))
++		}
++
++		detail := f.api("/threads/" + thread0["id"].(string))
++		msg := detail["messages"].([]any)[0].(map[string]any)
++		from := msg["from"].(map[string]any)
++		if from["address"] != "ann@sender.test" {
++			t.Fatalf("from = %v", from)
++		}
++		if strings.TrimSpace(msg["body_text"].(string)) != "The numbers are attached." {
++			t.Fatalf("body_text = %q", msg["body_text"])
++		}
++		atts := msg["attachments"].([]any)
++		if len(atts) != 1 || atts[0].(map[string]any)["filename"] != "report.pdf" {
++			t.Fatalf("attachments = %v", atts)
++		}
++		auth := msg["auth"].(map[string]any)
++		if auth["dmarc"] != "none" || auth["spf"] != "none" || auth["dkim"] != "none" {
++			t.Fatalf("auth = %v, want neutral none", auth)
++		}
++
++		var source, helo, rcpt string
++		if err := database.Pool().QueryRowContext(f.ctx,
++			"SELECT r.source, r.helo, p.rcpt FROM mail_receipts r JOIN mail_receipt_recipients p ON p.receipt_id = r.id").
++			Scan(&source, &helo, &rcpt); err != nil {
++			t.Fatal(err)
++		}
++		if source != "bridge" || helo != "bridge:"+f.device || rcpt != "bridge:"+f.device {
++			t.Fatalf("receipt = (source=%q, helo=%q, rcpt=%q)", source, helo, rcpt)
++		}
++	})
++}
++
++func TestBridgeDeliveryIgnoresMessageRecipientsAndForgedAuthHeaders(t *testing.T) {
++	testdb.EachBackendNamed(t, "go_bridge_rcpt_", func(t *testing.T, database *db.Database) {
++		f := newBridgeDeliveryFixture(t, database, true, true, nil)
++		var otherAddr string
++		if err := database.Pool().QueryRowContext(f.ctx,
++			"SELECT a.local_part || '@' || d.name FROM mail_addresses a JOIN mail_domains d ON d.id = a.domain_id WHERE a.mailbox_id = $1",
++			f.otherMailbox).Scan(&otherAddr); err != nil {
++			t.Fatal(err)
++		}
++		body := []byte("Authentication-Results: mx.orbit.test; dmarc=pass header.from=sender.test\r\n" +
++			"From: ann@sender.test\r\nTo: " + otherAddr + "\r\nCc: " + otherAddr + "\r\n" +
++			"Delivered-To: " + otherAddr + "\r\nSubject: Not for you\r\nMessage-ID: <x1@sender.test>\r\n\r\nHello.\r\n")
++		if got := f.post(f.nowSigned("recipients-nonce-02", body)); got != http.StatusOK {
++			t.Fatalf("status = %d, want 200", got)
++		}
++		f.ingestAll()
++		inbox := f.threads(f.ownerMailbox, "inbox")
++		if len(inbox) != 1 {
++			t.Fatalf("owner inbox = %d, want 1", len(inbox))
++		}
++		if n := f.count("SELECT COUNT(*) FROM mail_threads WHERE mailbox_id = $1", f.otherMailbox); n != 0 {
++			t.Fatalf("other mailbox received %d threads, want 0", n)
++		}
++		detail := f.api("/threads/" + inbox[0].(map[string]any)["id"].(string))
++		auth := detail["messages"].([]any)[0].(map[string]any)["auth"].(map[string]any)
++		if auth["dmarc"] != "none" || auth["aligned_domain"] != nil {
++			t.Fatalf("forged auth header leaked: %v", auth)
++		}
++	})
++}
++
++func TestBridgeDeliveryReplayForgedRevokedInactiveAndUnknown(t *testing.T) {
++	testdb.EachBackendNamed(t, "go_bridge_state_", func(t *testing.T, database *db.Database) {
++		f := newBridgeDeliveryFixture(t, database, true, true, nil)
++
++		// Forged request must NOT consume the nonce.
++		valid, _ := f.vector("valid-simple")
++		forged := bridgeDeliveryReq{path: valid.path, headers: valid.headers, body: []byte("tampered")}
++		if got := f.post(forged); got != http.StatusUnauthorized {
++			t.Fatalf("forged = %d, want 401", got)
++		}
++		if got := f.post(valid); got != http.StatusOK {
++			t.Fatalf("valid after forged = %d, want 200", got)
++		}
++		// Replay of the same nonce -> 401.
++		if got := f.post(valid); got != http.StatusUnauthorized {
++			t.Fatalf("replay = %d, want 401", got)
++		}
++		if f.receipts() != 1 {
++			t.Fatalf("receipts = %d, want 1", f.receipts())
++		}
++
++		// Unknown device & uppercase device id -> 404.
++		unknown := "11111111-2222-4333-8444-555555555555"
++		if got := f.post(f.signed(unknown, f.vectors.NowUnix, "unknown-nonce-04", []byte("x"))); got != http.StatusNotFound {
++			t.Fatalf("unknown device = %d, want 404", got)
++		}
++		upper := valid
++		upper.path = "/api/v1/mail/inbound/bridge/" + strings.ToUpper(f.device)
++		if got := f.post(upper); got != http.StatusNotFound {
++			t.Fatalf("uppercase device = %d, want 404", got)
++		}
++
++		// Suspended mailbox -> 401; re-activated -> 200.
++		f.exec("UPDATE mailboxes SET status = 'suspended' WHERE id = $1", f.ownerMailbox)
++		suspendedReq := f.nowSigned("suspend-nonce-001", []byte("Subject: x\r\n\r\ny\r\n"))
++		if got := f.post(suspendedReq); got != http.StatusUnauthorized {
++			t.Fatalf("suspended mailbox = %d, want 401", got)
++		}
++		f.exec("UPDATE mailboxes SET status = 'active' WHERE id = $1", f.ownerMailbox)
++		if got := f.post(suspendedReq); got != http.StatusOK {
++			t.Fatalf("reactivated mailbox = %d, want 200", got)
++		}
++
++		// Demoted to guest -> 401.
++		f.exec("UPDATE memberships SET role = 'guest' WHERE workspace_id = $1 AND user_id = $2", f.workspace, f.member)
++		guestReq := f.signed(otherVectorDevice, f.vectors.NowUnix, "guest-nonce-00001", []byte("x"))
++		if got := f.post(guestReq); got != http.StatusUnauthorized {
++			t.Fatalf("guest device = %d, want 401", got)
++		}
++
++		// Revoked device -> 401 with code == "device_revoked".
++		if _, err := f.registry.Revoke(f.device, timestamp.Now()); err != nil {
++			t.Fatal(err)
++		}
++		revokedReq := f.nowSigned("revoked-nonce-001", []byte("x"))
++		status, reply := f.postWith(revokedReq, io.NopCloser(bytes.NewReader(revokedReq.body)))
++		if status != http.StatusUnauthorized || reply["code"] != "device_revoked" {
++			t.Fatalf("revoked = %d %v, want 401 device_revoked", status, reply)
++		}
++		detail, _ := reply["detail"].(string)
++		if !strings.Contains(detail, "revoked") {
++			t.Fatalf("revoked detail = %q", detail)
++		}
++	})
++}
++
++func TestBridgeDeliveryHeadersSizeFeatureOffAndTransientRetry(t *testing.T) {
++	testdb.EachBackendNamed(t, "go_bridge_edge_", func(t *testing.T, database *db.Database) {
++		f := newBridgeDeliveryFixture(t, database, true, true, nil)
++		valid, _ := f.vector("valid-simple")
++
++		// Missing each required header -> 401.
++		for _, missing := range []string{"X-Torbit-Timestamp", "X-Torbit-Nonce", "X-Torbit-Signature"} {
++			var filtered [][2]string
++			for _, kv := range valid.headers {
++				if !strings.EqualFold(kv[0], missing) {
++					filtered = append(filtered, kv)
++				}
++			}
++			if got := f.post(bridgeDeliveryReq{path: valid.path, headers: filtered, body: valid.body}); got != http.StatusUnauthorized {
++				t.Fatalf("missing %s = %d, want 401", missing, got)
++			}
++		}
++
++		// Duplicate header -> 401.
++		dup := valid
++		dup.headers = append(append([][2]string(nil), valid.headers...), valid.headers[0])
++		if got := f.post(dup); got != http.StatusUnauthorized {
++			t.Fatalf("duplicate header = %d, want 401", got)
++		}
++
++		// Oversized body (> 2 MiB) -> 413; exact 2 MiB -> 200.
++		over := make([]byte, mailbridge.MaxMessageBytes+1)
++		copy(over, "Subject: big\r\n\r\n")
++		if got := f.post(f.nowSigned("big-nonce-000005", over)); got != http.StatusRequestEntityTooLarge {
++			t.Fatalf("over 2 MiB = %d, want 413", got)
++		}
++		exact := over[:mailbridge.MaxMessageBytes]
++		if got := f.post(f.nowSigned("big-nonce-000006", exact)); got != http.StatusOK {
++			t.Fatalf("exact 2 MiB = %d, want 200", got)
++		}
++
++		// Transient 503 storage failure MUST forget the nonce so retry with same nonce succeeds.
++		f.failBlob.Store(true)
++		retryReq := f.nowSigned("transient-nonce-1", []byte("Subject: retry\r\n\r\nhello\r\n"))
++		if got := f.post(retryReq); got != http.StatusServiceUnavailable {
++			t.Fatalf("transient failure = %d, want 503", got)
++		}
++		f.failBlob.Store(false)
++		if got := f.post(retryReq); got != http.StatusOK {
++			t.Fatalf("retry with same nonce after 503 = %d, want 200", got)
++		}
++
++		// Broken body stream -> 400.
++		brokenReq := f.nowSigned("broken-nonce-0001", []byte("Subject: x\r\n"))
++		status, _ := f.postWith(brokenReq, errReadCloser{err: errors.New("connection reset")})
++		if status != http.StatusBadRequest {
++			t.Fatalf("broken body = %d, want 400", status)
++		}
++
++		// Corrupt registry JSON -> 503.
++		if err := os.WriteFile(f.registryPath, []byte("{not json"), 0o600); err != nil {
++			t.Fatal(err)
++		}
++		if got := f.post(f.nowSigned("corrupt-nonce-001", []byte("x"))); got != http.StatusServiceUnavailable {
++			t.Fatalf("corrupt registry = %d, want 503", got)
++		}
++	})
++}
++
++func TestBridgeDeliveryFeatureOffReturns404(t *testing.T) {
++	for _, tc := range []struct {
++		name       string
++		registryOn bool
++		mailOn     bool
++	}{
++		{"registry off", false, true},
++		{"mail off", true, false},
++	} {
++		t.Run(tc.name, func(t *testing.T) {
++			testdb.EachBackendNamed(t, "go_bridge_doff_", func(t *testing.T, database *db.Database) {
++				f := newBridgeDeliveryFixture(t, database, tc.registryOn, tc.mailOn, nil)
++				req, _ := f.vector("valid-simple")
++				if got := f.post(req); got != http.StatusNotFound {
++					t.Fatalf("%s = %d, want 404", tc.name, got)
++				}
++				if f.receipts() != 0 {
++					t.Fatalf("receipts = %d, want 0", f.receipts())
++				}
++			})
++		})
++	}
++}
++
++func TestBridgeDeliveryReadTimeoutAndSlotCap(t *testing.T) {
++	t.Run("stalled body times out with 408 and retries cleanly", func(t *testing.T) {
++		testdb.EachBackendNamed(t, "go_bridge_tmo_", func(t *testing.T, database *db.Database) {
++			f := newBridgeDeliveryFixture(t, database, true, true, &deliveryLimits{
++				bodies:      4,
++				slotWait:    2 * time.Second,
++				readTimeout: 150 * time.Millisecond,
++			})
++			req := f.nowSigned("stall-nonce-00001", []byte("Subject: slow\r\n"))
++			pr, pw := io.Pipe()
++			go func() { _, _ = pw.Write([]byte("Subject: slow\r\n")) }()
++			status, _ := f.postWith(req, pr)
++			_ = pw.Close()
++			if status != http.StatusRequestTimeout {
++				t.Fatalf("stalled body = %d, want 408", status)
++			}
++			if got := f.post(req); got != http.StatusOK {
++				t.Fatalf("retry after 408 = %d, want 200", got)
++			}
++		})
++	})
++
++	t.Run("contended body slot returns 503", func(t *testing.T) {
++		testdb.EachBackendNamed(t, "go_bridge_slot_", func(t *testing.T, database *db.Database) {
++			f := newBridgeDeliveryFixture(t, database, true, true, &deliveryLimits{
++				bodies:      1,
++				slotWait:    100 * time.Millisecond,
++				readTimeout: 2 * time.Second,
++			})
++			pr, pw := io.Pipe()
++			started := make(chan struct{})
++			done := make(chan int, 1)
++			go func() {
++				first := f.nowSigned("hold-nonce-000001", []byte("Subject: hold\r\n"))
++				close(started)
++				st, _ := f.postWith(first, pr)
++				done <- st
++			}()
++			<-started
++			time.Sleep(50 * time.Millisecond)
++			second := f.nowSigned("wait-nonce-000002", []byte("Subject: ok\r\n\r\nx\r\n"))
++			if got := f.post(second); got != http.StatusServiceUnavailable {
++				t.Fatalf("contended slot = %d, want 503", got)
++			}
++			_ = pw.Close()
++			<-done
++		})
++	})
++}
++
++func TestLogSafeDeviceID(t *testing.T) {
++	hostile := "abc\r\nINFO forged line\x1b[31m" + strings.Repeat("x", 500)
++	logged := logSafeDeviceID(hostile)
++	if strings.ContainsAny(logged, "\r\n\x1b ") {
++		t.Fatalf("logSafeDeviceID kept control chars: %q", logged)
++	}
++	if len([]rune(logged)) > 67 {
++		t.Fatalf("logSafeDeviceID too long: %d (%q)", len([]rune(logged)), logged)
++	}
++	if got := logSafeDeviceID(otherVectorDevice); got != otherVectorDevice {
++		t.Fatalf("logSafeDeviceID(%q) = %q", otherVectorDevice, got)
++	}
++}
++
++type errReadCloser struct{ err error }
++
++func (e errReadCloser) Read([]byte) (int, error) { return 0, e.err }
++func (e errReadCloser) Close() error             { return nil }
++
++func TestBridgeDeliveryRealHTTPServerReadDeadline(t *testing.T) {
++	testdb.EachBackendNamed(t, "go_bridge_tcp_", func(t *testing.T, database *db.Database) {
++		f := newBridgeDeliveryFixture(t, database, true, true, &deliveryLimits{
++			bodies:      4,
++			slotWait:    2 * time.Second,
++			readTimeout: 150 * time.Millisecond,
++		})
++		srv := httptest.NewServer(f.router)
++		defer srv.Close()
++
++		// 1. Valid delivery over a real TCP connection exercises SetReadDeadline + ReadBodyDirect.
++		valid, _ := f.vector("valid-simple")
++		req, err := http.NewRequest(http.MethodPost, srv.URL+valid.path, bytes.NewReader(valid.body))
++		if err != nil {
++			t.Fatal(err)
++		}
++		for _, kv := range valid.headers {
++			req.Header.Add(kv[0], kv[1])
++		}
++		resp, err := srv.Client().Do(req)
++		if err != nil {
++			t.Fatal(err)
++		}
++		_ = resp.Body.Close()
++		if resp.StatusCode != http.StatusOK {
++			t.Fatalf("real HTTP valid delivery = %d, want 200", resp.StatusCode)
++		}
++
++		// 2. Stalled chunked body over a real TCP connection triggers SetReadDeadline -> 408.
++		stalled := f.nowSigned("tcp-stall-nonce-1", []byte("Subject: slow\r\n"))
++		pr, pw := io.Pipe()
++		go func() {
++			_, _ = pw.Write([]byte("Subject: slow\r\n"))
++		}()
++		req2, err := http.NewRequest(http.MethodPost, srv.URL+stalled.path, pr)
++		if err != nil {
++			t.Fatal(err)
++		}
++		for _, kv := range stalled.headers {
++			req2.Header.Add(kv[0], kv[1])
++		}
++		resp2, err := srv.Client().Do(req2)
++		_ = pw.Close()
++		if err != nil {
++			t.Fatal(err)
++		}
++		_ = resp2.Body.Close()
++		if resp2.StatusCode != http.StatusRequestTimeout {
++			t.Fatalf("real HTTP stalled delivery = %d, want 408", resp2.StatusCode)
++		}
++	})
++}
+diff --git a/server/internal/mailroutes/routes.go b/server/internal/mailroutes/routes.go
+index ef5e1f5..06960f2 100644
+--- a/server/internal/mailroutes/routes.go
++++ b/server/internal/mailroutes/routes.go
+@@ -49,6 +49,9 @@ type State struct {
+ 	Certificates *mailcert.MailCertificates
+ 	// Bridge is the Torbit bridge device registry (ORBIT_MAIL_BRIDGE_REGISTRY_PATH); nil: bridge routes answer 404.
+ 	Bridge *mailbridge.Registry
++	// BridgeDelivery is the signed delivery state for Bridge (own intake, nonce memory, body limits).
++	// When nil and Bridge is set, Register builds a default mailbridge.NewDelivery(state.Mail).
++	BridgeDelivery *mailbridge.Delivery
+ }
+ 
+ // MailSettings is what the setup page needs from the mail configuration.
+@@ -75,11 +78,16 @@ func addRoutes(routes ...route) { routeTable = append(routeTable, routes...) }
+ 
+ type handlers struct {
+ 	*State
++	bridgeDelivery *mailbridge.Delivery
+ }
+ 
+ // Register adds the mail routes (mail_router).
+ func Register(r *httpx.Router, state *State) {
+-	h := &handlers{State: state}
++	delivery := state.BridgeDelivery
++	if delivery == nil && state.Bridge != nil && state.Mail != nil {
++		delivery = mailbridge.NewDelivery(state.Mail)
++	}
++	h := &handlers{State: state, bridgeDelivery: delivery}
+ 	for _, route := range routeTable {
+ 		handler := func(c *httpx.Ctx) error { return route.handler(h, c) }
+ 		if route.undocumented {
+-- 
+2.54.0 (Apple Git-157)
+

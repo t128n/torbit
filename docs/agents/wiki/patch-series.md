@@ -1,0 +1,8 @@
+# Orbit Patch Series
+
+- **2026-12-08 (`t128n/torbit#39`):** The series on Orbit `v0.6.0` is `0001` Windows portability and service, `0002` GitHub Enterprise host and binding, `0003` manual GitHub App registration, `0004` bridge enrollment, `0005` bridge signed delivery, `0006` web fork notice, `0007` mail frame COOP, `0008` web Pele diagrams. Details are in [patches/README.md](../../../patches/README.md).
+- **2026-12-08 — Lesson: per-ticket checks on partial bases hid a broken series (`t128n/torbit@6b0fc8b`):** Each ticket built and checked its patch on a base without some earlier patches. After merging, `0004` no longer applied (`server/cmd/orbit/devdata_test.go:85`, which `0002` had also changed), `0005` failed with it, and `patches/series` still listed only `0001`, `0006` and `0008`, so `verify.ps1` and CI passed over the other five. An earlier cumulative check reported success because its loop ignored failures. What followed: keep one linear stack (`git am`, then `git format-patch`), make every check stop at the first error and see it fail once, run the Go tests on the whole stack, and let the packaging test compare `patches/series` with the files in `patches/`.
+- **2026-12-08 (post-`6b0fc8b`):** Rebuilt as a linear stack, the series applied to a clean `v0.6.0`. The only textual conflict was the test file above; the combined tree passed the Go tests (without `mail/smtp`) on SQLite and Postgres.
+- **2026-12-08 (post-`6b0fc8b`):** Patch `0004` accepts any personal `orb_*` token of the workspace for device enrollment, listing and revocation without checking its scopes; `t128n/torbit#43` asked for Bearer tokens and named no scope.
+
+Related: [Decisions](decisions.md), [Tooling and CI](tooling-and-ci.md), [Torbit Bridge](torbit-bridge.md).

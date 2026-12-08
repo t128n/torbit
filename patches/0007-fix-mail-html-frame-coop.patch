@@ -1,4 +1,4 @@
-From d25eddbd83ba44983f1c55b7096b4f8b4b9dc442 Mon Sep 17 00:00:00 2001
+From 9e582b1034265f0ccd2200a77d74352c8107276a Mon Sep 17 00:00:00 2001
 From: Torben Haack <t128n@ipv4.8shield.net>
 Date: Tue, 8 Dec 2026 08:39:44 +0100
 Subject: [PATCH] fix(http): set COOP unsafe-none on custom-CSP mail iframe

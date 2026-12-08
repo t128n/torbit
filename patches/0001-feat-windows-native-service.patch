@@ -1,4 +1,4 @@
-From 99ea73c8849098171184861424820e9991b0093c Mon Sep 17 00:00:00 2001
+From dddd4c2e06e707ba788fe9ca71b5efbf8a57c4be Mon Sep 17 00:00:00 2001
 From: Torben Haack <t128n@ipv4.8shield.net>
 Date: Tue, 8 Dec 2026 08:15:11 +0100
 Subject: [PATCH] feat(windows): native Windows service, Windows portability,
@@ -7,7 +7,8 @@ Subject: [PATCH] feat(windows): native Windows service, Windows portability,
 ---
  go.mod                                        |   2 +-
  server/cmd/orbit/clap.go                      |   6 +
- server/cmd/orbit/devdata.go                   |  21 +-
+ server/cmd/orbit/devdata.go                   |  26 +-
+ server/cmd/orbit/devdata_paths_test.go        |  24 ++
  server/cmd/orbit/exec_unix.go                 |   9 +
  server/cmd/orbit/exec_windows.go              |  30 +++
  server/cmd/orbit/main.go                      |  51 +++-
@@ -32,6 +33,7 @@ Subject: [PATCH] feat(windows): native Windows service, Windows portability,
  server/internal/platform/db/lock_unix.go      |  17 ++
  server/internal/platform/db/lock_windows.go   |  36 +++
  server/internal/platform/db/writelock.go      |   3 +
+ server/internal/platform/files/tiered_test.go |   2 +-
  .../platform/observability/observability.go   |  48 +++-
  .../observability/observability_test.go       |  59 +++++
  server/internal/platform/sysdns/sysdns.go     | 102 ++++++++
@@ -42,7 +44,8 @@ Subject: [PATCH] feat(windows): native Windows service, Windows portability,
  server/tools/diffharness/process_unix.go      |  20 ++
  server/tools/diffharness/process_windows.go   |  15 ++
  server/tools/diffharness/servers.go           |   7 +-
- 37 files changed, 1647 insertions(+), 145 deletions(-)
+ 39 files changed, 1677 insertions(+), 146 deletions(-)
+ create mode 100644 server/cmd/orbit/devdata_paths_test.go
  create mode 100644 server/cmd/orbit/exec_unix.go
  create mode 100644 server/cmd/orbit/exec_windows.go
  create mode 100644 server/cmd/orbit/service.go
@@ -107,7 +110,7 @@ index 9942830..22a9503 100644
  }}
  
 diff --git a/server/cmd/orbit/devdata.go b/server/cmd/orbit/devdata.go
-index e8da153..1f0d33b 100644
+index e8da153..eab6f93 100644
 --- a/server/cmd/orbit/devdata.go
 +++ b/server/cmd/orbit/devdata.go
 @@ -291,7 +291,8 @@ func validateResetPaths(cfg config.Config) error {
@@ -130,12 +133,17 @@ index e8da153..1f0d33b 100644
  }
  
  // canonicalizeFuturePath resolves path like canonicalize_future_path: the existing part through its symlinks,
-@@ -313,10 +315,12 @@ func canonicalizeFuturePath(path string) (string, error) {
+@@ -313,10 +315,17 @@ func canonicalizeFuturePath(path string) (string, error) {
  		if err != nil {
  			return "", err
  		}
 -		absolute = cwd + "/" + path
-+		absolute = filepath.Join(cwd, path)
++		if path != "" && os.IsPathSeparator(path[0]) {
++			// Windows: \data is rooted on the current drive without being absolute.
++			absolute = filepath.VolumeName(cwd) + path
++		} else {
++			absolute = filepath.Join(cwd, path)
++		}
  	}
 +	volume := filepath.VolumeName(absolute)
 +	rest := strings.TrimPrefix(absolute, volume)
@@ -145,7 +153,7 @@ index e8da153..1f0d33b 100644
  		switch part {
  		case "", ".":
  		case "..":
-@@ -330,7 +334,7 @@ func canonicalizeFuturePath(path string) (string, error) {
+@@ -330,7 +339,7 @@ func canonicalizeFuturePath(path string) (string, error) {
  	}
  	var missing []string
  	for {
@@ -154,7 +162,7 @@ index e8da153..1f0d33b 100644
  		if _, err := os.Lstat(existing); err == nil {
  			resolved, err := filepath.EvalSymlinks(existing)
  			if err != nil {
-@@ -371,7 +375,7 @@ func databaseShell(data config.DataConfig) error {
+@@ -371,7 +380,7 @@ func databaseShell(data config.DataConfig) error {
  	if err != nil {
  		return failed(errors.New("No such file or directory (os error 2)"))
  	}
@@ -163,7 +171,7 @@ index e8da153..1f0d33b 100644
  	var errno syscall.Errno
  	if errors.As(err, &errno) {
  		return failed(fmt.Errorf("%s (os error %d)", osErrorText(errno), int(errno)))
-@@ -430,6 +434,11 @@ func redactedConfig(cfg config.Config) string {
+@@ -430,6 +439,11 @@ func redactedConfig(cfg config.Config) string {
  	}
  	lines = append(lines, "ORBIT_UPDATE_CHECK="+strconv.FormatBool(!cfg.NoUpdateCheck))
  	lines = append(lines, redactedMailConfig(cfg.Mail)...)
@@ -175,6 +183,36 @@ index e8da153..1f0d33b 100644
  	if cfg.AppKey != nil {
  		lines = append(lines, "ORBIT_APP_KEY=[REDACTED]")
  	}
+diff --git a/server/cmd/orbit/devdata_paths_test.go b/server/cmd/orbit/devdata_paths_test.go
+new file mode 100644
+index 0000000..397e273
+--- /dev/null
++++ b/server/cmd/orbit/devdata_paths_test.go
+@@ -0,0 +1,24 @@
++package main
++
++import (
++	"path/filepath"
++	"strings"
++	"testing"
++
++	"github.com/coollabsio/orbit/server/internal/platform/config"
++)
++
++// On Windows a path such as \data\files is rooted on the current drive without being absolute. The reset
++// deletes that folder, so the check must look there and not below the working directory. On Unix the same
++// layout is simply absolute.
++func TestResetRefusesARootedAttachmentFolderThatHoldsTheDatabase(t *testing.T) {
++	dir := t.TempDir()
++	t.Chdir(t.TempDir())
++	var cfg config.Config
++	cfg.Data.Database = filepath.Join(dir, "files", "orbit.sqlite")
++	cfg.Data.Attachments = strings.TrimPrefix(filepath.Join(dir, "files"), filepath.VolumeName(dir))
++	cfg.Data.Backups = filepath.Join(dir, "backups")
++	if err := validateResetPaths(cfg); err == nil || !strings.HasPrefix(err.Error(), "unsafe attachment path for reset") {
++		t.Fatalf("accepted %s, which holds the database: %v", cfg.Data.Attachments, err)
++	}
++}
 diff --git a/server/cmd/orbit/exec_unix.go b/server/cmd/orbit/exec_unix.go
 new file mode 100644
 index 0000000..4150305
@@ -1937,6 +1975,19 @@ index 6722f11..d7375f7 100644
  		if c < 128 && (c >= 'a' && c <= 'z' || c >= 'A' && c <= 'Z' || c >= '0' && c <= '9' ||
  			strings.ContainsRune("_./:-", c)) {
  			file.WriteRune(c)
+diff --git a/server/internal/platform/files/tiered_test.go b/server/internal/platform/files/tiered_test.go
+index d1db42f..9f42298 100644
+--- a/server/internal/platform/files/tiered_test.go
++++ b/server/internal/platform/files/tiered_test.go
+@@ -25,7 +25,7 @@ func TestStorageKeysAndPaths(t *testing.T) {
+ 		t.Fatal(key)
+ 	}
+ 	path, err := store.Path("blobs/w/ab12-42")
+-	if err != nil || path != "/data/attachments/blobs/w/ab12-42" {
++	if err != nil || path != filepath.FromSlash("/data/attachments/blobs/w/ab12-42") {
+ 		t.Fatal(path, err)
+ 	}
+ 	for _, unsafe := range []string{"/etc/passwd", "../x", "blobs/../../x", "./blobs/x", "blobs/.."} {
 diff --git a/server/internal/platform/observability/observability.go b/server/internal/platform/observability/observability.go
 index d736133..237fa58 100644
 --- a/server/internal/platform/observability/observability.go

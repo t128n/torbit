@@ -73,7 +73,14 @@ Applies (or reverses) the [patch series](../learn/index.md#the-unvendored-overla
 ./scripts/build.ps1 [-RepoPath <string>] [-SkipWeb]
 ```
 
-Builds the Orbit web frontend (`apps/web/dist`) with Bun and compiles `orbit.exe` (`cargo build --locked --release -p orbit-server`) from the patched [overlay](../learn/index.md#the-unvendored-overlay) checkout, embedding `ORBIT_BUILD_REVISION`.
+Builds the Orbit web frontend (`apps/web/dist`) with Bun, then compiles `orbit.exe` with Go from the patched [overlay](../learn/index.md#the-unvendored-overlay) checkout into `target/release/orbit.exe`:
+
+```powershell
+$env:CGO_ENABLED = "0"
+go build -trimpath -tags webdist -ldflags "-s -w -X main.version=<orbit version>" -o target/release/orbit.exe ./server/cmd/orbit
+```
+
+The Orbit version comes from `apps/web/package.json`.
 
 - `-RepoPath`: Orbit checkout directory (default `.work/orbit`).
 - `-SkipWeb`: Skip the Bun web build (only valid if `apps/web/dist` already exists).

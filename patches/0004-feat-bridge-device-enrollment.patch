@@ -1,4 +1,4 @@
-From 760522932ace2ffe96ea796ae0466333c71f982b Mon Sep 17 00:00:00 2001
+From 5a25c8edc517fe8fa9e8f609687372f545ba2699 Mon Sep 17 00:00:00 2001
 From: Torben Haack <t128n@ipv4.8shield.net>
 Date: Tue, 8 Dec 2026 08:29:22 +0100
 Subject: [PATCH] feat(mail): Torbit bridge device enrollment and
@@ -30,10 +30,10 @@ Subject: [PATCH] feat(mail): Torbit bridge device enrollment and
  create mode 100644 server/internal/mailroutes/bridge_test.go
 
 diff --git a/server/cmd/orbit/devdata.go b/server/cmd/orbit/devdata.go
-index 1f0d33b..c0fe40b 100644
+index f286679..8a2b507 100644
 --- a/server/cmd/orbit/devdata.go
 +++ b/server/cmd/orbit/devdata.go
-@@ -510,5 +510,6 @@ func redactedMailConfig(mail config.MailConfig) []string {
+@@ -516,5 +516,6 @@ func redactedMailConfig(mail config.MailConfig) []string {
  	}
  	optional("ORBIT_MAIL_CONTENT_ORIGIN", mail.ContentOrigin)
  	optional("ORBIT_MAIL_ACME_ROOT_CA", text(mail.ACMERootCA))
@@ -41,12 +41,12 @@ index 1f0d33b..c0fe40b 100644
  	return lines
  }
 diff --git a/server/cmd/orbit/devdata_test.go b/server/cmd/orbit/devdata_test.go
-index 7de75c5..cc891c9 100644
+index 23894e3..2748134 100644
 --- a/server/cmd/orbit/devdata_test.go
 +++ b/server/cmd/orbit/devdata_test.go
-@@ -85,3 +85,16 @@ func TestSeedRunsAgainWithoutAddingData(t *testing.T) {
- 		}
- 	})
+@@ -94,3 +94,16 @@ func TestRedactedConfigIncludesGitHubURL(t *testing.T) {
+ 		t.Fatalf("expected default ORBIT_GITHUB_URL in config show:\n%s", out)
+ 	}
  }
 +
 +func TestRedactedConfigIncludesMailBridgeRegistryPathWhenSet(t *testing.T) {
@@ -1898,10 +1898,10 @@ index 39cc488..ef5e1f5 100644
  
  // notReadyDetail is not_ready_detail; the code is the reason's own text (not_ready_code).
 diff --git a/server/internal/platform/config/config.go b/server/internal/platform/config/config.go
-index 71ad515..0f59917 100644
+index 1275bfd..ddeb84a 100644
 --- a/server/internal/platform/config/config.go
 +++ b/server/internal/platform/config/config.go
-@@ -57,6 +57,7 @@ const (
+@@ -60,6 +60,7 @@ const (
  	mailContentOriginEnv      = "ORBIT_MAIL_CONTENT_ORIGIN"
  	mailACMEDirectoryEnv      = "ORBIT_MAIL_ACME_DIRECTORY"
  	mailACMERootCAEnv         = "ORBIT_MAIL_ACME_ROOT_CA"
@@ -1909,7 +1909,7 @@ index 71ad515..0f59917 100644
  	cloudEnv                  = "ORBIT_CLOUD"
  	stripeSecretKeyEnv        = "ORBIT_STRIPE_SECRET_KEY"
  	stripeSecretKeyFileEnv    = "ORBIT_STRIPE_SECRET_KEY_FILE"
-@@ -259,6 +260,9 @@ type MailConfig struct {
+@@ -264,6 +265,9 @@ type MailConfig struct {
  	MaxMessageBytes uint64
  	DNSResolver     netip.AddrPort
  	ContentOrigin   *string
@@ -1919,7 +1919,7 @@ index 71ad515..0f59917 100644
  }
  
  func (m *MailConfig) validate() error {
-@@ -828,6 +832,8 @@ func applyEnvironment(config *Config, env map[string]string) error {
+@@ -840,6 +844,8 @@ func applyEnvironment(config *Config, env map[string]string) error {
  			config.Mail.ACMEDirectory = trimmed
  		case mailACMERootCAEnv:
  			config.Mail.ACMERootCA = value
@@ -1929,7 +1929,7 @@ index 71ad515..0f59917 100644
  			config.AppKey, err = parseAppKey(value)
  		case appKeyFileEnv:
 diff --git a/server/internal/platform/config/config_test.go b/server/internal/platform/config/config_test.go
-index 0e1c981..feea7f5 100644
+index 8d74daa..5c1dcba 100644
 --- a/server/internal/platform/config/config_test.go
 +++ b/server/internal/platform/config/config_test.go
 @@ -205,6 +205,24 @@ func TestLogFileReadsFromEnvironment(t *testing.T) {

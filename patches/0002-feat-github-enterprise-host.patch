@@ -1,4 +1,4 @@
-From 5084e9d1950555a3801bc63dd294f9894c8692df Mon Sep 17 00:00:00 2001
+From 0c0774429c2dfbcdc1788b51c636c09d8ba8fb80 Mon Sep 17 00:00:00 2001
 From: Torben Haack <t128n@ipv4.8shield.net>
 Date: Tue, 8 Dec 2026 08:34:58 +0100
 Subject: [PATCH] feat(github): configurable GitHub Enterprise host, host
@@ -78,10 +78,10 @@ HTTPS_PROXY and NO_PROXY handling on both GitHub API and OAuth clients.
  create mode 100644 server/internal/tasks/github_host_test.go
 
 diff --git a/server/cmd/orbit/devdata.go b/server/cmd/orbit/devdata.go
-index 1f0d33b..615b158 100644
+index eab6f93..f286679 100644
 --- a/server/cmd/orbit/devdata.go
 +++ b/server/cmd/orbit/devdata.go
-@@ -399,6 +399,7 @@ func redactedConfig(cfg config.Config) string {
+@@ -404,6 +404,7 @@ func redactedConfig(cfg config.Config) string {
  	}
  	lines := []string{
  		"ORBIT_ENV=" + cfg.Environment.String(),

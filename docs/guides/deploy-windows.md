@@ -57,7 +57,7 @@ Invoke-WebRequest http://127.0.0.1:8080/health/live -UseBasicParsing
 Run [`install.ps1`](../reference/scripts.md#installps1) from an elevated PowerShell prompt:
 
 ```powershell
-Expand-Archive .\torbit-windows-x86_64-0.5.1+1.zip C:\Temp\torbit
+Expand-Archive .\torbit-windows-x86_64-0.6.0+1.zip C:\Temp\torbit
 Set-Location C:\Temp\torbit
 Copy-Item .\torbit.env.example .\torbit.env
 notepad .\torbit.env
@@ -77,3 +77,7 @@ Get-Service Orbit
 Invoke-WebRequest http://127.0.0.1:8080/health/ready -UseBasicParsing
 Get-Content C:\ProgramData\Torbit\logs\orbit.log -Tail 100
 ```
+
+## 6. Outbound proxy
+
+If the server reaches GitHub only through a proxy, set [`HTTPS_PROXY`](../reference/config.md#https_proxy) (and `NO_PROXY`) in the [env file](../learn/index.md#native-windows-service) and restart the service. The service account does not use the Windows system proxy settings.

@@ -33,6 +33,17 @@ Test-Case 'env example documents the registry path as opt-in' {
     Assert-True ($text -notmatch '(?m)^ORBIT_MAIL_BRIDGE_REGISTRY_PATH=') 'registry path must not be enabled by default'
 }
 
+Test-Case 'patches/series lists every patch file, numbered without gaps' {
+    . (Join-Path $root 'scripts/lib/common.ps1')
+    $series = @(Get-PatchSeries)
+    $files = @(Get-ChildItem (Join-Path $root 'patches') -Filter '*.patch' | ForEach-Object Name | Sort-Object)
+    Assert-True (($series -join ' ') -ceq ($files -join ' ')) "series lists [$($series -join ', ')] but patches/ has [$($files -join ', ')]"
+    for ($i = 0; $i -lt $series.Count; $i++) {
+        $number = '{0:d4}-' -f ($i + 1)
+        Assert-True ($series[$i].StartsWith($number)) "expected patch $number* at position $($i + 1), found $($series[$i])"
+    }
+}
+
 Test-Case 'package zip contains bridge and docs' {
     $tmp = Join-Path ([IO.Path]::GetTempPath()) ('torbit-pkg-' + [guid]::NewGuid())
     try {

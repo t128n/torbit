@@ -30,6 +30,14 @@ If the install path or service flags changed, run [`install.ps1`](../reference/s
 .\install.ps1 -EnvFile C:\ProgramData\Torbit\config\torbit.env
 ```
 
+### Upgrading from Orbit `v0.5.1` (Rust) to `v0.6.0` (Go)
+
+`torbit` `0.6.0+1` is the first release built on the Go server. Upstream states that `v0.6.0` keeps the same environment variables, migrations and backups as `v0.5.1`, so no manual database step is expected. The install layout, [env file](../learn/index.md#native-windows-service), [device registry](../learn/index.md#outlook-bridge) and [`torbit-bridge-v1`](../reference/bridge-signing.md) are unchanged, so enrolled PCs do not enroll again.
+
+- Replace the binary as above; take the backup first.
+- `RUST_LOG` accepts a bare level or directives for Orbit modules only.
+- [`HTTPS_PROXY`](../reference/config.md#https_proxy) in the env file keeps working.
+
 ## 3. Upgrading from `worbit`
 
 When upgrading from `worbit` (prior to `0.4.1+3`):

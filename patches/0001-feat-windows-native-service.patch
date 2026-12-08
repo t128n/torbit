@@ -1,4 +1,4 @@
-From dddd4c2e06e707ba788fe9ca71b5efbf8a57c4be Mon Sep 17 00:00:00 2001
+From d4b88837d01739303c62119c5afbdf818c621773 Mon Sep 17 00:00:00 2001
 From: Torben Haack <t128n@ipv4.8shield.net>
 Date: Tue, 8 Dec 2026 08:15:11 +0100
 Subject: [PATCH] feat(windows): native Windows service, Windows portability,
@@ -26,10 +26,10 @@ Subject: [PATCH] feat(windows): native Windows service, Windows portability,
  server/internal/platform/backup/reader.go     |   3 +-
  server/internal/platform/backup/restore.go    |  79 +++---
  server/internal/platform/config/config.go     |   9 +
- .../internal/platform/config/config_test.go   | 109 +++++++++
- server/internal/platform/config/envfile.go    |  81 +++++++
+ .../internal/platform/config/config_test.go   | 139 +++++++++++
+ server/internal/platform/config/envfile.go    |  85 +++++++
  server/internal/platform/db/db.go             |  50 +++-
- server/internal/platform/db/db_test.go        |  68 ++++++
+ server/internal/platform/db/db_test.go        | 101 ++++++++
  server/internal/platform/db/lock_unix.go      |  17 ++
  server/internal/platform/db/lock_windows.go   |  36 +++
  server/internal/platform/db/writelock.go      |   3 +
@@ -44,7 +44,7 @@ Subject: [PATCH] feat(windows): native Windows service, Windows portability,
  server/tools/diffharness/process_unix.go      |  20 ++
  server/tools/diffharness/process_windows.go   |  15 ++
  server/tools/diffharness/servers.go           |   7 +-
- 39 files changed, 1677 insertions(+), 146 deletions(-)
+ 39 files changed, 1744 insertions(+), 146 deletions(-)
  create mode 100644 server/cmd/orbit/devdata_paths_test.go
  create mode 100644 server/cmd/orbit/exec_unix.go
  create mode 100644 server/cmd/orbit/exec_windows.go
@@ -1532,10 +1532,10 @@ index 4784795..71ad515 100644
  			config.Mail.Enabled, err = parseEnv(key, value, parseBool)
  		case mailHostnameEnv:
 diff --git a/server/internal/platform/config/config_test.go b/server/internal/platform/config/config_test.go
-index 5be9b9b..0e1c981 100644
+index 5be9b9b..ee7e1d9 100644
 --- a/server/internal/platform/config/config_test.go
 +++ b/server/internal/platform/config/config_test.go
-@@ -186,3 +186,112 @@ func TestInstanceGroups(t *testing.T) {
+@@ -186,3 +186,142 @@ func TestInstanceGroups(t *testing.T) {
  		t.Fatal(origins)
  	}
  }
@@ -1648,18 +1648,49 @@ index 5be9b9b..0e1c981 100644
 +		t.Fatalf("explicit env file port = %q, want 9092", env2["ORBIT_PORT"])
 +	}
 +}
++
++// Windows PowerShell 5.1 writes ANSI (Set-Content) or UTF-16 (Out-File) by default. Reading either as UTF-8
++// would silently change a non-ASCII path, so the file is refused.
++func TestEnvironWithFileRefusesAFileThatIsNotUTF8(t *testing.T) {
++	path := filepath.Join(t.TempDir(), "torbit.env")
++	for name, tc := range map[string]struct {
++		contents string
++		line     string
++	}{
++		"ANSI value":   {"ORBIT_ENV=production\r\nORBIT_BACKUPS_PATH=D:\\Sicherungen\\M\xfcller\r\n", ":2: "},
++		"ANSI comment": {"\uFEFF# M\xfcller\nORBIT_ENV=production\n", ":1: "},
++		"UTF-16":       {"\xff\xfeA\x00=\x00b\x00\r\x00\n\x00", ":1: "},
++	} {
++		if err := os.WriteFile(path, []byte(tc.contents), 0o600); err != nil {
++			t.Fatal(err)
++		}
++		_, _, err := EnvironWithFile(path)
++		if err == nil || !strings.Contains(err.Error(), path+tc.line) || !strings.Contains(err.Error(), "UTF-8") {
++			t.Errorf("%s: error = %v, want %s%s... naming UTF-8", name, err, path, tc.line)
++		}
++	}
++
++	if err := os.WriteFile(path, []byte("\uFEFFORBIT_BACKUPS_PATH=D:\\Sicherungen\\Müller\n"), 0o600); err != nil {
++		t.Fatal(err)
++	}
++	env, _, err := EnvironWithFile(path)
++	if err != nil || env["ORBIT_BACKUPS_PATH"] != `D:\Sicherungen\Müller` {
++		t.Fatalf("UTF-8 with BOM: %q, %v", env["ORBIT_BACKUPS_PATH"], err)
++	}
++}
 diff --git a/server/internal/platform/config/envfile.go b/server/internal/platform/config/envfile.go
 new file mode 100644
-index 0000000..55295d1
+index 0000000..a970cdf
 --- /dev/null
 +++ b/server/internal/platform/config/envfile.go
-@@ -0,0 +1,81 @@
+@@ -0,0 +1,85 @@
 +package config
 +
 +import (
 +	"fmt"
 +	"os"
 +	"strings"
++	"unicode/utf8"
 +)
 +
 +// EnvEntry is one parsed KEY=VALUE pair from an Orbit environment file.
@@ -1699,11 +1730,14 @@ index 0000000..55295d1
 +
 +// ParseEnvFile parses KEY=VALUE lines: strips leading UTF-8 BOM, ignores blank lines and # comments,
 +// accepts an optional leading "export ", strips matching outer single or double quotes around values,
-+// and reports path:line errors for lines missing '=' or with an empty key.
++// and reports path:line errors for lines that are not valid UTF-8, are missing '=' or have an empty key.
 +func ParseEnvFile(path, contents string) ([]EnvEntry, error) {
 +	var entries []EnvEntry
 +	lines := strings.Split(contents, "\n")
 +	for index, raw := range lines {
++		if !utf8.ValidString(raw) {
++			return nil, fmt.Errorf("environment file %s:%d: not valid UTF-8; save the file as UTF-8", path, index+1)
++		}
 +		line := strings.TrimSpace(strings.TrimPrefix(strings.TrimSpace(raw), "\uFEFF"))
 +		if line == "" || strings.HasPrefix(line, "#") {
 +			continue
@@ -1736,7 +1770,7 @@ index 0000000..55295d1
 +	return value
 +}
 diff --git a/server/internal/platform/db/db.go b/server/internal/platform/db/db.go
-index c1eb7fb..665b64c 100644
+index c1eb7fb..b5bde84 100644
 --- a/server/internal/platform/db/db.go
 +++ b/server/internal/platform/db/db.go
 @@ -139,8 +139,9 @@ func openSqlite(ctx context.Context, c Config) (*Database, error) {
@@ -1780,13 +1814,13 @@ index c1eb7fb..665b64c 100644
 +// SqliteFileURI formats path and query as a SQLite file: URI. Unix paths keep their file:/... form;
 +// Windows drive paths (C:\..., \\?\C:\...) become file:///C:/... with the drive colon preserved and
 +// backslashes converted to forward slashes; Windows UNC paths (\\server\share\..., \\?\UNC\...) become
-+// file://server/share/....
++// file:////server/share/.... The authority stays empty because SQLite refuses a host name there.
 +func SqliteFileURI(path, query string) string {
 +	var uri string
 +	switch {
 +	case strings.HasPrefix(path, `\\?\UNC\`):
 +		rest := strings.ReplaceAll(path[len(`\\?\UNC\`):], `\`, "/")
-+		uri = "file://" + percentEncodePath(rest)
++		uri = "file:////" + percentEncodePath(rest)
 +	case strings.HasPrefix(path, `\\?\`) && isWindowsDrivePath(path[len(`\\?\`):]):
 +		rest := strings.ReplaceAll(path[len(`\\?\`):], `\`, "/")
 +		uri = "file:///" + rest[:2] + percentEncodePath(rest[2:])
@@ -1795,7 +1829,7 @@ index c1eb7fb..665b64c 100644
 +		uri = "file:///" + slashed[:2] + percentEncodePath(slashed[2:])
 +	case strings.HasPrefix(path, `\\`):
 +		rest := strings.ReplaceAll(path[2:], `\`, "/")
-+		uri = "file://" + percentEncodePath(rest)
++		uri = "file:////" + percentEncodePath(rest)
 +	default:
 +		uri = "file:" + percentEncodePath(path)
 +	}
@@ -1818,10 +1852,21 @@ index c1eb7fb..665b64c 100644
  // characters survive).
  func percentEncodePath(path string) string {
 diff --git a/server/internal/platform/db/db_test.go b/server/internal/platform/db/db_test.go
-index 7832798..0155947 100644
+index 7832798..ec5ed35 100644
 --- a/server/internal/platform/db/db_test.go
 +++ b/server/internal/platform/db/db_test.go
-@@ -110,6 +110,74 @@ func TestWriteLockSQLTakesTheLocksOfTheScopeInOrder(t *testing.T) {
+@@ -2,8 +2,10 @@ package db
+ 
+ import (
+ 	"context"
++	"database/sql"
+ 	"fmt"
+ 	"os"
++	"path/filepath"
+ 	"strings"
+ 	"testing"
+ 	"time"
+@@ -110,6 +112,105 @@ func TestWriteLockSQLTakesTheLocksOfTheScopeInOrder(t *testing.T) {
  	if len(long) != 63 || !strings.HasSuffix(long, "/its.go:7") || !strings.HasPrefix(long, "orbit:") {
  		t.Fatalf("%q (%d bytes)", long, len(long))
  	}
@@ -1878,13 +1923,13 @@ index 7832798..0155947 100644
 +			name:  "windows UNC path",
 +			path:  `\\fileserver\share\torbit\orbit.sqlite`,
 +			query: "mode=rwc",
-+			want:  "file://fileserver/share/torbit/orbit.sqlite?mode=rwc",
++			want:  "file:////fileserver/share/torbit/orbit.sqlite?mode=rwc",
 +		},
 +		{
 +			name:  "windows extended length UNC path",
 +			path:  `\\?\UNC\fileserver\share\my db\orbit.sqlite`,
 +			query: "mode=rwc",
-+			want:  "file://fileserver/share/my%20db/orbit.sqlite?mode=rwc",
++			want:  "file:////fileserver/share/my%20db/orbit.sqlite?mode=rwc",
 +		},
 +	} {
 +		t.Run(tc.name, func(t *testing.T) {
@@ -1892,6 +1937,37 @@ index 7832798..0155947 100644
 +				t.Errorf("SqliteFileURI(%q, %q)\n got: %s\nwant: %s", tc.path, tc.query, got, tc.want)
 +			}
 +		})
++	}
++}
++
++// SQLite refuses a URI with a host name (`file://nas/...`: invalid uri authority), so the driver must open
++// what SqliteFileURI returns for a UNC path, not only match a string. Windows reaches a local temporary file
++// through the administrative share; elsewhere //tmp/x names the same file as /tmp/x, which runs the same
++// URI form against a real file.
++func TestSqliteFileURIOfAUNCPathOpensInTheDriver(t *testing.T) {
++	local := filepath.Join(t.TempDir(), "my db.sqlite")
++	var unc string
++	if volume := filepath.VolumeName(local); volume != "" {
++		unc = `\\localhost\` + strings.TrimSuffix(volume, ":") + "$" + local[len(volume):]
++		if _, err := os.Stat(filepath.Dir(unc)); err != nil {
++			t.Skipf("no administrative share on this host: %v", err)
++		}
++	} else {
++		unc = `\\` + strings.ReplaceAll(strings.TrimPrefix(local, "/"), "/", `\`)
++	}
++	for _, path := range []string{unc, `\\?\UNC\` + unc[2:]} {
++		database, err := sql.Open("sqlite", SqliteFileURI(path, "mode=rwc"))
++		if err != nil {
++			t.Fatal(err)
++		}
++		_, err = database.Exec("CREATE TABLE IF NOT EXISTS t (x)")
++		database.Close()
++		if err != nil {
++			t.Fatalf("%s: %v", SqliteFileURI(path, "mode=rwc"), err)
++		}
++		if _, err := os.Stat(local); err != nil {
++			t.Fatalf("%s opened another file: %v", path, err)
++		}
 +	}
  }
  

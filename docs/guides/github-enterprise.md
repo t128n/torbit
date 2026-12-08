@@ -50,7 +50,7 @@ You must authenticate as a workspace owner or admin, and the server needs an [ap
 
 - `client_id` and `client_secret` are the App's OAuth credentials. Supply both to enable pull request reviews right away, or neither.
 - To let Orbit create the webhook secret, omit `webhook_secret` and send `generate_webhook_secret = $true`. Orbit does not return the generated value, so use this only when you do not need to configure the same secret on GitHub.
-- Unknown fields are rejected. A workspace that already has an App gets `409 github_app_exists`.
+- Unknown fields are rejected. A workspace that already has an App gets `409 github_app_exists`. An App ID that another workspace on the same server has registered gets `409 github_app_id_in_use`.
 
 ## 4. Verify
 

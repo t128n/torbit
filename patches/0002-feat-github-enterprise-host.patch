@@ -1,4 +1,4 @@
-From 0c0774429c2dfbcdc1788b51c636c09d8ba8fb80 Mon Sep 17 00:00:00 2001
+From 1c41d64ea59517304da79c2e9fdcd3aeb17a3af5 Mon Sep 17 00:00:00 2001
 From: Torben Haack <t128n@ipv4.8shield.net>
 Date: Tue, 8 Dec 2026 08:34:58 +0100
 Subject: [PATCH] feat(github): configurable GitHub Enterprise host, host
@@ -2719,11 +2719,11 @@ index 71ad515..1275bfd 100644
  			config.HTTP.Port, err = parseEnv(key, value, parseUint[uint16])
  		case httpBindEnv:
 diff --git a/server/internal/platform/config/config_test.go b/server/internal/platform/config/config_test.go
-index 0e1c981..8d74daa 100644
+index ee7e1d9..31e8e3e 100644
 --- a/server/internal/platform/config/config_test.go
 +++ b/server/internal/platform/config/config_test.go
-@@ -295,3 +295,23 @@ func TestEnvironWithFileOverridesProcessEnvAndStripsEnvFileVar(t *testing.T) {
- 		t.Fatalf("explicit env file port = %q, want 9092", env2["ORBIT_PORT"])
+@@ -325,3 +325,23 @@ func TestEnvironWithFileRefusesAFileThatIsNotUTF8(t *testing.T) {
+ 		t.Fatalf("UTF-8 with BOM: %q, %v", env["ORBIT_BACKUPS_PATH"], err)
  	}
  }
 +

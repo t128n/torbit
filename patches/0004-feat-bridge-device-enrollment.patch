@@ -1,4 +1,4 @@
-From 5a25c8edc517fe8fa9e8f609687372f545ba2699 Mon Sep 17 00:00:00 2001
+From 5aaf639911881814321552dcfb28914f74552276 Mon Sep 17 00:00:00 2001
 From: Torben Haack <t128n@ipv4.8shield.net>
 Date: Tue, 8 Dec 2026 08:29:22 +0100
 Subject: [PATCH] feat(mail): Torbit bridge device enrollment and
@@ -10,9 +10,10 @@ Subject: [PATCH] feat(mail): Torbit bridge device enrollment and
  server/internal/app/bridge_test.go            |  98 ++++
  server/internal/app/mount_mail.go             |   8 +
  server/internal/mailbridge/mailbridge.go      | 435 ++++++++++++++++
- server/internal/mailbridge/mailbridge_test.go | 325 ++++++++++++
- server/internal/mailbridge/rename_other.go    |   9 +
- server/internal/mailbridge/rename_windows.go  |  30 ++
+ server/internal/mailbridge/mailbridge_test.go | 374 ++++++++++++++
+ server/internal/mailbridge/rename_other.go    |  13 +
+ server/internal/mailbridge/rename_windows.go  |  51 ++
+ .../mailbridge/rename_windows_test.go         |  60 +++
  server/internal/maildns/checker.go            |   6 +
  server/internal/maildns/checker_test.go       |  43 ++
  server/internal/mailroutes/bridge.go          | 275 +++++++++++
@@ -20,12 +21,13 @@ Subject: [PATCH] feat(mail): Torbit bridge device enrollment and
  server/internal/mailroutes/routes.go          |  10 +-
  server/internal/platform/config/config.go     |   6 +
  .../internal/platform/config/config_test.go   |  18 +
- 15 files changed, 1742 insertions(+), 2 deletions(-)
+ 16 files changed, 1876 insertions(+), 2 deletions(-)
  create mode 100644 server/internal/app/bridge_test.go
  create mode 100644 server/internal/mailbridge/mailbridge.go
  create mode 100644 server/internal/mailbridge/mailbridge_test.go
  create mode 100644 server/internal/mailbridge/rename_other.go
  create mode 100644 server/internal/mailbridge/rename_windows.go
+ create mode 100644 server/internal/mailbridge/rename_windows_test.go
  create mode 100644 server/internal/mailroutes/bridge.go
  create mode 100644 server/internal/mailroutes/bridge_test.go
 
@@ -203,7 +205,7 @@ index 78bee1a..a57cffc 100644
  		now := func(ctx context.Context) (timestamp.Millis, error) {
 diff --git a/server/internal/mailbridge/mailbridge.go b/server/internal/mailbridge/mailbridge.go
 new file mode 100644
-index 0000000..5abed85
+index 0000000..735872f
 --- /dev/null
 +++ b/server/internal/mailbridge/mailbridge.go
 @@ -0,0 +1,435 @@
@@ -371,7 +373,7 @@ index 0000000..5abed85
 +}
 +
 +func (r *Registry) read() (*registryFile, error) {
-+	data, err := os.ReadFile(r.path)
++	data, err := readFile(r.path)
 +	if errors.Is(err, os.ErrNotExist) {
 +		return &registryFile{Version: registryVersion, Devices: []DeviceRecord{}}, nil
 +	}
@@ -644,10 +646,10 @@ index 0000000..5abed85
 +}
 diff --git a/server/internal/mailbridge/mailbridge_test.go b/server/internal/mailbridge/mailbridge_test.go
 new file mode 100644
-index 0000000..c546a29
+index 0000000..5b31d28
 --- /dev/null
 +++ b/server/internal/mailbridge/mailbridge_test.go
-@@ -0,0 +1,325 @@
+@@ -0,0 +1,374 @@
 +package mailbridge
 +
 +import (
@@ -664,6 +666,7 @@ index 0000000..c546a29
 +	"os"
 +	"path/filepath"
 +	"strings"
++	"sync"
 +	"testing"
 +
 +	"github.com/coollabsio/orbit/server/internal/platform/db"
@@ -897,6 +900,54 @@ index 0000000..c546a29
 +	}
 +}
 +
++// Deliveries look devices up without a lock while a revocation replaces the registry file. On Windows the
++// two collide on the file; neither may surface that.
++func TestRegistryLookupsDuringRevocations(t *testing.T) {
++	reg := NewRegistry(filepath.Join(t.TempDir(), "bridge-registry.json"))
++	devices := make([]string, 50)
++	for i := range devices {
++		devices[i] = id.New().String()
++		record := DeviceRecord{DeviceID: devices[i], WorkspaceID: id.New(), UserID: id.New(), MembershipID: id.New(),
++			MailboxID: id.New(), AddressID: id.New(), PublicKey: testPublicKey}
++		if err := reg.Add(record); err != nil {
++			t.Fatal(err)
++		}
++	}
++
++	done := make(chan struct{})
++	var readers sync.WaitGroup
++	for range 4 {
++		readers.Go(func() {
++			for i := 0; ; i++ {
++				select {
++				case <-done:
++					return
++				default:
++				}
++				found, err := reg.Lookup(devices[i%len(devices)])
++				if err != nil || found == nil {
++					t.Errorf("Lookup during revocations = (%v, %v)", found, err)
++					return
++				}
++			}
++		})
++	}
++	for _, device := range devices {
++		if _, err := reg.Revoke(device, timestamp.Now()); err != nil {
++			t.Errorf("Revoke during lookups: %v", err)
++			break
++		}
++	}
++	close(done)
++	readers.Wait()
++
++	for _, device := range devices {
++		if found, err := reg.Lookup(device); err != nil || found == nil || found.RevokedAt == nil {
++			t.Fatalf("after revocations: (%v, %v)", found, err)
++		}
++	}
++}
++
 +func TestEnsureBridgeMailboxProvisioningAndReuse(t *testing.T) {
 +	testdb.EachBackendNamed(t, "go_bridge_mailbox_", func(t *testing.T, database *db.Database) {
 +		ctx := context.Background()
@@ -975,10 +1026,10 @@ index 0000000..c546a29
 +}
 diff --git a/server/internal/mailbridge/rename_other.go b/server/internal/mailbridge/rename_other.go
 new file mode 100644
-index 0000000..c98d286
+index 0000000..639fbbe
 --- /dev/null
 +++ b/server/internal/mailbridge/rename_other.go
-@@ -0,0 +1,9 @@
+@@ -0,0 +1,13 @@
 +//go:build !windows
 +
 +package mailbridge
@@ -988,12 +1039,16 @@ index 0000000..c98d286
 +func renameFile(src, dst string) error {
 +	return os.Rename(src, dst)
 +}
++
++func readFile(path string) ([]byte, error) {
++	return os.ReadFile(path)
++}
 diff --git a/server/internal/mailbridge/rename_windows.go b/server/internal/mailbridge/rename_windows.go
 new file mode 100644
-index 0000000..b4f28ec
+index 0000000..0c4ebac
 --- /dev/null
 +++ b/server/internal/mailbridge/rename_windows.go
-@@ -0,0 +1,30 @@
+@@ -0,0 +1,51 @@
 +//go:build windows
 +
 +package mailbridge
@@ -1007,22 +1062,109 @@ index 0000000..b4f28ec
 +	"golang.org/x/sys/windows"
 +)
 +
-+// renameFile replaces dst with src, retrying briefly on transient Windows Defender / AV sharing violations.
++// retryBudget bounds the retries of one rename or read; Go's internal robustio uses the same.
++const retryBudget = 2 * time.Second
++
++// renameFile replaces dst with src. Windows refuses that while dst is open without FILE_SHARE_DELETE, which is
++// how Go opens files (a concurrent Lookup), and briefly while Windows Defender or another scanner holds it.
 +func renameFile(src, dst string) error {
-+	delay := 10 * time.Millisecond
-+	for attempt := 0; ; attempt++ {
-+		err := os.Rename(src, dst)
-+		if err == nil || attempt >= 9 || !isTransientSharingError(err) {
++	return retryTransient(func() error { return os.Rename(src, dst) })
++}
++
++// readFile is os.ReadFile, retried while a concurrent replacement of the file makes opening it fail.
++func readFile(path string) (data []byte, err error) {
++	err = retryTransient(func() error {
++		data, err = os.ReadFile(path)
++		return err
++	})
++	return data, err
++}
++
++func retryTransient(operation func() error) error {
++	deadline := time.Now().Add(retryBudget)
++	delay := time.Millisecond
++	for {
++		err := operation()
++		if err == nil || !isTransientSharingError(err) || time.Now().Add(delay).After(deadline) {
 +			return err
 +		}
 +		time.Sleep(delay)
-+		delay = min(delay*2, 250*time.Millisecond)
++		delay = min(delay*2, 100*time.Millisecond)
 +	}
 +}
 +
++// isTransientSharingError includes access denied: it is what Windows answers for a file in use here, and a real
++// permission error only costs the retry budget before it is returned.
 +func isTransientSharingError(err error) bool {
 +	var errno syscall.Errno
-+	return errors.As(err, &errno) && (errno == windows.ERROR_SHARING_VIOLATION || errno == windows.ERROR_LOCK_VIOLATION)
++	return errors.As(err, &errno) && (errno == windows.ERROR_ACCESS_DENIED ||
++		errno == windows.ERROR_SHARING_VIOLATION || errno == windows.ERROR_LOCK_VIOLATION)
++}
+diff --git a/server/internal/mailbridge/rename_windows_test.go b/server/internal/mailbridge/rename_windows_test.go
+new file mode 100644
+index 0000000..327a294
+--- /dev/null
++++ b/server/internal/mailbridge/rename_windows_test.go
+@@ -0,0 +1,60 @@
++//go:build windows
++
++package mailbridge
++
++import (
++	"os"
++	"path/filepath"
++	"testing"
++	"time"
++)
++
++// os.Open does not share FILE_SHARE_DELETE, so while a lookup holds the registry open Windows refuses to
++// rename over it.
++func TestRenameFileWaitsForAReaderAndGivesUp(t *testing.T) {
++	dir := t.TempDir()
++	src, dst := filepath.Join(dir, "new"), filepath.Join(dir, "registry")
++	for _, path := range []string{src, dst} {
++		if err := os.WriteFile(path, []byte(filepath.Base(path)), 0o600); err != nil {
++			t.Fatal(err)
++		}
++	}
++
++	reader, err := os.Open(dst)
++	if err != nil {
++		t.Fatal(err)
++	}
++	released := make(chan struct{})
++	go func() {
++		defer close(released)
++		time.Sleep(200 * time.Millisecond)
++		reader.Close()
++	}()
++	if err := renameFile(src, dst); err != nil {
++		t.Fatalf("rename while a reader held the target for 200ms: %v", err)
++	}
++	<-released
++	if data, err := os.ReadFile(dst); err != nil || string(data) != "new" {
++		t.Fatalf("target = %q, %v", data, err)
++	}
++
++	// A handle that stays open ends in the error, not in an endless retry.
++	if err := os.WriteFile(src, []byte("newer"), 0o600); err != nil {
++		t.Fatal(err)
++	}
++	held, err := os.Open(dst)
++	if err != nil {
++		t.Fatal(err)
++	}
++	defer held.Close()
++	done := make(chan error, 1)
++	go func() { done <- renameFile(src, dst) }()
++	select {
++	case err := <-done:
++		if err == nil {
++			t.Fatal("rename over a held file succeeded")
++		}
++	case <-time.After(30 * time.Second):
++		t.Fatal("rename did not give up")
++	}
 +}
 diff --git a/server/internal/maildns/checker.go b/server/internal/maildns/checker.go
 index 86dde47..9cacf65 100644
@@ -1929,7 +2071,7 @@ index 1275bfd..ddeb84a 100644
  			config.AppKey, err = parseAppKey(value)
  		case appKeyFileEnv:
 diff --git a/server/internal/platform/config/config_test.go b/server/internal/platform/config/config_test.go
-index 8d74daa..5c1dcba 100644
+index 31e8e3e..81f6376 100644
 --- a/server/internal/platform/config/config_test.go
 +++ b/server/internal/platform/config/config_test.go
 @@ -205,6 +205,24 @@ func TestLogFileReadsFromEnvironment(t *testing.T) {

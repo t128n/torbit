@@ -105,7 +105,12 @@ mod tests {
     #[test]
     fn every_rune_tooling_flag_is_listed() {
         // Debug builds (and release builds with the `tooling` feature) see Rune's full table;
-        // a Rune bump that adds a flag fails here, not as a hang in CI.
+        // a Rune bump that adds a flag fails here, not as a hang in CI. Release tests without
+        // the feature get an empty table from Rune, so the macOS `bridge` job's debug tests are
+        // the drift gate; the release guard itself is exercised by the Windows binary probe.
+        if !AVAILABLE {
+            return;
+        }
         let flags = rune::tooling::flags();
         assert!(flags.len() > 20, "Rune's flag table should be visible in this build");
         for flag in flags {

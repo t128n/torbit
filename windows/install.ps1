@@ -159,7 +159,12 @@ if ($null -eq $AppKeyValue) {
     }
     if (-not $AppKeyFileConfigured) {
         # The env file did not name a key file, so point it at the generated one.
-        $contents = [System.IO.File]::ReadAllText($ConfigPath)
+        # Strict UTF-8: a lenient read would replace the bytes of an ANSI file and write the damage back.
+        try {
+            $contents = [System.IO.File]::ReadAllText($ConfigPath, (New-Object System.Text.UTF8Encoding($false, $true)))
+        } catch {
+            throw "Cannot read $ConfigPath as UTF-8; save it as UTF-8 and rerun install.ps1. $($_.Exception.Message)"
+        }
         if ($contents.Length -gt 0 -and -not ($contents.EndsWith("`n") -or $contents.EndsWith("`r"))) {
             $contents += [Environment]::NewLine
         }

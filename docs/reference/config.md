@@ -10,7 +10,7 @@ Hand-written reference for `torbit`-specific environment variables and [`upstrea
 ORBIT_ENV_FILE=C:\ProgramData\Torbit\config\torbit.env
 ```
 
-Path to the [env file](../learn/index.md#native-windows-service) loaded by every `orbit.exe` command; `--env-file <path>` does the same and wins over this variable. Values in the file replace process environment variables. [`install.ps1`](scripts.md#installps1) records the path as `--env-file` in the [native Windows Service](../learn/index.md#native-windows-service) launch arguments; set the variable in your shell before running `orbit.exe` CLI commands manually.
+Path to the [env file](../learn/index.md#native-windows-service) loaded by every `orbit.exe` command; `--env-file <path>` does the same and wins over this variable. Values in the file replace process environment variables. Save the file as UTF-8, with or without a byte order mark; `orbit.exe` refuses a file that is not valid UTF-8, such as the ANSI output of `Set-Content` in Windows PowerShell 5.1 when it holds non-ASCII characters. [`install.ps1`](scripts.md#installps1) records the path as `--env-file` in the [native Windows Service](../learn/index.md#native-windows-service) launch arguments; set the variable in your shell before running `orbit.exe` CLI commands manually.
 
 ### `ORBIT_GITHUB_URL`
 

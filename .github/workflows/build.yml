@@ -25,6 +25,7 @@ jobs:
 
   bridge:
     runs-on: macos-latest
+    timeout-minutes: 20
     defaults:
       run:
         working-directory: packages/torbit-bridge
@@ -35,6 +36,9 @@ jobs:
         with:
           workspaces: |
             packages/torbit-bridge -> target
+      # Debug, not release: `--list-scenes` is Rune tooling, which release builds omit, so a
+      # release binary treats it as an app argument and opens the window instead. Tests and
+      # the binary share this one debug profile.
       - run: cargo test --locked
       - run: cargo build --locked
       - name: Verify headless Rune scenes
@@ -131,7 +135,7 @@ jobs:
         run: |
           Push-Location packages/torbit-bridge
           try {
-            cargo test --locked
+            cargo test --locked --release
             if ($LASTEXITCODE -ne 0) { throw "bridge tests failed" }
           } finally { Pop-Location }
           ./scripts/build-bridge.ps1
@@ -139,8 +143,18 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw "torbit-bridge version failed" }
           & ./packages/torbit-bridge/dist/torbit-bridge.exe help | Out-Null
           if ($LASTEXITCODE -ne 0) { throw "torbit-bridge help failed" }
-          # --list-scenes is left to the macOS bridge job: on this runner the step hung
-          # after `version` until it was cancelled (run 48029084099, issue #49).
+          # The release binary has no Rune tooling, so `--list-scenes` must be refused fast
+          # instead of opening the UI and hanging (run 48029084099, issue #49). Bounded, so a
+          # regression fails this step instead of running it to the 30 minute limit.
+          $probe = Start-Process -FilePath ./packages/torbit-bridge/dist/torbit-bridge.exe `
+            -ArgumentList '--list-scenes' -NoNewWindow -PassThru
+          if (-not $probe.WaitForExit(30000)) {
+            $probe.Kill()
+            throw "torbit-bridge --list-scenes hung on a release build"
+          }
+          if ($probe.ExitCode -eq 0) {
+            throw "torbit-bridge --list-scenes must exit non-zero without Rune tooling"
+          }
 
       - name: Package
         shell: pwsh

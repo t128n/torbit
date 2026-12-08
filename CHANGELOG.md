@@ -1,5 +1,12 @@
 # Changelog
 
+## Unreleased
+
+- Cut `torbit-bridge` build time: 540 → 511 locked dependencies and a 3.1 GB → 2.3 GB dev target dir, via `debug = "line-tables-only"` for the dev/test profiles and a trimmed Rune feature set (no SVG/AVIF/Ogg/Hunspell, which the bridge never renders).
+- Run the Windows bridge tests with `cargo test --release` so CI compiles the Rune/wgpu tree once instead of once per profile, and pass `--locked` in `build-bridge.ps1`.
+- Stop `torbit-bridge --list-scenes` and Rune's other agent-tooling flags from opening the desktop UI in a release build: `main` refuses them with exit 2, `--features tooling` keeps them available, and both Windows workflows probe the release binary under a 30 s bound. This is the hang that stalled Windows CI for 47 minutes (issue #49).
+- Pin Rust `1.98.1` for the whole repo in `rust-toolchain.toml` (and `.mise.toml` for mise) instead of relying on the developer's default toolchain.
+
 ## 0.6.0+1
 
 - Rebase onto upstream Orbit `v0.6.0`, which rewrote the server in Go. `orbit.exe` is now built with Go `1.27.3` without CGO; Rust is only needed for `torbit-bridge`.

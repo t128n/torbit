@@ -9,7 +9,7 @@ Reproducible Windows builds of [Orbit](https://github.com/coollabsio/orbit) with
 
 - a **native Windows Service** (`orbit service install`), no WinSW or NSSM;
 - **GitHub Enterprise** host support (GHES and GHEC with data residency);
-- an optional **Outlook bridge** (`torbit-bridge.exe`) for classic desktop Outlook.
+- an optional **Outlook bridge** (`torbit-bridge.exe`) that delivers a user's Outlook mail through [`msoutlook-mcp`](https://github.com/t128n/msoutlook-mcp).
 
 Orbit's server is written in Go; the Outlook bridge is written in Rust.
 

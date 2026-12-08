@@ -47,21 +47,47 @@ Standard Go proxy variables (`HTTPS_PROXY`, `HTTP_PROXY`, `NO_PROXY`) for outbou
 
 ## Bridge environment variables
 
+The [Outlook bridge](../learn/index.md#outlook-bridge) has no settings file of its own to edit: `config.json` in the [bridge folder](bridge-cli.md#files) is written by [`setup`](bridge-cli.md#setup). These variables change its behavior. Empty values count as unset for the bridge folder and `msoutlook-mcp` variables.
+
 ### `TORBIT_SESSION_TOKEN`
 
 ```powershell
-$env:TORBIT_SESSION_TOKEN = "<__Host-orbit_session cookie value>"
+$env:TORBIT_SESSION_TOKEN = "your_session_cookie_value"
 ```
 
-Non-interactive alternative to `--session-token` for [`torbit-bridge setup`](bridge-cli.md#setup) and [`revoke`](bridge-cli.md#revoke) during [Outlook bridge](../learn/index.md#outlook-bridge) enrollment.
+Non-interactive alternative to `--session-token` (the `__Host-orbit_session` cookie value) for [`torbit-bridge setup`](bridge-cli.md#setup) and [`revoke`](bridge-cli.md#revoke) during [Outlook bridge](../learn/index.md#outlook-bridge) enrollment. An API token from `--api-token` or [`TORBIT_API_TOKEN`](#torbit_api_token) takes precedence.
 
 ### `TORBIT_API_TOKEN`
 
 ```powershell
-$env:TORBIT_API_TOKEN = "<orbit api token>"
+$env:TORBIT_API_TOKEN = "your_api_token"
 ```
 
-Non-interactive alternative to `--api-token` for [`torbit-bridge setup`](bridge-cli.md#setup) and [`revoke`](bridge-cli.md#revoke) during [Outlook bridge](../learn/index.md#outlook-bridge) enrollment.
+Non-interactive alternative to `--api-token` for [`torbit-bridge setup`](bridge-cli.md#setup) and [`revoke`](bridge-cli.md#revoke) during [Outlook bridge](../learn/index.md#outlook-bridge) enrollment. It takes precedence over both session token sources.
+
+### `TORBIT_BRIDGE_HOME`
+
+```powershell
+$env:TORBIT_BRIDGE_HOME = "D:\torbit-bridge"
+```
+
+Moves the [bridge folder](../learn/index.md#outlook-bridge) (config, state, log, and key) to this directory. It doesn't move the binary that [`install`](bridge-cli.md#install) copies. The [logon task](../learn/index.md#outlook-bridge) sees the variable only if you set it as a user environment variable.
+
+### `MSOUTLOOK_MCP_BIN`
+
+```powershell
+$env:MSOUTLOOK_MCP_BIN = "node"
+```
+
+Program the [Outlook bridge](../learn/index.md#outlook-bridge) starts as its `msoutlook-mcp` server (default `msoutlook-mcp`, found on `PATH`). A build from source has no `msoutlook-mcp.exe`, so the [quick start](../quick-starts/bridge.md#1-install-msoutlook-mcp) sets this to `node`.
+
+### `MSOUTLOOK_MCP_ARGS`
+
+```powershell
+$env:MSOUTLOOK_MCP_ARGS = "C:\Tools\msoutlook-mcp\dist\index.js"
+```
+
+Arguments for [`MSOUTLOOK_MCP_BIN`](#msoutlook_mcp_bin) when the [Outlook bridge](../learn/index.md#outlook-bridge) starts it. The bridge splits the value at whitespace and doesn't interpret quotes, so a path with spaces doesn't work.
 
 ## Repository files
 

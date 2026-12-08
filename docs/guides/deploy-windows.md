@@ -68,7 +68,15 @@ Back up `C:\ProgramData\Torbit\config\app.key` immediately; see [Native Windows 
 
 ## 4. Offline and air-gapped bridge installs
 
-If users will run the [Outlook bridge](../learn/index.md#outlook-bridge) in an offline environment, mirror `msoutlook-mcp.exe` (0.2.0 or later) next to `torbit-windows-x86_64-<version>.zip` on internal media, then install and verify `msoutlook-mcp` on each PC before running [`torbit-bridge setup`](../reference/bridge-cli.md#setup).
+A PC that runs the [Outlook bridge](../learn/index.md#outlook-bridge) can be installed from internal media, but it can't run air-gapped: `msoutlook-mcp` needs Microsoft's sign-in and Graph endpoints, and the bridge needs your Orbit server.
+
+`msoutlook-mcp` 0.3.x publishes no binaries. If your PCs can't reach GitHub or the npm registry, prepare a copy on a connected Windows machine:
+
+1. Build `msoutlook-mcp` as in [step 1 of the bridge quick start](../quick-starts/bridge.md#1-install-msoutlook-mcp).
+2. Copy the whole `C:\Tools\msoutlook-mcp` folder, including `node_modules`, to internal media next to `torbit-windows-x86_64-<version>.zip`.
+3. Add the installers for Node.js 20 or later and, where it is missing, Microsoft Edge.
+
+On each PC, install Node.js, copy the folder to the same path, and continue the quick start from the `config.json` step.
 
 ## 5. Verify production health
 

@@ -93,7 +93,7 @@ The Orbit version comes from `apps/web/package.json`.
 
 Compiles the [Outlook bridge](../learn/index.md#outlook-bridge) (`packages/torbit-bridge/`, Rust + Rune) with Cargo into a single Windows executable at `packages/torbit-bridge/dist/torbit-bridge.exe`.
 
-- `-Version`: Embedded version string (defaults to `VERSION`).
+- `-Version`: Version shown in the build output (defaults to `VERSION`). The version embedded in the executable comes from `packages/torbit-bridge/Cargo.toml`.
 
 ### `package.ps1`
 

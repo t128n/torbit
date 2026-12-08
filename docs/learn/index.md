@@ -1,10 +1,10 @@
 # Learn torbit
 
-`torbit` packages [Orbit](https://github.com/coollabsio/orbit) for Windows Server and enterprise environments. Upstream Orbit targets Linux containers and `github.com`. Running it on Windows Server with GitHub Enterprise and classic desktop Outlook introduces four gaps:
+`torbit` packages [Orbit](https://github.com/coollabsio/orbit) for Windows Server and enterprise environments. Upstream Orbit targets Linux containers and `github.com`. Running it on Windows Server with GitHub Enterprise and Outlook mail introduces four gaps:
 
 - Windows Server needs a service registered directly with the Service Control Manager (`SCM`), without wrapper processes.
 - Enterprise GitHub instances use custom hosts (`ghe.example.com` or `*.ghe.com`) instead of `github.com`.
-- Desktop Outlook users need mail delivered into Orbit without a Microsoft 365 app registration.
+- Outlook users need mail delivered into Orbit without a Microsoft 365 app registration.
 - Maintaining those changes in a vendored fork drifts from upstream and hides what changed.
 
 `torbit` solves these four problems with an unvendored overlay, an unmanaged schema convention, a native Windows Service, host binding, and a signed Outlook bridge.
@@ -86,17 +86,22 @@ See [Configure GitHub Enterprise](../guides/github-enterprise.md) to set up a Gi
 
 ## Outlook bridge
 
-Classic desktop Outlook exposes its mailbox only via COM inside a signed-in user's Windows session. Organizations without a Microsoft 365 app registration cannot pull that mail from a server.
+A server needs a Microsoft 365 app registration to read a mailbox on its own. Organizations that don't grant one can still read mail as the signed-in user, on that user's PC.
 
-The **Outlook bridge** (`torbit-bridge.exe`) runs as a per-user **logon task** on the user's PC, reads classic Outlook through the local **msoutlook-mcp** daemon, and posts raw MIME messages over HTTPS to Orbit.
+The **Outlook bridge** (`torbit-bridge.exe`) runs on that PC. It reads the inbox through **msoutlook-mcp** and posts each message as MIME over HTTPS to Orbit.
 
-- **msoutlook-mcp** (`msoutlook-mcp.exe` 0.2.0+) owns the single COM session to classic Outlook and runs in its own per-user **logon task**.
-- **Enrollment** ([`torbit-bridge setup`](../reference/bridge-cli.md#setup)), authenticated with a session cookie or a personal API token, generates an ECDSA P-256 key in Windows CNG and registers the **device** public key in Orbit's **device registry** ([`ORBIT_MAIL_BRIDGE_REGISTRY_PATH`](../reference/config.md#orbit_mail_bridge_registry_path)).
+- **msoutlook-mcp** (0.3.0 or later) signs in to Microsoft through a browser and reads mail from Microsoft Graph. The bridge starts it as a child process and talks to it over stdio, so there is no daemon or local port, and desktop Outlook isn't involved.
+- **Enrollment** ([`torbit-bridge setup`](../reference/bridge-cli.md#setup)), authenticated with a session cookie or a personal API token, creates an ECDSA P-256 key file in the **bridge folder** and registers the **device** public key in Orbit's **device registry** ([`ORBIT_MAIL_BRIDGE_REGISTRY_PATH`](../reference/config.md#orbit_mail_bridge_registry_path)).
+- A **sweep** lists inbox mail since the last one and delivers what it hasn't handled yet. The [desktop app](../reference/bridge-cli.md#desktop-app) sweeps every 60 seconds, and the **logon task** starts the app when you sign in. [`torbit-bridge run`](../reference/bridge-cli.md#run) does the same in a terminal.
 - Every delivery is signed using the [`torbit-bridge-v1`](../reference/bridge-signing.md) **bridge wire format** with a timestamp and nonce to prevent replay.
+
+The device key is an unencrypted file. Anyone who can read the bridge folder can sign deliveries as that device until it is revoked.
 
 <details>
 <summary>Aside: why deliveries record neutral authentication verdicts</summary>
 
-A bridge signature proves which enrolled **device** sent the HTTP request, not who authored the email. Orbit therefore stores bridge-delivered messages with neutral SPF, DKIM, and DMARC verdicts (`none`) and preserves the original transport headers verbatim without re-evaluating them.
+A bridge signature proves which enrolled **device** sent the HTTP request, not who authored the email. Orbit therefore stores bridge-delivered messages with neutral SPF, DKIM, and DMARC verdicts (`none`).
+
+The bridge also rebuilds each message from the fields `msoutlook-mcp` returns. It writes its own `Date` and `Message-ID`, and it forwards neither the original transport headers nor `Cc` recipients.
 
 </details>

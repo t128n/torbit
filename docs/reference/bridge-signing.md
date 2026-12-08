@@ -61,7 +61,7 @@ The server caches `(device_id, nonce)` pairs in memory for at least `600` second
 11. Store through mail intake pipeline              -> 503 on error, 200 on success
 ```
 
-The bridge treats `200` as done, retries `503` and `408` with backoff, and treats `400`, `401`, `404`, and `413` as permanent for that message. See [Outlook bridge](../learn/index.md#outlook-bridge).
+The bridge treats `200` as done. It retries network errors, `408`, `429`, and any `5xx` with backoff, and records every other status as permanent for that message. See [Outlook bridge](../learn/index.md#outlook-bridge).
 
 ### Authentication results and test vectors
 
@@ -71,4 +71,4 @@ Bridge:     cargo test --locked                  (in packages/torbit-bridge/)
 Server:     go test ./server/internal/mailbridge (in the patched Orbit checkout)
 ```
 
-The server tests use a copy of the vectors that patch `0005` carries; regenerate both together. Bridge deliveries store neutral SPF, DKIM, and DMARC verdicts (`none`) and preserve original transport headers verbatim. See [Outlook bridge](../learn/index.md#outlook-bridge) for why.
+The server tests use a copy of the vectors that patch `0005` carries; regenerate both together. Bridge deliveries store neutral SPF, DKIM, and DMARC verdicts (`none`). The server doesn't rewrite the message; the current bridge builds it without the original transport headers. See [Outlook bridge](../learn/index.md#outlook-bridge) for why.

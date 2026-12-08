@@ -2,26 +2,38 @@
 
 Hand-written reference for every `torbit-bridge` command in [`packages/torbit-bridge/src/cli.rs`](../../packages/torbit-bridge/src/cli.rs). For concepts, see [Outlook bridge](../learn/index.md#outlook-bridge).
 
+Flags take their value as `--flag value` or `--flag=value`. The bridge ignores flags it doesn't know. `help`, `-h`, and `--help` list the commands.
+
+## Desktop app
+
+Running `torbit-bridge` with no command, or with a first argument that isn't a command, opens the desktop app with a tray icon. Closing the window keeps it running; **Quit** in the tray menu stops it.
+
+- **Status**: Outlook and Orbit state, delivery counts, enrollment, **Install** and **Uninstall**, **Start at login**, software updates, and **Unenroll**. **Sync Now** appears when the PC is enrolled and signed in to Outlook; otherwise the button is **Recheck**.
+- **Diagnostics**: the [`doctor`](#doctor) checks.
+- **Logs**: recent log lines.
+- **Auto-sync** (on by default): sweeps every 60 seconds while the app runs.
+
+The enrollment form treats a token starting with `orb_` as an API token and anything else as a session cookie. It replaces an existing enrollment without asking. **Unenroll** removes only local data, like [`revoke --local-only`](#revoke).
+
 ## Commands
 
 ### `setup`
 
 ```text
-torbit-bridge setup [--server <url>] [--workspace <id>] [--name <name>] [--session-token <token>] [--api-token <token>] [--force] [--no-task] [--interval <seconds>]
+torbit-bridge setup [--server <url>] [--workspace <id>] [--name <name>]
+                    [--session-token <token>] [--api-token <token>] [--force]
 ```
 
-Guides first-time setup: verifies `msoutlook-mcp`, runs [enrollment](../learn/index.md#outlook-bridge), checks Outlook, registers the per-user [logon task](../learn/index.md#outlook-bridge), and runs [`doctor`](#doctor).
+Runs [enrollment](../learn/index.md#outlook-bridge): creates the device key, registers it with Orbit, and writes `config.json`. It doesn't check `msoutlook-mcp` (despite what `help` says) or register auto-start; run [`doctor`](#doctor) and [`install`](#install) for those.
 
-- `--server <url>`: Orbit server URL (`https://...`). Prompts interactively if omitted.
-- `--workspace <id>`: Workspace ID. Prompts interactively if omitted.
-- `--name <name>`: Device display name (defaults to the computer name).
-- `--session-token <token>`: Orbit session cookie value (`__Host-orbit_session`). Also read from [`TORBIT_SESSION_TOKEN`](config.md#torbit_session_token).
-- `--api-token <token>`: Orbit API token. Also read from [`TORBIT_API_TOKEN`](config.md#torbit_api_token).
-- `--force`: Re-enroll even if this PC is already enrolled.
-- `--no-task`: Skip registering the logon task.
-- `--interval <seconds>`: Sweep interval passed to [`install`](#install) (seconds or duration such as `1m30s`; default `60`).
+- `--server <url>`: Orbit server URL. Must use `https`; `http` is accepted for loopback addresses only. Prompts if omitted.
+- `--workspace <id>`: Workspace ID. Prompts if omitted.
+- `--name <name>`: Device display name, cut to 80 characters. Defaults to `COMPUTERNAME`, then `HOSTNAME`, then `Outlook bridge`.
+- `--session-token <token>`: Orbit session cookie value (`__Host-orbit_session`). Also read from [`TORBIT_SESSION_TOKEN`](config.md#torbit_session_token). Prompts if no credential is given.
+- `--api-token <token>`: Orbit API token. Also read from [`TORBIT_API_TOKEN`](config.md#torbit_api_token). Wins over a session token.
+- `--force`: Enroll again. This doesn't revoke the previous device. Messages skipped with `401` or `404` are retried.
 
-Returns exit code `0` on success, `1` on runtime or check failure, `2` on invalid flags.
+Returns `0` on success and `1` on failure, including when the PC is already enrolled and `--force` is missing.
 
 ### `doctor`
 
@@ -29,7 +41,24 @@ Returns exit code `0` on success, `1` on runtime or check failure, `2` on invali
 torbit-bridge doctor
 ```
 
-Checks `msoutlook-mcp`, enrollment, Windows CNG key, Orbit reachability, system clock skew, and the [logon task](../learn/index.md#outlook-bridge), printing remediation steps for any failure. Returns `0` when all checks pass and `1` when any check fails.
+Checks the [Outlook bridge](../learn/index.md#outlook-bridge) setup and prints one `[ ok ]`, `[warn]`, or `[fail]` line per check, with a `->` hint under problems. Returns `1` if any check fails, otherwise `0`, warnings included. It doesn't check the logon task.
+
+| Check | Fails when | Warns when |
+|---|---|---|
+| `msoutlook-mcp` | the server doesn't start, answers with an error, or is older than 0.3.0 | never |
+| `Outlook auth` | not signed in; omitted if the server is unavailable | the token needs a refresh |
+| `Bridge folder` | the folder isn't writable | never |
+| `Enrollment` | not enrolled, or `config.json` is damaged | never |
+| `Server URL` | the saved URL isn't allowed; the line appears only then | never |
+| `Signing key` | the key file is missing or can't sign | never |
+| `Orbit server` | unreachable | `/health/live` doesn't answer `200` |
+| `System clock` | more than 240 seconds from the server | never; omitted without a server date |
+| `Delivery` | never | items are skipped or waiting to retry |
+| `Last run` | never | no sweep yet, or none for 30 minutes |
+
+Checks after `Enrollment` don't run on a PC that isn't enrolled.
+
+The install hint under a failed `msoutlook-mcp` check currently names a `mise` command that doesn't install 0.3.x. Follow the [quick start](../quick-starts/bridge.md#1-install-msoutlook-mcp) instead.
 
 ### `install`
 
@@ -37,11 +66,13 @@ Checks `msoutlook-mcp`, enrollment, Windows CNG key, Orbit reachability, system 
 torbit-bridge install
 ```
 
-Copies the `torbit-bridge` binary to the per-user bin directory (`%LOCALAPPDATA%\Torbit\Bridge\bin\torbit-bridge.exe` on Windows, `~/.local/share/bin/torbit-bridge` on macOS and Linux) and registers per-user auto-start for the [Outlook bridge](../learn/index.md#outlook-bridge):
+Copies the running binary to `%LOCALAPPDATA%\Torbit\Bridge\bin\torbit-bridge.exe` (Windows) or `~/.local/share/bin/torbit-bridge` (macOS and Linux) and registers per-user auto-start of the [Outlook bridge](../learn/index.md#outlook-bridge) [desktop app](#desktop-app):
 
-- **Windows**: creates the `Torbit Bridge` logon task via Windows Task Scheduler (`schtasks.exe`).
-- **macOS**: writes and loads `~/Library/LaunchAgents/dev.torbit.bridge.plist` via `launchctl`.
-- **Linux**: writes `$XDG_CONFIG_HOME/autostart/torbit-bridge.desktop` (defaulting to `~/.config/autostart/torbit-bridge.desktop`).
+- **Windows**: creates or replaces the `Torbit Bridge` scheduled task with an at-logon trigger, using `schtasks.exe`. The task runs the binary without arguments.
+- **macOS**: writes `~/Library/LaunchAgents/dev.torbit.bridge.plist` and loads it with `launchctl`.
+- **Linux**: writes `$XDG_CONFIG_HOME/autostart/torbit-bridge.desktop` (default `~/.config/autostart/`).
+
+It doesn't enroll the PC or install `msoutlook-mcp`. Returns `1` if copying or registration fails.
 
 ### `uninstall`
 
@@ -49,7 +80,7 @@ Copies the `torbit-bridge` binary to the per-user bin directory (`%LOCALAPPDATA%
 torbit-bridge uninstall
 ```
 
-Removes the platform auto-start registration (deletes the `Torbit Bridge` Windows scheduled task, unloads and removes the macOS LaunchAgent plist, or deletes the Linux XDG autostart `.desktop` file) and deletes the installed [Outlook bridge](../learn/index.md#outlook-bridge) executable. Leaves `msoutlook-mcp` and local device state untouched (use [`revoke`](#revoke) to revoke the device in Orbit and delete local key, config, and state).
+Removes the auto-start registration made by [`install`](#install) and deletes the installed [Outlook bridge](../learn/index.md#outlook-bridge) binary. The enrollment, state, and key stay (use [`revoke`](#revoke) to remove them), and so does `msoutlook-mcp`.
 
 ### `upgrade`
 
@@ -57,13 +88,13 @@ Removes the platform auto-start registration (deletes the `Torbit Bridge` Window
 torbit-bridge upgrade [--check] [--version <version>] [--repo <owner/name>]
 ```
 
-Downloads and replaces `torbit-bridge.exe` (and the installed copy) from GitHub releases for the [Outlook bridge](../learn/index.md#outlook-bridge). Never upgrades `msoutlook-mcp`.
+Checks GitHub releases for a newer [Outlook bridge](../learn/index.md#outlook-bridge) and, on Windows, replaces the running binary and the installed copy after verifying `SHA256SUMS`. Restart the app afterwards. It never upgrades `msoutlook-mcp`.
 
-- `--check`: Report whether a newer release exists without modifying files.
-- `--version <version>`: Install a specific release tag (allows downgrades).
+- `--check`: Report only; change nothing.
+- `--version <version>`: Install a specific release, such as `0.7.0+1` or `torbit-v0.7.0+1` (allows downgrades).
 - `--repo <owner/name>`: GitHub repository publishing releases (default `t128n/torbit`).
 
-Fails with exit code `1` on non-Windows platforms.
+Versions are compared without the overlay suffix. `0.6.0+2` therefore counts as the same version as an installed `0.6.0`, and `upgrade` doesn't install it: download that release's binary and run [`install`](#install) from it. Without `--check`, returns `1` on macOS and Linux.
 
 ### `revoke`
 
@@ -71,10 +102,10 @@ Fails with exit code `1` on non-Windows platforms.
 torbit-bridge revoke [--local-only] [--session-token <token>] [--api-token <token>]
 ```
 
-Revokes this [device](../learn/index.md#outlook-bridge) in Orbit's [device registry](../learn/index.md#outlook-bridge) and deletes the local key, config, and state.
+Revokes this [device](../learn/index.md#outlook-bridge) in Orbit's [device registry](../learn/index.md#outlook-bridge), then deletes the local key, `config.json`, and `state.json`. The log stays. If Orbit refuses or can't be reached, nothing local is removed.
 
-- `--local-only`: Skip the server API call and remove only local state (when the device is already revoked in Orbit).
-- `--session-token <token>` / `--api-token <token>`: Orbit credentials (not required with `--local-only`).
+- `--local-only`: Skip the server call and remove local data only.
+- `--session-token <token>` / `--api-token <token>`: Orbit credentials, resolved as for [`setup`](#setup). Prompts for a session cookie if none is given.
 
 ### `status`
 
@@ -82,28 +113,34 @@ Revokes this [device](../learn/index.md#outlook-bridge) in Orbit's [device regis
 torbit-bridge status
 ```
 
-Prints the enrolled [device](../learn/index.md#outlook-bridge) ID, server URL, mailbox address, Windows CNG key status, last run timestamp, delivery counts, and [logon task](../learn/index.md#outlook-bridge) state.
+Prints the [device](../learn/index.md#outlook-bridge) ID, server URL, mailbox address, key provider and presence, last run, delivered, skipped, and pending counts, and version. Returns `0`, also on a PC that isn't enrolled.
 
 ### `run`
 
 ```text
-torbit-bridge run [--interval <seconds>] [--background]
+torbit-bridge run [--interval <seconds>] [--once]
 ```
 
-Runs the [Outlook bridge](../learn/index.md#outlook-bridge) delivery loop in the foreground (the logon task invokes this command).
+Runs [Outlook bridge](../learn/index.md#outlook-bridge) sweeps in the foreground until Ctrl+C. It keeps one `msoutlook-mcp` process; if that process dies, restart `run`.
 
-- `--interval <seconds>`: Sweep interval (seconds or duration such as `1m30s`; default `60`).
-- `--background`: Detach from the console window on Windows.
+- `--interval <seconds>`: Whole seconds between sweeps (default `60`, minimum `5`). Other formats, such as `1m30s`, fall back to `60`.
+- `--once`: Sweep once and exit.
+
+The first sweep starts at the enrollment time. Later ones start 10 minutes before the newest message of the last sweep, or before the oldest one still pending. A delivery that fails temporarily is tried 4 times, with waits of 5, 15, and 45 seconds, and then stops that sweep, so later messages wait. A permanent failure marks the message skipped. A sweep that fails outright is logged and the loop continues.
+
+Returns `1` if the PC isn't enrolled, the key can't be read, `msoutlook-mcp` can't start, or a `--once` sweep fails.
 
 ### `backfill`
 
 ```text
-torbit-bridge backfill --since <date>
+torbit-bridge backfill --since <timestamp>
 ```
 
-Delivers inbox mail received since `<date>` once and exits, using the [Outlook bridge](../learn/index.md#outlook-bridge) delivery pipeline.
+Delivers inbox mail received since `<timestamp>` once, through the [Outlook bridge](../learn/index.md#outlook-bridge) delivery pipeline. Messages already delivered or skipped aren't sent again, and the position of regular sweeps doesn't change.
 
-- `--since <date>`: Required local date or timestamp (`YYYY-MM-DD` or `YYYY-MM-DDTHH:MM`). Fails with exit code `1` if missing or malformed.
+- `--since <timestamp>`: Required RFC 3339 timestamp with offset, such as `2026-12-01T00:00:00Z`. A date alone is rejected.
+
+Returns `2` if `--since` is missing or invalid and `1` if delivery fails to run.
 
 ### `logs`
 
@@ -111,9 +148,9 @@ Delivers inbox mail received since `<date>` once and exits, using the [Outlook b
 torbit-bridge logs [--n <lines>]
 ```
 
-Prints the last lines of the [Outlook bridge](../learn/index.md#outlook-bridge) log file (`%LOCALAPPDATA%\Torbit\Bridge\bridge.log`).
+Prints the last lines of the [Outlook bridge](../learn/index.md#outlook-bridge) log, `bridge.log` in the [bridge folder](#files). Returns `1` if the log is empty.
 
-- `--n <lines>`: Number of trailing lines to print (default `40`).
+- `--n <lines>`: Number of lines (default `40`).
 
 ### `version`
 
@@ -121,4 +158,16 @@ Prints the last lines of the [Outlook bridge](../learn/index.md#outlook-bridge) 
 torbit-bridge version [--short]
 ```
 
-Prints the [Outlook bridge](../learn/index.md#outlook-bridge) version and platform (`--short` prints only the version string).
+Prints the [Outlook bridge](../learn/index.md#outlook-bridge) version and platform (`--short` prints only the version). `-v` and `--version` do the same. The version has no overlay suffix such as `+1`.
+
+## Files
+
+The bridge folder holds everything the bridge stores about this PC. [`TORBIT_BRIDGE_HOME`](config.md#torbit_bridge_home) puts all of these in one directory instead.
+
+| File | Windows | macOS and Linux |
+|---|---|---|
+| `config.json` (enrollment) | `%LOCALAPPDATA%\Torbit\Bridge` | `$XDG_CONFIG_HOME/torbit-bridge`, default `~/.config/torbit-bridge` |
+| `state.json`, `bridge.log` | same folder | `$XDG_DATA_HOME/torbit-bridge`, default `~/.local/share/torbit-bridge` |
+| `keys/<key name>.pkcs8.pem` | same folder | same as `state.json` |
+
+The key file is an unencrypted PKCS#8 private key. On macOS and Linux only its owner can read it (mode `600`); on Windows it inherits the folder's permissions.

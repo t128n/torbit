@@ -17,7 +17,7 @@ $out = Join-Path $distDir "torbit-bridge.exe"
 Write-Step "Building torbit-bridge.exe $Version"
 Push-Location $bridge
 try {
-    & cargo build --release
+    & cargo build --locked --release
     Assert-LastExitCode "cargo build --release"
 } finally {
     Pop-Location

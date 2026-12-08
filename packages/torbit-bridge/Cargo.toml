@@ -8,9 +8,20 @@ license = "Apache-2.0"
 name = "torbit-bridge"
 path = "src/main.rs"
 
+[features]
+# Release builds get Rune's agent tooling (`--list-scenes`, `--snap`, `--tree`, ...) the way a
+# debug build has it. Without it, `main` refuses those flags instead of opening the window.
+tooling = ["rune/tooling"]
+
 [dependencies]
-rune = { git = "https://github.com/anomalyco/rune", rev = "5200e3d7a6aa7d3e59fc19d89c943daf9c81a910" }
-rune-kit = { git = "https://github.com/anomalyco/rune", rev = "5200e3d7a6aa7d3e59fc19d89c943daf9c81a910" }
+# Only the Rune features this window uses. Defaults pull image codecs (svg/avif via resvg,
+# rav1d), audio/video (symphonia, opuscule) and a spell checker (hunspell), none of which
+# the bridge renders: it shows text, badges, buttons and a raw-RGBA tray icon. Embedded
+# fonts stay for script fallback; `rune-theme-opencode::FONTS` supplies the UI fonts.
+# Keeping the per-platform windowing/theme/a11y features keeps Linux and macOS behaviour
+# unchanged. Do not add an image or audio surface without re-enabling the feature here.
+rune = { git = "https://github.com/anomalyco/rune", rev = "5200e3d7a6aa7d3e59fc19d89c943daf9c81a910", default-features = false, features = ["accessibility", "dbus", "embedded-fonts", "metal-backend", "wayland-csd-title", "x11"] }
+rune-kit = { git = "https://github.com/anomalyco/rune", rev = "5200e3d7a6aa7d3e59fc19d89c943daf9c81a910", default-features = false }
 rune-theme-opencode = { git = "https://github.com/anomalyco/rune", rev = "5200e3d7a6aa7d3e59fc19d89c943daf9c81a910" }
 tokio = { version = "1", features = ["full"] }
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json"] }
@@ -23,6 +34,15 @@ hex = "0.4"
 url = "2"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+
+# Full debuginfo wrote a 3.1 GB dev target dir; line tables keep backtraces readable with
+# file/line, cut the cold dev build from 49 s to 40 s and the target dir to 2.3 GB.
+# The 159 MB debug binary is mostly Rune/wgpu code, not debuginfo.
+[profile.dev]
+debug = "line-tables-only"
+
+[profile.test]
+debug = "line-tables-only"
 
 [patch.crates-io]
 wgpu-hal = { git = "https://github.com/anomalyco/rune", rev = "5200e3d7a6aa7d3e59fc19d89c943daf9c81a910" }

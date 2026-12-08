@@ -104,15 +104,27 @@ jobs:
 
       - name: Test and build the Outlook bridge
         shell: pwsh
+        timeout-minutes: 30
         run: |
           Push-Location packages/torbit-bridge
           try {
-            cargo test --locked
+            cargo test --locked --release
             if ($LASTEXITCODE -ne 0) { throw "bridge tests failed" }
           } finally { Pop-Location }
           ./scripts/build-bridge.ps1
           & ./packages/torbit-bridge/dist/torbit-bridge.exe version
           if ($LASTEXITCODE -ne 0) { throw "torbit-bridge version failed" }
+          # A release build has no Rune tooling: `--list-scenes` must be refused fast, not
+          # open the UI and hang (run 48029084099, issue #49).
+          $probe = Start-Process -FilePath ./packages/torbit-bridge/dist/torbit-bridge.exe `
+            -ArgumentList '--list-scenes' -NoNewWindow -PassThru
+          if (-not $probe.WaitForExit(30000)) {
+            $probe.Kill()
+            throw "torbit-bridge --list-scenes hung on a release build"
+          }
+          if ($probe.ExitCode -eq 0) {
+            throw "torbit-bridge --list-scenes must exit non-zero without Rune tooling"
+          }
 
       - name: Package
         shell: pwsh

@@ -56,7 +56,6 @@ jobs:
       - uses: Swatinem/rust-cache@v2
         with:
           workspaces: |
-            .work/orbit -> target
             packages/torbit-bridge -> target
 
       - uses: oven-sh/setup-bun@v2
@@ -75,19 +74,43 @@ jobs:
         shell: pwsh
         run: ./scripts/apply.ps1
 
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.27.3'
+          cache-dependency-path: .work/orbit/go.sum
+
       - name: Build
         shell: pwsh
         run: ./scripts/build.ps1
 
-      - name: Test the platform and server libraries
+      - name: Test the web patches
         shell: pwsh
         run: |
-          $env:ORBIT_BUILD_REVISION = (git -C .work/orbit rev-parse --short=12 HEAD).Trim()
-          Push-Location .work/orbit
+          Push-Location .work/orbit/apps/web
           try {
-            cargo test --locked -p orbit-platform -p orbit-server --lib
-            if ($LASTEXITCODE -ne 0) { throw "cargo test failed" }
+            # Run Torbit's web unit tests directly; untouched upstream Orbit v0.6.0
+            # has pre-existing failures in apps/web tests (e.g. wire.test.ts, BillingPage.test.tsx).
+            bun test src/app/forkNoticeState.test.ts
+            if ($LASTEXITCODE -ne 0) { throw "web patch tests failed" }
           } finally {
+            Pop-Location
+          }
+
+      - name: Test the Go server
+        shell: pwsh
+        run: |
+          Push-Location .work/orbit
+          $env:CGO_ENABLED = "0"
+          try {
+            # Exclude upstream server/internal/mail/smtp on Windows: its tests shell out to
+            # `openssl s_client -tls1_3 -ciphersuites` and hit a startSession defer ln.Close()
+            # race that hangs/fails on non-Linux hosts.
+            $packages = @(go list ./server/... | Where-Object { $_ -ne 'github.com/coollabsio/orbit/server/internal/mail/smtp' })
+            if ($LASTEXITCODE -ne 0 -or $packages.Count -eq 0) { throw "go list failed" }
+            go test @packages
+            if ($LASTEXITCODE -ne 0) { throw "go test failed" }
+          } finally {
+            Remove-Item Env:CGO_ENABLED -ErrorAction SilentlyContinue
             Pop-Location
           }
 

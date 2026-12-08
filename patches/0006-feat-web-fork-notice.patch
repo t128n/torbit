@@ -1,4 +1,4 @@
-From 186097493e9133cd1f9eb8ae8f80b7be461ff0a5 Mon Sep 17 00:00:00 2001
+From 461cc8c75c75333cfcbb8e82293be7b8220a6d5f Mon Sep 17 00:00:00 2001
 From: Torben Haack <t@example.invalid>
 Date: Sat, 21 Nov 2026 19:45:39 +0100
 Subject: [PATCH] feat(web): show an unofficial-fork notice on first open
@@ -17,7 +17,7 @@ localStorage.
  create mode 100644 apps/web/src/app/forkNoticeState.ts
 
 diff --git a/apps/web/src/app/App.tsx b/apps/web/src/app/App.tsx
-index cd7c2f05..d434be2d 100644
+index da7b635..b4774b2 100644
 --- a/apps/web/src/app/App.tsx
 +++ b/apps/web/src/app/App.tsx
 @@ -2,6 +2,7 @@ import { ConnectionScreen } from './ConnectionScreen'
@@ -38,7 +38,7 @@ index cd7c2f05..d434be2d 100644
          <Route element={<GuestGate />}>
 diff --git a/apps/web/src/app/ForkNotice.tsx b/apps/web/src/app/ForkNotice.tsx
 new file mode 100644
-index 00000000..038545d5
+index 0000000..038545d
 --- /dev/null
 +++ b/apps/web/src/app/ForkNotice.tsx
 @@ -0,0 +1,39 @@
@@ -83,7 +83,7 @@ index 00000000..038545d5
 +}
 diff --git a/apps/web/src/app/forkNoticeState.test.ts b/apps/web/src/app/forkNoticeState.test.ts
 new file mode 100644
-index 00000000..31a0bd27
+index 0000000..31a0bd2
 --- /dev/null
 +++ b/apps/web/src/app/forkNoticeState.test.ts
 @@ -0,0 +1,48 @@
@@ -137,7 +137,7 @@ index 00000000..31a0bd27
 +})
 diff --git a/apps/web/src/app/forkNoticeState.ts b/apps/web/src/app/forkNoticeState.ts
 new file mode 100644
-index 00000000..fcb7f1c7
+index 0000000..fcb7f1c
 --- /dev/null
 +++ b/apps/web/src/app/forkNoticeState.ts
 @@ -0,0 +1,36 @@
@@ -178,5 +178,5 @@ index 00000000..fcb7f1c7
 +  }
 +}
 -- 
-2.56.1.windows.1
+2.54.0 (Apple Git-157)
 

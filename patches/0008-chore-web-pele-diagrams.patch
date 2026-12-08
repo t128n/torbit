@@ -1,4 +1,4 @@
-From 76d794e7a911e1ce018e2235653a718a936c19cf Mon Sep 17 00:00:00 2001
+From 6a030e04dc9ba753d0dbb4808259b94a78892ae6 Mon Sep 17 00:00:00 2001
 From: Torben Haack <t128n@ipv4.8shield.net>
 Date: Thu, 26 Nov 2026 18:11:38 +0100
 Subject: [PATCH] chore(web): draw Mermaid diagrams with Pele instead of
@@ -19,7 +19,7 @@ The mermaid code fence, the languages and the diagram types are unchanged.
  4 files changed, 55 insertions(+), 346 deletions(-)
 
 diff --git a/apps/web/package.json b/apps/web/package.json
-index e276d043..1597a956 100644
+index 2f5c2f3..cc449cd 100644
 --- a/apps/web/package.json
 +++ b/apps/web/package.json
 @@ -39,8 +39,8 @@
@@ -33,7 +33,7 @@ index e276d043..1597a956 100644
      "react-day-picker": "^10.0.1",
      "react-dom": "19.3.0",
 diff --git a/apps/web/src/components/common/MermaidDiagram.tsx b/apps/web/src/components/common/MermaidDiagram.tsx
-index 248046c9..acbf543b 100644
+index 248046c..acbf543 100644
 --- a/apps/web/src/components/common/MermaidDiagram.tsx
 +++ b/apps/web/src/components/common/MermaidDiagram.tsx
 @@ -1,133 +1,67 @@
@@ -233,7 +233,7 @@ index 248046c9..acbf543b 100644
        {error ? (
          <p role="alert" className="font-mono text-xs whitespace-pre-wrap text-destructive">
 diff --git a/apps/web/src/index.css b/apps/web/src/index.css
-index c3695682..f803b180 100644
+index c369568..f803b18 100644
 --- a/apps/web/src/index.css
 +++ b/apps/web/src/index.css
 @@ -755,3 +755,19 @@ html .bn-mobile-formatting-toolbar {
@@ -257,7 +257,7 @@ index c3695682..f803b180 100644
 +    --pele-border: color-mix(in oklch, var(--foreground) 35%, transparent);
 +}
 diff --git a/bun.lock b/bun.lock
-index 45686c25..58da91d6 100644
+index 2c5ffc8..f1fde00 100644
 --- a/bun.lock
 +++ b/bun.lock
 @@ -92,8 +92,8 @@
@@ -750,5 +750,5 @@ index 45686c25..58da91d6 100644
  
      "finalhandler/debug/ms": ["ms@2.0.0", "", {}, "sha512-Tpp60P6IUJDTuOq/5Z8cdskzJujfwqfOTkrwIwj7IRISpnkJnT6SyJ4PCPnGMoFjC9ddhal5KVIYtAt97ix05A=="],
 -- 
-2.56.1.windows.1
+2.54.0 (Apple Git-157)
 

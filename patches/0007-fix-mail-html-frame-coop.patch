@@ -1,0 +1,191 @@
+From d25eddbd83ba44983f1c55b7096b4f8b4b9dc442 Mon Sep 17 00:00:00 2001
+From: Torben Haack <t128n@ipv4.8shield.net>
+Date: Tue, 8 Dec 2026 08:39:44 +0100
+Subject: [PATCH] fix(http): set COOP unsafe-none on custom-CSP mail iframe
+ responses
+
+addSecurityHeaders set Cross-Origin-Opener-Policy: same-origin on every response. Per the HTML Living Standard, a nested browsing context (such as the mail reading pane iframe) cannot load a same-origin COOP response, causing browsers to abort navigation of /api/v1/mail/content/{token}.
+
+When a route handler supplies its own Content-Security-Policy (such as the sandboxed mail view document), addSecurityHeaders now emits Cross-Origin-Opener-Policy: unsafe-none while continuing to omit X-Frame-Options. All standard responses without a custom CSP keep Cross-Origin-Opener-Policy: same-origin, X-Frame-Options: DENY, and the base CSP (which already includes frame-src 'self').
+---
+ server/internal/httpx/platform_test.go     | 41 +++++++++++
+ server/internal/httpx/security.go          | 10 ++-
+ server/internal/mailroutes/content_test.go | 81 ++++++++++++++++++++++
+ 3 files changed, 131 insertions(+), 1 deletion(-)
+
+diff --git a/server/internal/httpx/platform_test.go b/server/internal/httpx/platform_test.go
+index dd32c18..834b2d8 100644
+--- a/server/internal/httpx/platform_test.go
++++ b/server/internal/httpx/platform_test.go
+@@ -387,6 +387,47 @@ func TestHandlerHeadersAndFrameSources(t *testing.T) {
+ 	}
+ }
+ 
++func TestCustomCSPResponseSetsCOOPUnsafeNone(t *testing.T) {
++	const customCSP = "sandbox allow-scripts"
++	handler := Platform(PlatformOptions{PublicOrigin: testOrigin},
++		http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
++			if r.URL.Path == "/api/v1/mail/content/token" {
++				w.Header().Set("Content-Security-Policy", customCSP)
++				_, _ = w.Write([]byte("<html></html>"))
++				return
++			}
++			_, _ = w.Write([]byte("plain"))
++		}))
++
++	// Default response without a custom CSP isolates its opener and forbids framing.
++	plain := serve(t, handler, httptest.NewRequest(http.MethodGet, "/probe", nil))
++	if got := plain.Header().Get("Cross-Origin-Opener-Policy"); got != "same-origin" {
++		t.Fatalf("plain COOP = %q, want %q", got, "same-origin")
++	}
++	if got := plain.Header().Get("X-Frame-Options"); got != "DENY" {
++		t.Fatalf("plain X-Frame-Options = %q, want %q", got, "DENY")
++	}
++	if csp := plain.Header().Get("Content-Security-Policy"); !strings.Contains(csp, "frame-src 'self'") {
++		t.Fatalf("plain CSP missing frame-src 'self': %q", csp)
++	}
++
++	// Handler-supplied CSP (such as the sandboxed mail view document) keeps its CSP,
++	// omits X-Frame-Options, and sends COOP: unsafe-none so nested browsing contexts can load it.
++	document := serve(t, handler, httptest.NewRequest(http.MethodGet, "/api/v1/mail/content/token", nil))
++	if got := document.Header().Get("Content-Security-Policy"); got != customCSP {
++		t.Fatalf("document CSP = %q, want %q", got, customCSP)
++	}
++	if got := document.Header().Get("Cross-Origin-Opener-Policy"); got != "unsafe-none" {
++		t.Fatalf("document COOP = %q, want %q", got, "unsafe-none")
++	}
++	if values, ok := document.Header()["X-Frame-Options"]; ok {
++		t.Fatalf("document X-Frame-Options present: %v, want omitted", values)
++	}
++	if got := document.Header().Get("X-Content-Type-Options"); got != "nosniff" {
++		t.Fatalf("document X-Content-Type-Options = %q, want %q", got, "nosniff")
++	}
++}
++
+ func TestRequestTimeout(t *testing.T) {
+ 	limits := DefaultLimits()
+ 	limits.RequestTimeout = 50 * time.Millisecond
+diff --git a/server/internal/httpx/security.go b/server/internal/httpx/security.go
+index e4ba641..6d1d669 100644
+--- a/server/internal/httpx/security.go
++++ b/server/internal/httpx/security.go
+@@ -345,7 +345,15 @@ func addSecurityHeaders(header http.Header, secure bool, csp cspSources, custom
+ 	if !handlerPolicy {
+ 		header.Set("X-Frame-Options", "DENY")
+ 	}
+-	header.Set("Cross-Origin-Opener-Policy", "same-origin")
++	// Nested browsing contexts must not load a `same-origin` response (HTML Living Standard), so
++	// a handler with its own CSP (such as the sandboxed mail view document) gets `unsafe-none`
++	// like its framing rules; its sandbox keeps the frame from reaching the app, and every other
++	// response still isolates its opener.
++	coop := "same-origin"
++	if handlerPolicy {
++		coop = "unsafe-none"
++	}
++	header.Set("Cross-Origin-Opener-Policy", coop)
+ 	if _, ok := header["Referrer-Policy"]; !ok {
+ 		header.Set("Referrer-Policy", "strict-origin-when-cross-origin")
+ 	}
+diff --git a/server/internal/mailroutes/content_test.go b/server/internal/mailroutes/content_test.go
+index 737988a..5323f49 100644
+--- a/server/internal/mailroutes/content_test.go
++++ b/server/internal/mailroutes/content_test.go
+@@ -8,10 +8,12 @@ import (
+ 	"encoding/base64"
+ 	"errors"
+ 	"net/http"
++	"net/http/httptest"
+ 	"regexp"
+ 	"strings"
+ 	"testing"
+ 
++	"github.com/coollabsio/orbit/server/internal/httpx"
+ 	"github.com/coollabsio/orbit/server/internal/imageproxy"
+ 	"github.com/coollabsio/orbit/server/internal/mail"
+ 	"github.com/coollabsio/orbit/server/internal/platform/db"
+@@ -352,3 +354,82 @@ func TestContentDispositionAndFormEncoding(t *testing.T) {
+ 		t.Fatalf("form: %s", got)
+ 	}
+ }
++
++func TestContentViewDocumentPlatformSecurityHeaders(t *testing.T) {
++	testdb.EachBackend(t, func(t *testing.T, database *db.Database) {
++		f := rrSetup(t, database)
++		f.state.ImageProxy = rrProxy{}
++		_, message := f.deliver(rrRelated("coop1"), mail.DmarcVerdictPass)
++
++		url := f.viewURL(f.ann, message, false)
++		framed := httpx.Platform(httpx.PlatformOptions{PublicOrigin: f.state.PublicOrigin}, f.router)
++
++		// The reading pane frames GET /api/v1/mail/content/{token}, so the platform middleware
++		// must emit COOP: unsafe-none, keep the handler's sandbox CSP, and omit X-Frame-Options.
++		docReq := httptest.NewRequest(http.MethodGet, f.path(url), nil)
++		docRec := httptest.NewRecorder()
++		framed.ServeHTTP(docRec, docReq)
++		if docRec.Code != http.StatusOK {
++			t.Fatalf("document status = %d, body = %s", docRec.Code, docRec.Body.String())
++		}
++		nonce := rrNonce.FindStringSubmatch(docRec.Body.String())
++		if nonce == nil {
++			t.Fatalf("missing script nonce in document: %s", docRec.Body.String())
++		}
++		wantCSP := "sandbox allow-scripts allow-popups allow-popups-to-escape-sandbox; default-src 'none'; " +
++			"script-src 'nonce-" + nonce[1] + "'; img-src https://orbit.test data:; style-src 'unsafe-inline'; " +
++			"font-src 'none'; form-action 'none'; base-uri 'none'; frame-ancestors https://orbit.test"
++		if got := docRec.Header().Get("Content-Security-Policy"); got != wantCSP {
++			t.Fatalf("document CSP = %q, want %q", got, wantCSP)
++		}
++		if got := docRec.Header().Get("Cross-Origin-Opener-Policy"); got != "unsafe-none" {
++			t.Fatalf("document COOP = %q, want %q", got, "unsafe-none")
++		}
++		if values, ok := docRec.Header()["X-Frame-Options"]; ok {
++			t.Fatalf("document X-Frame-Options present: %v, want omitted", values)
++		}
++		for name, want := range map[string]string{
++			"X-Content-Type-Options": "nosniff",
++			"Referrer-Policy":        "no-referrer",
++			"Cache-Control":          "private, no-store",
++		} {
++			if got := docRec.Header().Get(name); got != want {
++				t.Fatalf("document %s = %q, want %q", name, got, want)
++			}
++		}
++
++		// Standard API routes through the same platform middleware keep COOP: same-origin,
++		// X-Frame-Options: DENY, and the base CSP with frame-src 'self'.
++		apiReq := httptest.NewRequest(http.MethodGet, f.base+"/threads", nil)
++		apiReq.Header.Set("Authorization", "Bearer "+f.tokens[f.ann])
++		apiRec := httptest.NewRecorder()
++		framed.ServeHTTP(apiRec, apiReq)
++		if apiRec.Code != http.StatusOK {
++			t.Fatalf("threads status = %d, body = %s", apiRec.Code, apiRec.Body.String())
++		}
++		if got := apiRec.Header().Get("Cross-Origin-Opener-Policy"); got != "same-origin" {
++			t.Fatalf("threads COOP = %q, want %q", got, "same-origin")
++		}
++		if got := apiRec.Header().Get("X-Frame-Options"); got != "DENY" {
++			t.Fatalf("threads X-Frame-Options = %q, want %q", got, "DENY")
++		}
++		if csp := apiRec.Header().Get("Content-Security-Policy"); !strings.Contains(csp, "frame-src 'self'") {
++			t.Fatalf("threads CSP missing frame-src 'self': %q", csp)
++		}
++
++		// An invalid mail content token returns a 404 problem without a custom CSP, so it keeps
++		// default opener isolation and frame denial.
++		badReq := httptest.NewRequest(http.MethodGet, "/api/v1/mail/content/invalid-token", nil)
++		badRec := httptest.NewRecorder()
++		framed.ServeHTTP(badRec, badReq)
++		if badRec.Code != http.StatusNotFound {
++			t.Fatalf("invalid token status = %d, body = %s", badRec.Code, badRec.Body.String())
++		}
++		if got := badRec.Header().Get("Cross-Origin-Opener-Policy"); got != "same-origin" {
++			t.Fatalf("invalid token COOP = %q, want %q", got, "same-origin")
++		}
++		if got := badRec.Header().Get("X-Frame-Options"); got != "DENY" {
++			t.Fatalf("invalid token X-Frame-Options = %q, want %q", got, "DENY")
++		}
++	})
++}
+-- 
+2.54.0 (Apple Git-157)
+

@@ -1,6 +1,6 @@
 # Changelog
 
-## Unreleased
+## 0.6.0+2
 
 - Rebuild `torbit-bridge` in Go with [mygo](https://github.com/egoist/mygo) native UI and tray, replacing Rust + Rune. Every command, the sweep engine, `msoutlook-mcp` stdio client, enrollment, `torbit-bridge-v1` signing, install/auto-start, upgrades and diagnostics are ported. `config.json`, `state.json`, keys and their locations stay compatible, so enrolled PCs upgrade in place.
 - Drop Rust from the bridge: remove `Cargo.toml`, `Cargo.lock`, `src/` and `rust-toolchain.toml`; `.mise.toml` pins Go `1.27.3`. Bridge CI runs `go vet`/`go test`/`go build` on macOS and Windows and still requires `--list-scenes` to exit 2.

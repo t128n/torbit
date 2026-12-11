@@ -26,15 +26,6 @@ jobs:
             throw "tag '$env:GITHUB_REF_NAME' does not match VERSION; expected '$expected'"
           }
 
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          toolchain: 1.98.1
-
-      - uses: Swatinem/rust-cache@v2
-        with:
-          workspaces: |
-            packages/torbit-bridge -> target
-
       - uses: oven-sh/setup-bun@v2
         with:
           bun-version: 1.4.4
@@ -102,28 +93,33 @@ jobs:
         shell: pwsh
         run: ./tests/smoke.ps1
 
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.27.3'
+          cache-dependency-path: packages/torbit-bridge/go.sum
+
       - name: Test and build the Outlook bridge
         shell: pwsh
         timeout-minutes: 30
         run: |
           Push-Location packages/torbit-bridge
           try {
-            cargo test --locked --release
+            go test ./...
             if ($LASTEXITCODE -ne 0) { throw "bridge tests failed" }
           } finally { Pop-Location }
           ./scripts/build-bridge.ps1
           & ./packages/torbit-bridge/dist/torbit-bridge.exe version
           if ($LASTEXITCODE -ne 0) { throw "torbit-bridge version failed" }
-          # A release build has no Rune tooling: `--list-scenes` must be refused fast, not
-          # open the UI and hang (run 48029084099, issue #49).
+          # The Go build has no Rune agent tooling: `--list-scenes` must be refused fast, not
+          # open the UI and hang (issue #49).
           $probe = Start-Process -FilePath ./packages/torbit-bridge/dist/torbit-bridge.exe `
             -ArgumentList '--list-scenes' -NoNewWindow -PassThru
           if (-not $probe.WaitForExit(30000)) {
             $probe.Kill()
             throw "torbit-bridge --list-scenes hung on a release build"
           }
-          if ($probe.ExitCode -eq 0) {
-            throw "torbit-bridge --list-scenes must exit non-zero without Rune tooling"
+          if ($probe.ExitCode -ne 2) {
+            throw "torbit-bridge --list-scenes must exit 2 (no agent tooling)"
           }
 
       - name: Package

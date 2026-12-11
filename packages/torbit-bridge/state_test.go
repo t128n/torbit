@@ -1,0 +1,142 @@
+package main
+
+import (
+	"os"
+	"path/filepath"
+	"testing"
+	"time"
+)
+
+func tempDir(t *testing.T) string {
+	t.Helper()
+	dir := t.TempDir()
+	t.Setenv("TORBIT_BRIDGE_HOME", dir)
+	return dir
+}
+
+func TestFmtAndParseTimeRoundTrip(t *testing.T) {
+	dt := parseTime(stringPtr("2026-12-04T14:30:00Z"))
+	if dt == nil || fmtTime(*dt) != "2026-12-04T14:30:00Z" {
+		t.Fatalf("round trip failed: %v", dt)
+	}
+	if parseTime(nil) != nil {
+		t.Fatal("nil time must parse to nil")
+	}
+	if parseTime(stringPtr("   ")) != nil {
+		t.Fatal("blank time must parse to nil")
+	}
+	if parseTime(stringPtr("not-a-timestamp")) != nil {
+		t.Fatal("garbage must parse to nil")
+	}
+}
+
+func TestConfigRoundTrip(t *testing.T) {
+	dir := tempDir(t)
+	cfg, err := readConfigFrom(dir)
+	if err != nil || cfg != nil {
+		t.Fatalf("empty dir: cfg=%v err=%v", cfg, err)
+	}
+
+	want := &Config{
+		Server:      "https://orbit.example.com",
+		WorkspaceID: "ws-1",
+		DeviceID:    "dev-1",
+		Address:     "inbox@orbit.example.com",
+		DeviceName:  "Laptop",
+		KeyName:     "Torbit-Bridge-123",
+		KeyProvider: "file-p256",
+		EnrolledAt:  "2026-12-04T14:00:00Z",
+	}
+	if err := writeConfigTo(dir, want); err != nil {
+		t.Fatal(err)
+	}
+	got, err := readConfigFrom(dir)
+	if err != nil || got == nil {
+		t.Fatalf("read back: %v %v", got, err)
+	}
+	if got.DeviceID != "dev-1" || got.Server != want.Server || got.Address != want.Address {
+		t.Fatalf("unexpected config: %+v", got)
+	}
+}
+
+func TestStateRoundTripAndUpdate(t *testing.T) {
+	dir := tempDir(t)
+	st, err := readStateFrom(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if st.Version != 1 || len(st.Items) != 0 || st.Pending == nil {
+		t.Fatalf("unexpected empty state: %+v", st)
+	}
+
+	err = updateStateIn(dir, func(st *State) {
+		st.Cursor = stringPtr("2026-12-04T14:15:00Z")
+		st.LastRun = stringPtr("2026-12-04T14:20:00Z")
+		st.Pending = []string{"entry-2"}
+		st.Items["entry-1"] = ItemRecord{
+			Outcome: OutcomeDelivered,
+			Status:  200,
+			At:      "2026-12-04T14:15:00Z",
+		}
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	got, err := readStateFrom(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.Cursor == nil || *got.Cursor != "2026-12-04T14:15:00Z" {
+		t.Fatalf("cursor: %+v", got.Cursor)
+	}
+	if len(got.Pending) != 1 || got.Pending[0] != "entry-2" {
+		t.Fatalf("pending: %+v", got.Pending)
+	}
+	if got.Items["entry-1"].Outcome != OutcomeDelivered || got.Items["entry-1"].Status != 200 {
+		t.Fatalf("item: %+v", got.Items["entry-1"])
+	}
+}
+
+func TestStateFileMatchesRustShape(t *testing.T) {
+	dir := tempDir(t)
+	st := newState()
+	st.Items["a"] = ItemRecord{Outcome: OutcomeSkipped, Status: 401, At: "2026-12-04T14:15:00Z", Received: stringPtr("2026-12-04T14:10:00Z")}
+	if err := writeStateTo(dir, &st); err != nil {
+		t.Fatal(err)
+	}
+	raw, err := os.ReadFile(filepath.Join(dir, "state.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := "{\n  \"version\": 1,\n  \"items\": {\n    \"a\": {\n      \"outcome\": \"skipped\",\n      \"status\": 401,\n      \"at\": \"2026-12-04T14:15:00Z\",\n      \"received\": \"2026-12-04T14:10:00Z\"\n    }\n  },\n  \"pending\": []\n}"
+	if string(raw) != want {
+		t.Fatalf("state.json shape changed:\n%s", raw)
+	}
+}
+
+func TestLogsKeepLastLines(t *testing.T) {
+	tempDir(t)
+	logf("one")
+	logf("two")
+	logf("three")
+	lines := readRecentLogs(2)
+	if len(lines) != 2 || !containsSuffix(lines[0], "two") || !containsSuffix(lines[1], "three") {
+		t.Fatalf("logs: %v", lines)
+	}
+	if got := readRecentLogs(0); len(got) != 0 {
+		t.Fatalf("zero limit must be empty: %v", got)
+	}
+}
+
+func containsSuffix(s, suffix string) bool {
+	return len(s) >= len(suffix) && s[len(s)-len(suffix):] == suffix
+}
+
+func TestComputeSinceUsesEnrolledAtAndOverlap(t *testing.T) {
+	now := time.Date(2026, 12, 4, 12, 0, 0, 0, time.UTC)
+	got := computeSince(stringPtr("2026-12-04T11:30:00Z"), "2026-12-01T00:00:00Z", now)
+	if fmtTime(got) != "2026-12-04T11:20:00Z" {
+		t.Fatalf("overlap: %s", fmtTime(got))
+	}
+}

@@ -1,6 +1,0 @@
-# The bridge's dependency tree (`parlance` via `rune`) needs Rust >= 1.96 and the pinned
-# `rune` revision needs 1.98.1; `.github/workflows/*.yml` build with the same version.
-[toolchain]
-channel = "1.98.1"
-profile = "minimal"
-components = ["clippy", "rustfmt"]

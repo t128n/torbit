@@ -31,18 +31,19 @@ jobs:
         working-directory: packages/torbit-bridge
     steps:
       - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
+      - uses: actions/setup-go@v5
         with:
-          workspaces: |
-            packages/torbit-bridge -> target
-      # Debug, not release: `--list-scenes` is Rune tooling, which release builds omit, so a
-      # release binary treats it as an app argument and opens the window instead. Tests and
-      # the binary share this one debug profile.
-      - run: cargo test --locked
-      - run: cargo build --locked
-      - name: Verify headless Rune scenes
-        run: ./target/debug/torbit-bridge --list-scenes
+          go-version: '1.27.3'
+          cache-dependency-path: packages/torbit-bridge/go.sum
+      - run: go vet ./...
+      - run: go test ./...
+      - run: go build -trimpath -o torbit-bridge .
+      - name: Verify tooling flags are refused fast
+        run: |
+          set +e
+          ./torbit-bridge --list-scenes
+          status=$?
+          test "$status" -eq 2
 
   windows:
     runs-on: windows-latest
@@ -52,15 +53,6 @@ jobs:
       - name: Keep patch files LF
         shell: pwsh
         run: git config --global core.autocrlf false
-
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          toolchain: 1.98.1
-
-      - uses: Swatinem/rust-cache@v2
-        with:
-          workspaces: |
-            packages/torbit-bridge -> target
 
       - uses: oven-sh/setup-bun@v2
         with:
@@ -129,13 +121,18 @@ jobs:
         shell: pwsh
         run: ./tests/smoke.ps1
 
+      - uses: actions/setup-go@v5
+        with:
+          go-version: '1.27.3'
+          cache-dependency-path: packages/torbit-bridge/go.sum
+
       - name: Build and test the Outlook bridge
         shell: pwsh
         timeout-minutes: 30
         run: |
           Push-Location packages/torbit-bridge
           try {
-            cargo test --locked --release
+            go test ./...
             if ($LASTEXITCODE -ne 0) { throw "bridge tests failed" }
           } finally { Pop-Location }
           ./scripts/build-bridge.ps1
@@ -143,17 +140,17 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw "torbit-bridge version failed" }
           & ./packages/torbit-bridge/dist/torbit-bridge.exe help | Out-Null
           if ($LASTEXITCODE -ne 0) { throw "torbit-bridge help failed" }
-          # The release binary has no Rune tooling, so `--list-scenes` must be refused fast
-          # instead of opening the UI and hanging (run 48029084099, issue #49). Bounded, so a
-          # regression fails this step instead of running it to the 30 minute limit.
+          # The Go build has no Rune agent tooling, so `--list-scenes` must be refused fast
+          # instead of opening the UI and hanging on a headless runner (issue #49). Bounded,
+          # so a regression fails this step instead of running it to the 30 minute limit.
           $probe = Start-Process -FilePath ./packages/torbit-bridge/dist/torbit-bridge.exe `
             -ArgumentList '--list-scenes' -NoNewWindow -PassThru
           if (-not $probe.WaitForExit(30000)) {
             $probe.Kill()
             throw "torbit-bridge --list-scenes hung on a release build"
           }
-          if ($probe.ExitCode -eq 0) {
-            throw "torbit-bridge --list-scenes must exit non-zero without Rune tooling"
+          if ($probe.ExitCode -ne 2) {
+            throw "torbit-bridge --list-scenes must exit 2 (no agent tooling)"
           }
 
       - name: Package

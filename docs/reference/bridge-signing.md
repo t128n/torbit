@@ -1,6 +1,6 @@
 # Bridge wire format (`torbit-bridge-v1`)
 
-Reference contract between the [Outlook bridge](../learn/index.md#outlook-bridge) (`packages/torbit-bridge/`, Rust) and the Orbit server patch. The server is the Go code added by the [patch series](../learn/index.md#the-unvendored-overlay). Both sides must pass [`tests/bridge-vectors.json`](../../tests/bridge-vectors.json).
+Reference contract between the [Outlook bridge](../learn/index.md#outlook-bridge) (`packages/torbit-bridge/`, Go) and the Orbit server patch. The server is the Go code added by the [patch series](../learn/index.md#the-unvendored-overlay). Both sides must pass [`tests/bridge-vectors.json`](../../tests/bridge-vectors.json).
 
 ## Request
 
@@ -67,7 +67,7 @@ The bridge treats `200` as done. It retries network errors, `408`, `429`, and an
 
 ```text
 Regenerate: node tests/generate-bridge-vectors.mjs > tests/bridge-vectors.json
-Bridge:     cargo test --locked                  (in packages/torbit-bridge/)
+Bridge:     go test ./...                       (in packages/torbit-bridge/)
 Server:     go test ./server/internal/mailbridge (in the patched Orbit checkout)
 ```
 

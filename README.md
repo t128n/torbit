@@ -11,7 +11,7 @@ Reproducible Windows builds of [Orbit](https://github.com/coollabsio/orbit) with
 - **GitHub Enterprise** host support (GHES and GHEC with data residency);
 - an optional **Outlook bridge** (`torbit-bridge.exe`) that delivers a user's Outlook mail through [`msoutlook-mcp`](https://github.com/t128n/msoutlook-mcp).
 
-Orbit's server is written in Go; the Outlook bridge is written in Rust.
+Orbit's server is written in Go; the Outlook bridge is a Go desktop app built with [mygo](https://github.com/egoist/mygo).
 
 `torbit` pins one upstream release tag in [`upstream.lock`](upstream.lock), applies an ordered patch series from [`patches/series`](patches/series), and publishes a Windows binary plus install scripts. Upstream source is never vendored in this repository.
 
@@ -40,7 +40,7 @@ Each release contains:
 patches/        ordered upstream patches (see patches/README.md)
 scripts/        bootstrap, verify, apply, build, package, docs check
 windows/        native-service install/uninstall helpers and env example
-packages/torbit-bridge/   Outlook bridge Rust + Rune app & CLI (torbit-bridge.exe)
+packages/torbit-bridge/   Outlook bridge Go + mygo app & CLI (torbit-bridge.exe)
 docs/           quick starts, Learn, guides, and reference
 tests/          binary, service, and bridge signing test vectors
 .github/        build, patch-verification, and release workflows

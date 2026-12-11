@@ -2,6 +2,9 @@
 
 ## Unreleased
 
+- Rebuild `torbit-bridge` in Go with [mygo](https://github.com/egoist/mygo) native UI and tray, replacing Rust + Rune. Every command, the sweep engine, `msoutlook-mcp` stdio client, enrollment, `torbit-bridge-v1` signing, install/auto-start, upgrades and diagnostics are ported. `config.json`, `state.json`, keys and their locations stay compatible, so enrolled PCs upgrade in place.
+- Drop Rust from the bridge: remove `Cargo.toml`, `Cargo.lock`, `src/` and `rust-toolchain.toml`; `.mise.toml` pins Go `1.27.3`. Bridge CI runs `go vet`/`go test`/`go build` on macOS and Windows and still requires `--list-scenes` to exit 2.
+- `scripts/build-bridge.ps1` cross-compiles the bridge with Go (`CGO_ENABLED=0`, `-trimpath`) and stamps `main.Version` from `VERSION` without the overlay suffix.
 - Cut `torbit-bridge` build time: 540 → 511 locked dependencies and a 3.1 GB → 2.3 GB dev target dir, via `debug = "line-tables-only"` for the dev/test profiles and a trimmed Rune feature set (no SVG/AVIF/Ogg/Hunspell, which the bridge never renders).
 - Run the Windows bridge tests with `cargo test --release` so CI compiles the Rune/wgpu tree once instead of once per profile, and pass `--locked` in `build-bridge.ps1`.
 - Stop `torbit-bridge --list-scenes` and Rune's other agent-tooling flags from opening the desktop UI in a release build: `main` refuses them with exit 2, `--features tooling` keeps them available, and both Windows workflows probe the release binary under a 30 s bound. This is the hang that stalled Windows CI for 47 minutes (issue #49).

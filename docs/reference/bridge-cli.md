@@ -1,6 +1,6 @@
 # Bridge CLI reference
 
-Hand-written reference for every `torbit-bridge` command in [`packages/torbit-bridge/src/cli.rs`](../../packages/torbit-bridge/src/cli.rs). For concepts, see [Outlook bridge](../learn/index.md#outlook-bridge).
+Hand-written reference for every `torbit-bridge` command in [`packages/torbit-bridge/cli.go`](../../packages/torbit-bridge/cli.go). For concepts, see [Outlook bridge](../learn/index.md#outlook-bridge).
 
 Flags take their value as `--flag value` or `--flag=value`. The bridge ignores flags it doesn't know. `help`, `-h`, and `--help` list the commands.
 

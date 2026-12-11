@@ -91,9 +91,9 @@ The Orbit version comes from `apps/web/package.json`.
 ./scripts/build-bridge.ps1 [-Version <string>]
 ```
 
-Compiles the [Outlook bridge](../learn/index.md#outlook-bridge) (`packages/torbit-bridge/`, Rust + Rune) with Cargo into a single Windows executable at `packages/torbit-bridge/dist/torbit-bridge.exe`.
+Compiles the [Outlook bridge](../learn/index.md#outlook-bridge) (`packages/torbit-bridge/`, Go + mygo) with `GOOS=windows GOARCH=amd64 CGO_ENABLED=0` into a single Windows executable at `packages/torbit-bridge/dist/torbit-bridge.exe`.
 
-- `-Version`: Version shown in the build output (defaults to `VERSION`). The version embedded in the executable comes from `packages/torbit-bridge/Cargo.toml`.
+- `-Version`: Version shown in the build output (defaults to `VERSION`). The version embedded in the executable is `VERSION` without the overlay suffix.
 
 ### `package.ps1`
 

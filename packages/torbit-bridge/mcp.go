@@ -1,0 +1,623 @@
+package main
+
+import (
+	"bufio"
+	"encoding/base64"
+	"encoding/json"
+	"fmt"
+	"os"
+	"os/exec"
+	"strconv"
+	"strings"
+	"sync"
+	"time"
+)
+
+const (
+	mcpName       = "msoutlook-mcp"
+	mcpMinVersion = "0.3.0"
+)
+
+type mcpError struct {
+	message   string
+	retryable bool
+}
+
+func (e *mcpError) Error() string { return e.message }
+
+type readErrorKind int
+
+const (
+	readRetryable readErrorKind = iota
+	readFatal
+	readUnusable
+)
+
+type readError struct {
+	kind    readErrorKind
+	status  int
+	message string
+}
+
+type authStatus int
+
+const (
+	authAuthenticated authStatus = iota
+	authNeedsRefresh
+	authNotAuthenticated
+	authUnknown
+)
+
+func (a authStatus) label() string {
+	switch a {
+	case authAuthenticated:
+		return "Authenticated"
+	case authNeedsRefresh:
+		return "Needs refresh"
+	case authNotAuthenticated:
+		return "Not signed in"
+	default:
+		return "Unavailable"
+	}
+}
+
+type mcpHealth struct {
+	available      bool
+	version        string
+	sessionPresent bool
+	tokenValid     bool
+	authStatus     authStatus
+	err            string
+}
+
+func resolveMCPCommand() (string, []string) {
+	cmd := strings.TrimSpace(os.Getenv("MSOUTLOOK_MCP_BIN"))
+	if cmd == "" {
+		cmd = mcpName
+	}
+	args := strings.Fields(os.Getenv("MSOUTLOOK_MCP_ARGS"))
+	return cmd, args
+}
+
+func compareVersions(a, b string) int {
+	parse := func(s string) []uint64 {
+		parts := strings.Split(s, ".")
+		out := make([]uint64, len(parts))
+		for i, p := range parts {
+			p = strings.TrimLeft(p, "v")
+			n, _ := strconv.ParseUint(p, 10, 64)
+			out[i] = n
+		}
+		return out
+	}
+	va, vb := parse(a), parse(b)
+	n := len(va)
+	if len(vb) > n {
+		n = len(vb)
+	}
+	for i := 0; i < n; i++ {
+		var x, y uint64
+		if i < len(va) {
+			x = va[i]
+		}
+		if i < len(vb) {
+			y = vb[i]
+		}
+		if x < y {
+			return -1
+		}
+		if x > y {
+			return 1
+		}
+	}
+	return 0
+}
+
+func meetsFloor(version string) bool {
+	return version != "" && compareVersions(version, mcpMinVersion) >= 0
+}
+
+type mcpLine struct {
+	text string
+	err  error
+}
+
+type mcpClient struct {
+	cmd         *exec.Cmd
+	stdin       *bufio.Writer
+	stdinFile   *os.File
+	lines       chan mcpLine
+	nextID      int64
+	initialized bool
+	timeout     time.Duration
+	closeOnce   sync.Once
+}
+
+func spawnMCP(cmd string, args []string, timeout time.Duration) (*mcpClient, *mcpError) {
+	child := exec.Command(cmd, args...)
+	child.Stderr = nil
+	stdin, err := child.StdinPipe()
+	if err != nil {
+		return nil, &mcpError{message: "msoutlook-mcp stdin unavailable", retryable: false}
+	}
+	stdout, err := child.StdoutPipe()
+	if err != nil {
+		return nil, &mcpError{message: "msoutlook-mcp stdout unavailable", retryable: false}
+	}
+	if err := child.Start(); err != nil {
+		return nil, &mcpError{
+			message:   fmt.Sprintf("could not start %s: %v. Install msoutlook-mcp and ensure it is on PATH.", cmd, err),
+			retryable: false,
+		}
+	}
+	c := &mcpClient{
+		cmd:     child,
+		stdin:   bufio.NewWriter(stdin),
+		lines:   make(chan mcpLine, 4),
+		nextID:  1,
+		timeout: timeout,
+	}
+	go func() {
+		reader := bufio.NewReader(stdout)
+		for {
+			line, err := reader.ReadString('\n')
+			if line != "" {
+				c.lines <- mcpLine{text: line}
+			}
+			if err != nil {
+				c.lines <- mcpLine{err: err}
+				return
+			}
+		}
+	}()
+	return c, nil
+}
+
+func (c *mcpClient) initialize() *mcpError {
+	if c.initialized {
+		return nil
+	}
+	params := map[string]any{
+		"protocolVersion": "2025-06-18",
+		"capabilities":    map[string]any{},
+		"clientInfo":      map[string]any{"name": "torbit-bridge", "version": Version},
+	}
+	if _, err := c.rpc("initialize", params); err != nil {
+		return err
+	}
+	notif, _ := json.Marshal(map[string]any{"jsonrpc": "2.0", "method": "notifications/initialized"})
+	if _, err := c.stdin.WriteString(string(notif) + "\n"); err != nil {
+		return &mcpError{message: "write initialized notification: " + err.Error(), retryable: true}
+	}
+	if err := c.stdin.Flush(); err != nil {
+		return &mcpError{message: "flush initialized notification: " + err.Error(), retryable: true}
+	}
+	c.initialized = true
+	return nil
+}
+
+func (c *mcpClient) rpc(method string, params any) (any, *mcpError) {
+	id := c.nextID
+	c.nextID++
+	req, _ := json.Marshal(map[string]any{"jsonrpc": "2.0", "id": id, "method": method, "params": params})
+	if _, err := c.stdin.WriteString(string(req) + "\n"); err != nil {
+		return nil, &mcpError{message: fmt.Sprintf("write %s: %v", method, err), retryable: true}
+	}
+	if err := c.stdin.Flush(); err != nil {
+		return nil, &mcpError{message: fmt.Sprintf("flush %s: %v", method, err), retryable: true}
+	}
+
+	timer := time.NewTimer(c.timeout)
+	defer timer.Stop()
+	for {
+		select {
+		case line := <-c.lines:
+			if line.err != nil {
+				return nil, &mcpError{
+					message:   "msoutlook-mcp exited without answering (ensure msoutlook-mcp >= 0.3.0 is installed)",
+					retryable: true,
+				}
+			}
+			parsed, ok := parseRPCLine(line.text, id)
+			if !ok {
+				continue
+			}
+			return parsed.value, parsed.err
+		case <-timer.C:
+			return nil, &mcpError{message: fmt.Sprintf("msoutlook-mcp timed out on %s", method), retryable: true}
+		}
+	}
+}
+
+func (c *mcpClient) call(name string, args any) (any, *mcpError) {
+	if err := c.initialize(); err != nil {
+		return nil, err
+	}
+	res, err := c.rpc("tools/call", map[string]any{"name": name, "arguments": args})
+	if err != nil {
+		return nil, err
+	}
+	obj, _ := res.(map[string]any)
+	isErr, _ := obj["isError"].(bool)
+	data, ok := extractPayload(obj)
+	if !ok {
+		return nil, &mcpError{message: fmt.Sprintf("msoutlook-mcp returned no data for %s", name), retryable: false}
+	}
+	if isErr {
+		return nil, classifyToolError(data)
+	}
+	return data, nil
+}
+
+func (c *mcpClient) close() {
+	c.closeOnce.Do(func() {
+		if c.cmd.Process != nil {
+			_ = c.cmd.Process.Kill()
+		}
+		_ = c.cmd.Wait()
+	})
+}
+
+type rpcParse struct {
+	value any
+	err   *mcpError
+}
+
+func parseRPCLine(line string, expectedID int64) (rpcParse, bool) {
+	var val map[string]any
+	if err := json.Unmarshal([]byte(strings.TrimSpace(line)), &val); err != nil {
+		return rpcParse{}, false
+	}
+	id, ok := numberToInt64(val["id"])
+	if !ok || id != expectedID {
+		return rpcParse{}, false
+	}
+	if errObj, ok := val["error"].(map[string]any); ok {
+		msg, _ := errObj["message"].(string)
+		if msg == "" {
+			msg = "unknown JSON-RPC error"
+		}
+		return rpcParse{err: &mcpError{message: "msoutlook-mcp error: " + msg, retryable: false}}, true
+	}
+	return rpcParse{value: val["result"]}, true
+}
+
+func numberToInt64(v any) (int64, bool) {
+	switch n := v.(type) {
+	case float64:
+		return int64(n), true
+	case json.Number:
+		i, err := n.Int64()
+		return i, err == nil
+	default:
+		return 0, false
+	}
+}
+
+func extractPayload(result map[string]any) (any, bool) {
+	if sc, ok := result["structuredContent"]; ok && sc != nil {
+		return sc, true
+	}
+	arr, ok := result["content"].([]any)
+	if !ok {
+		return nil, false
+	}
+	for _, x := range arr {
+		obj, _ := x.(map[string]any)
+		text, ok := obj["text"].(string)
+		if !ok {
+			continue
+		}
+		var out any
+		if err := json.Unmarshal([]byte(text), &out); err == nil {
+			return out, true
+		}
+	}
+	return nil, false
+}
+
+func classifyToolError(data any) *mcpError {
+	obj, _ := data.(map[string]any)
+	code, _ := obj["error"].(string)
+	msg, _ := obj["message"].(string)
+	if msg == "" {
+		msg = "msoutlook-mcp returned an error."
+	}
+	if code == "AUTH_REQUIRED" || code == "AUTH_EXPIRED" {
+		return &mcpError{message: msg + " Run \"msoutlook login\" to sign in to Outlook.", retryable: false}
+	}
+	retryable, _ := obj["retryable"].(bool)
+	switch code {
+	case "RATE_LIMITED", "NETWORK_ERROR", "TIMEOUT", "SERVICE_UNAVAILABLE", "OUTLOOK_UNAVAILABLE":
+		retryable = true
+	}
+	return &mcpError{message: msg, retryable: retryable}
+}
+
+type rawSummary struct {
+	EntryID      string `json:"entry_id"`
+	ReceivedTime string `json:"received_time"`
+	ReceivedAt   string `json:"received_at"`
+	SizeBytes    int64  `json:"size_bytes"`
+}
+
+type rawListPage struct {
+	Items      []rawSummary `json:"items"`
+	Truncated  bool         `json:"truncated"`
+	NextCursor string       `json:"next_cursor"`
+}
+
+type rawAttachment struct {
+	Name          string `json:"name"`
+	Filename      string `json:"filename"`
+	ContentType   string `json:"content_type"`
+	MIMEType      string `json:"mime_type"`
+	ContentID     string `json:"content_id"`
+	IsInline      bool   `json:"is_inline"`
+	DataBase64    string `json:"data_base64"`
+	SkippedReason string `json:"skipped_reason"`
+}
+
+type rawDetail struct {
+	EntryID          string          `json:"entry_id"`
+	ReceivedTime     string          `json:"received_time"`
+	ReceivedAt       string          `json:"received_at"`
+	SizeBytes        int64           `json:"size_bytes"`
+	Subject          string          `json:"subject"`
+	SenderName       string          `json:"sender_name"`
+	Sender           string          `json:"sender"`
+	SenderAddress    string          `json:"sender_address"`
+	SenderSMTP       string          `json:"sender_smtp"`
+	To               json.RawMessage `json:"to"`
+	Body             string          `json:"body"`
+	BodyHTML         string          `json:"body_html"`
+	HTML             string          `json:"html"`
+	TransportHeaders string          `json:"transport_headers"`
+	Attachments      []rawAttachment `json:"attachments"`
+}
+
+type mcpOutlookAdapter struct {
+	client *mcpClient
+}
+
+func connectMCP(timeout time.Duration) (*mcpOutlookAdapter, *mcpError) {
+	cmd, args := resolveMCPCommand()
+	client, err := spawnMCP(cmd, args, timeout)
+	if err != nil {
+		return nil, err
+	}
+	return &mcpOutlookAdapter{client: client}, nil
+}
+
+func (a *mcpOutlookAdapter) list(since time.Time) ([]itemRef, *mcpError) {
+	seen := map[string]itemRef{}
+	cursor := ""
+	for {
+		args := map[string]any{
+			"folder":    "inbox",
+			"sort":      "oldest",
+			"since_iso": rfc3339Offset(since),
+			"limit":     100,
+		}
+		if cursor != "" {
+			args["cursor"] = cursor
+		}
+		val, err := a.client.call("list_mail", args)
+		if err != nil {
+			return nil, err
+		}
+		pageItems, truncated, next, perr := parseListPage(val, since)
+		if perr != nil {
+			return nil, perr
+		}
+		for _, it := range pageItems {
+			if _, ok := seen[it.entryID]; !ok {
+				seen[it.entryID] = it
+			}
+		}
+		if !truncated || next == "" || next == cursor {
+			break
+		}
+		cursor = next
+	}
+	items := make([]itemRef, 0, len(seen))
+	for _, it := range seen {
+		items = append(items, it)
+	}
+	sortItemRefs(items)
+	return items, nil
+}
+
+func (a *mcpOutlookAdapter) read(entryID string) (*item, *readError) {
+	val, err := a.client.call("read_mail", map[string]any{
+		"entry_id":       entryID,
+		"max_body_bytes": 0,
+		"include_html":   true,
+		"attachments":    "base64",
+	})
+	if err != nil {
+		if err.retryable {
+			return nil, &readError{kind: readRetryable, message: err.message}
+		}
+		return nil, &readError{kind: readFatal, message: err.message}
+	}
+	return parseDetail(val, entryID)
+}
+
+func (a *mcpOutlookAdapter) close() {
+	a.client.close()
+}
+
+func parseListPage(val any, since time.Time) ([]itemRef, bool, string, *mcpError) {
+	raw, err := json.Marshal(val)
+	if err != nil {
+		return nil, false, "", &mcpError{message: "invalid list_mail response: " + err.Error(), retryable: false}
+	}
+	var page rawListPage
+	if err := json.Unmarshal(raw, &page); err != nil {
+		return nil, false, "", &mcpError{message: "invalid list_mail response: " + err.Error(), retryable: false}
+	}
+	items := []itemRef{}
+	for _, r := range page.Items {
+		if r.EntryID == "" {
+			continue
+		}
+		ts := r.ReceivedTime
+		if ts == "" {
+			ts = r.ReceivedAt
+		}
+		parsed, err := time.Parse(time.RFC3339, ts)
+		if err != nil {
+			continue
+		}
+		received := parsed.UTC()
+		if received.Before(since) {
+			continue
+		}
+		items = append(items, itemRef{entryID: r.EntryID, receivedTime: received, size: r.SizeBytes})
+	}
+	return items, page.Truncated, page.NextCursor, nil
+}
+
+func parseDetail(val any, entryID string) (*item, *readError) {
+	raw, err := json.Marshal(val)
+	if err != nil {
+		return nil, &readError{kind: readFatal, message: "invalid read_mail response: " + err.Error()}
+	}
+	var d rawDetail
+	if err := json.Unmarshal(raw, &d); err != nil {
+		return nil, &readError{kind: readFatal, message: "invalid read_mail response: " + err.Error()}
+	}
+	for _, a := range d.Attachments {
+		if a.SkippedReason != "" {
+			return nil, &readError{
+				kind:    readUnusable,
+				status:  413,
+				message: fmt.Sprintf("msoutlook-mcp could not return all attachment bytes (%s)", a.SkippedReason),
+			}
+		}
+	}
+
+	received := time.Unix(0, 0).UTC()
+	ts := d.ReceivedTime
+	if ts == "" {
+		ts = d.ReceivedAt
+	}
+	if t, err := time.Parse(time.RFC3339, ts); err == nil {
+		received = t.UTC()
+	}
+
+	to := ""
+	if len(d.To) > 0 {
+		var arr []any
+		var single string
+		if err := json.Unmarshal(d.To, &arr); err == nil {
+			nonEmpty := make([]string, 0, len(arr))
+			for _, v := range arr {
+				if s, ok := v.(string); ok && s != "" {
+					nonEmpty = append(nonEmpty, s)
+				}
+			}
+			to = strings.Join(nonEmpty, ", ")
+		} else if err := json.Unmarshal(d.To, &single); err == nil {
+			to = single
+		}
+	}
+
+	atts := make([]attachment, 0, len(d.Attachments))
+	for _, a := range d.Attachments {
+		bytes, _ := base64.StdEncoding.DecodeString(a.DataBase64)
+		name := a.Name
+		if name == "" {
+			name = a.Filename
+		}
+		if name == "" {
+			name = "attachment"
+		}
+		mimeType := a.ContentType
+		if mimeType == "" {
+			mimeType = a.MIMEType
+		}
+		atts = append(atts, attachment{
+			fileName:  name,
+			mimeType:  mimeType,
+			contentID: a.ContentID,
+			isInline:  a.IsInline,
+			bytes:     bytes,
+		})
+	}
+
+	senderName := d.SenderName
+	if senderName == "" {
+		senderName = d.Sender
+	}
+	senderEmail := d.SenderSMTP
+	if senderEmail == "" {
+		senderEmail = d.SenderAddress
+	}
+	htmlBody := d.BodyHTML
+	if htmlBody == "" {
+		htmlBody = d.HTML
+	}
+	id := d.EntryID
+	if id == "" {
+		id = entryID
+	}
+	return &item{
+		entryID:          id,
+		receivedTime:     received,
+		size:             d.SizeBytes,
+		subject:          d.Subject,
+		senderName:       senderName,
+		senderEmail:      senderEmail,
+		to:               to,
+		transportHeaders: d.TransportHeaders,
+		body:             d.Body,
+		htmlBody:         htmlBody,
+		attachments:      atts,
+	}, nil
+}
+
+func readMCPHealth() mcpHealth {
+	cmd, args := resolveMCPCommand()
+	client, err := spawnMCP(cmd, args, 15*time.Second)
+	if err != nil {
+		return mcpHealth{authStatus: authUnknown, err: err.message}
+	}
+	healthRes, healthErr := client.call("health_check", map[string]any{})
+	authRes, authErr := client.call("outlook_status", map[string]any{})
+	client.close()
+
+	if healthErr != nil || authErr != nil {
+		e := healthErr
+		if e == nil {
+			e = authErr
+		}
+		return mcpHealth{authStatus: authUnknown, err: e.message}
+	}
+	h, _ := healthRes.(map[string]any)
+	a, _ := authRes.(map[string]any)
+	version, _ := h["version"].(string)
+	hasSession, _ := a["has_session"].(bool)
+	if !hasSession {
+		hasSession, _ = h["session_present"].(bool)
+	}
+	tokenValid, _ := h["token_valid"].(bool)
+	statusText, _ := a["status"].(string)
+	status := authUnknown
+	switch statusText {
+	case "AUTHENTICATED":
+		status = authAuthenticated
+	case "NEEDS_REFRESH":
+		status = authNeedsRefresh
+	case "NOT_AUTHENTICATED":
+		status = authNotAuthenticated
+	}
+	return mcpHealth{
+		available:      true,
+		version:        version,
+		sessionPresent: hasSession,
+		tokenValid:     tokenValid,
+		authStatus:     status,
+	}
+}

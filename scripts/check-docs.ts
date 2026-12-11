@@ -139,9 +139,9 @@ function extractH3Entries(file: string): { name: string; body: string; line: num
   return entries.map((e) => ({ name: e.name, body: e.bodyLines.join("\n"), line: e.line }));
 }
 
-// 3a. Bridge CLI commands from packages/torbit-bridge/src/cli.rs
-const cliRs = readFileSync(join(ROOT, "packages", "torbit-bridge", "src", "cli.rs"), "utf8");
-const cliBlock = cliRs.match(/fn is_cli_command[\s\S]*?matches!\([\s\S]*?\)/)?.[0] ?? "";
+// 3a. Bridge CLI commands from packages/torbit-bridge/cli.go
+const cliGo = readFileSync(join(ROOT, "packages", "torbit-bridge", "cli.go"), "utf8");
+const cliBlock = cliGo.match(/func isCLICommand[\s\S]*?\n}/)?.[0] ?? "";
 const bridgeCommands = new Set(
   [...cliBlock.matchAll(/"([a-z][a-z0-9-]*)"/g)]
     .map((m) => m[1])
@@ -158,7 +158,7 @@ if (!existsSync(bridgeCliRef)) {
   }
   for (const docCmd of documented) {
     if (!bridgeCommands.has(docCmd)) {
-      fail(`docs/reference/bridge-cli.md: stale entry '${docCmd}' not found in packages/torbit-bridge/src/cli.rs`);
+      fail(`docs/reference/bridge-cli.md: stale entry '${docCmd}' not found in packages/torbit-bridge/cli.go`);
     }
   }
 }

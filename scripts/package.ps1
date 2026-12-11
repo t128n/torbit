@@ -39,7 +39,7 @@ foreach ($file in @("install.ps1", "uninstall.ps1", "torbit.env.example", "READM
     Copy-Item (Join-Path $windows $file) (Join-Path $stage $file)
 }
 
-# The Outlook bridge ships as a single Rust/Rune binary (scripts/build-bridge.ps1 -> packages/torbit-bridge/dist/torbit-bridge.exe),
+# The Outlook bridge ships as a single Go/mygo binary (scripts/build-bridge.ps1 -> packages/torbit-bridge/dist/torbit-bridge.exe),
 # also as a standalone release asset that `torbit-bridge upgrade` downloads.
 $bridgeExe = Join-Path $script:TorbitRoot "packages/torbit-bridge/dist/torbit-bridge.exe"
 if (-not (Test-Path $bridgeExe)) {

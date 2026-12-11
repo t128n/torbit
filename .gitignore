@@ -1,8 +1,8 @@
 .work/
 artifacts/
 dist/
-target/
 *.zip
 *.log
 *.env
 !*.env.example
+packages/torbit-bridge/torbit-bridge

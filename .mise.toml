@@ -1,3 +1,3 @@
-# Local toolchain pin for mise users; CI pins the same Rust in `.github/workflows/`.
+# Local toolchain pins for mise users; CI pins the same Go in `.github/workflows/`.
 [tools]
-rust = "1.98.1"
+go = "1.27.3"

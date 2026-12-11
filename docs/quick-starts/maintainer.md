@@ -2,7 +2,7 @@
 
 Build `torbit-windows-x86_64-<version>.zip` from [`upstream.lock`](../reference/config.md#upstreamlock) and the [patch series](../learn/index.md#the-unvendored-overlay).
 
-This quick start requires Windows 10/11 or Windows Server 2022/2025 with Go `1.27.3` (for Orbit), Bun `1.4.4`, Git for Windows, and PowerShell 7. The Outlook bridge also needs Rust `1.98.1` and Visual Studio Build Tools (Desktop development with C++).
+This quick start requires Windows 10/11 or Windows Server 2022/2025 with Go `1.27.3` (for Orbit and the Outlook bridge), Bun `1.4.4`, Git for Windows, and PowerShell 7. The bridge is pure Go (no CGO), so it needs no C toolchain.
 
 ## 1. Clone and bootstrap upstream
 

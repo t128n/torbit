@@ -1,0 +1,1765 @@
+From 1bc93b3a7a53977a32fad3bf565a1fcc519b66ec Mon Sep 17 00:00:00 2001
+From: t <t@local>
+Date: Sun, 13 Dec 2026 20:14:50 +0100
+Subject: [PATCH] feat(databases): public token poll mode for form views
+
+Torbit spike for torbit#52: a presenter enables a form view as a live poll, gets a per-poll capability token for the link/QR, and closes it when done. Respondents need no account; the session is ignored on the public routes and every vote is recorded under a lazily seeded sentinel service user (suspended, unusable password hash, member role).
+
+Token hashes and one-vote-per-voter dedup (SHA-256 of the client voter UUID) live in unmanaged torbit_poll_views/torbit_poll_votes tables created at startup; the stock form config and OpenAPI are unchanged. The hourly limit counts per voter hash, not per sentinel actor. The presenter tally counts poll rows only - no voter ids, no free text. Teamspace databases only for this spike.
+---
+ apps/web/src/app/App.tsx                      |   3 +
+ .../features/docs/database/DatabaseForm.tsx   |  53 +-
+ .../src/features/docs/database/PollPage.tsx   | 101 ++++
+ .../features/docs/database/PollPresenter.tsx  |  94 +++
+ .../features/docs/database/pollApi.test.ts    |  92 +++
+ .../web/src/features/docs/database/pollApi.ts | 169 ++++++
+ server/internal/app/app.go                    |   4 +
+ server/internal/databases/forms.go            |  26 +-
+ server/internal/databases/poll.go             | 534 ++++++++++++++++++
+ .../internal/databases/poll_behavior_test.go  | 301 ++++++++++
+ server/internal/databases/routes.go           |   8 +
+ server/internal/databases/routes_poll.go      | 153 +++++
+ 12 files changed, 1510 insertions(+), 28 deletions(-)
+ create mode 100644 apps/web/src/features/docs/database/PollPage.tsx
+ create mode 100644 apps/web/src/features/docs/database/PollPresenter.tsx
+ create mode 100644 apps/web/src/features/docs/database/pollApi.test.ts
+ create mode 100644 apps/web/src/features/docs/database/pollApi.ts
+ create mode 100644 server/internal/databases/poll.go
+ create mode 100644 server/internal/databases/poll_behavior_test.go
+ create mode 100644 server/internal/databases/routes_poll.go
+
+diff --git a/apps/web/src/app/App.tsx b/apps/web/src/app/App.tsx
+index b4774b20..17052fb0 100644
+--- a/apps/web/src/app/App.tsx
++++ b/apps/web/src/app/App.tsx
+@@ -21,6 +21,7 @@ import { AsanaImportPage } from '@/features/tasks/pages/AsanaImportPage'
+ import { LinearImportPage } from '@/features/tasks/pages/LinearImportPage'
+ import { TrelloImportPage } from '@/features/tasks/pages/TrelloImportPage'
+ import { DocsPage } from '@/features/docs/pages/DocsPage'
++import { PollPage } from '@/features/docs/database/PollPage'
+ import { AccountLayout, AdminLayout, SettingsLayout } from '@/features/settings/pages/SettingsLayout'
+ import { AdminAlertsPage } from '@/features/admin/pages/AdminAlertsPage'
+ import { AdminAuditPage } from '@/features/admin/pages/AdminAuditPage'
+@@ -119,6 +120,8 @@ export default function App() {
+           <Route path="register" element={<RegisterPage />} />
+         </Route>
+         <Route path="oauth/consent" element={<OAuthConsentPage />} />
++        {/* Torbit live poll (torbit#52): public token page, reachable logged out */}
++        <Route path="poll/:workspaceId/:databaseId/:viewId" element={<PollPage />} />
+         {/* outside GuestGate: connect and confirm come back here signed in */}
+         <Route path="login/callback" element={<ProviderCallbackPage />} />
+         {/* outside GuestGate: the Orbit app's passkey sign-in asks for the passkey whether or not this browser is signed in */}
+diff --git a/apps/web/src/features/docs/database/DatabaseForm.tsx b/apps/web/src/features/docs/database/DatabaseForm.tsx
+index fd9141a9..8e2f43dc 100644
+--- a/apps/web/src/features/docs/database/DatabaseForm.tsx
++++ b/apps/web/src/features/docs/database/DatabaseForm.tsx
+@@ -31,6 +31,7 @@ import { useCreateProperty } from './api'
+ import { NewPropertyForm } from './ColumnHeaderMenu'
+ import { useDatabaseEnv } from './context'
+ import { formErrorMessage, useSubmitForm } from './formApi'
++import { PollPresenter } from './PollPresenter'
+ import { GripIcon } from './GripIcon'
+ import { Pill } from './cells/Pill'
+ import { PROPERTY_TYPES } from './propertyMeta'
+@@ -52,7 +53,7 @@ interface DatabaseFormViewProps {
+  * form link" copies the full-page form for members; a linked view block's form link names the link.
+  */
+ export function DatabaseFormView({ database, viewId, form, onForm }: DatabaseFormViewProps) {
+-  const { databaseId, linkId } = useDatabaseEnv()
++  const { workspaceId, databaseId, linkId } = useDatabaseEnv()
+   const location = useLocation()
+   const [preview, setPreview] = useState(false)
+   const path = formPath(databaseId, viewId, linkId)
+@@ -88,6 +89,7 @@ export function DatabaseFormView({ database, viewId, form, onForm }: DatabaseFor
+         </Button>
+       </div>
+       {building ? <FormBuilder database={database} form={form} onForm={onForm} /> : <FormFill database={database} viewId={viewId} form={form} preview={preview} />}
++      {onForm ? <PollPresenter workspaceId={workspaceId} databaseId={databaseId} viewId={viewId} /> : null}
+     </div>
+   )
+ }
+@@ -108,15 +110,19 @@ interface FormFillProps {
+   form: DatabaseFormConfig
+   /** An editor's preview: the form can be tried, but nothing is sent. */
+   preview?: boolean
++  /** Torbit live poll (torbit#52): answers go to the public token route instead of the member submit. */
++  poll?: { notice: string; onSubmit: (answers: Record<string, unknown>) => Promise<unknown> }
+ }
+ 
+ /** The form to fill in, then the thank-you state. Required questions left empty keep it from being sent. */
+-export function FormFill({ database, viewId, form, preview = false }: FormFillProps) {
++export function FormFill({ database, viewId, form, preview = false, poll }: FormFillProps) {
+   const { workspaceId, databaseId, canEditValues } = useDatabaseEnv()
+   const submit = useSubmitForm(workspaceId, databaseId)
+   const [answers, setAnswers] = useState<FormAnswers>({})
+   const [tried, setTried] = useState(false)
+   const [sent, setSent] = useState(false)
++  const [pollError, setPollError] = useState<string | null>(null)
++  const [pollSending, setPollSending] = useState(false)
+   const questions = formQuestions(form, database.properties)
+   const blocking = new Set(blockingAnswers(questions, answers))
+   const title = form.title || database.database.title || 'Untitled form'
+@@ -129,18 +135,20 @@ export function FormFill({ database, viewId, form, preview = false }: FormFillPr
+           <TickCircle className="size-8 text-primary" aria-hidden="true" />
+           <h2 className="text-lg font-semibold">{preview ? 'This is what people see after they submit' : 'Thanks for your answer'}</h2>
+           <p className="text-sm whitespace-pre-wrap text-muted-foreground">{form.confirmation || 'Your answer was added to the database.'}</p>
+-          <Button
+-            type="button"
+-            variant="outline"
+-            size="sm"
+-            onClick={() => {
+-              setSent(false)
+-              setTried(false)
+-              setAnswers({})
+-            }}
+-          >
+-            Submit another answer
+-          </Button>
++          {poll ? null : (
++            <Button
++              type="button"
++              variant="outline"
++              size="sm"
++              onClick={() => {
++                setSent(false)
++                setTried(false)
++                setAnswers({})
++              }}
++            >
++              Submit another answer
++            </Button>
++          )}
+         </div>
+       </FormColumn>
+     )
+@@ -150,6 +158,16 @@ export function FormFill({ database, viewId, form, preview = false }: FormFillPr
+     setTried(true)
+     if (blocking.size > 0) return
+     if (preview) return setSent(true)
++    if (poll) {
++      setPollError(null)
++      setPollSending(true)
++      void poll
++        .onSubmit(answersBody(questions, answers))
++        .then(() => setSent(true))
++        .catch((error: unknown) => setPollError(error instanceof Error ? error.message : 'Could not send the form. Try again.'))
++        .finally(() => setPollSending(false))
++      return
++    }
+     submit.mutate({ viewId, answers: answersBody(questions, answers) }, { onSuccess: () => setSent(true) })
+   }
+   return (
+@@ -167,6 +185,7 @@ export function FormFill({ database, viewId, form, preview = false }: FormFillPr
+           <h2 className="text-2xl font-semibold">{title}</h2>
+           {form.description ? <p className="text-sm whitespace-pre-wrap text-muted-foreground">{form.description}</p> : null}
+           {preview ? <p className="text-xs text-muted-foreground">Preview: answers are not sent.</p> : null}
++          {poll ? <p className="text-xs text-muted-foreground">{poll.notice}</p> : null}
+         </header>
+         {closed ? (
+           <p role="status" className="rounded-md border border-border px-3 py-2 text-sm text-muted-foreground">
+@@ -202,13 +221,13 @@ export function FormFill({ database, viewId, form, preview = false }: FormFillPr
+             </div>
+           )
+         })}
+-        {submit.isError ? (
++        {pollError ?? (submit.isError ? formErrorMessage(submit.error) : null) ? (
+           <p role="alert" className="text-sm text-destructive">
+-            {formErrorMessage(submit.error)}
++            {pollError ?? formErrorMessage(submit.error)}
+           </p>
+         ) : null}
+         <div>
+-          <Button type="submit" disabled={closed || submit.isPending || (!preview && !canEditValues)}>
++          <Button type="submit" disabled={closed || submit.isPending || pollSending || (!preview && !poll && !canEditValues)}>
+             {form.submit_label || 'Submit'}
+           </Button>
+         </div>
+diff --git a/apps/web/src/features/docs/database/PollPage.tsx b/apps/web/src/features/docs/database/PollPage.tsx
+new file mode 100644
+index 00000000..3416b9f8
+--- /dev/null
++++ b/apps/web/src/features/docs/database/PollPage.tsx
+@@ -0,0 +1,101 @@
++import { useMemo, useState } from 'react'
++import { useQuery } from '@tanstack/react-query'
++import { useParams, useSearchParams } from 'react-router'
++import { ClipboardText } from 'reicon-react'
++import { EmptyState } from '@/components/common/EmptyState'
++import { Spinner } from '@/components/ui/spinner'
++import { formConfig } from '@orbit/database/form'
++import { repairConfig } from '@orbit/database/view'
++import { parseDatabase } from '@orbit/database/values'
++import type { DatabaseDetail } from '@orbit/api/generated/types.gen'
++import { DatabaseEnvContext, type DatabaseEnv } from './context'
++import { FormFill } from './DatabaseForm'
++import { fetchPollForm, pollVoterKey, submitPollVote } from './pollApi'
++
++export const POLL_NOTICE = 'No account needed; votes stored without your name; presenter sees totals.'
++
++/**
++ * The public poll page (torbit#52): `/poll/<workspace>/<database>/<view>?t=<token>`, reachable
++ * logged out. It renders the form view's questions with the member form's own controls; the
++ * submit goes to the token route with this browser's per-poll voter UUID. A signed-in member
++ * opening the link gets the same page and is recorded the same way (uniform-anon).
++ */
++export function PollPage() {
++  const { workspaceId = '', databaseId = '', viewId = '' } = useParams()
++  const [token] = useSearchParams()
++  const capability = token.get('t') ?? ''
++  const [storage] = useState(() => {
++    try {
++      return globalThis.localStorage
++    } catch {
++      return null
++    }
++  })
++  const voterKey = useMemo(() => pollVoterKey(storage, viewId), [storage, viewId])
++  const query = useQuery({
++    queryKey: ['torbit-poll', workspaceId, databaseId, viewId, capability],
++    queryFn: () => fetchPollForm(workspaceId, databaseId, viewId, capability),
++    retry: false,
++  })
++
++  const env: DatabaseEnv = {
++    workspaceId,
++    databaseId,
++    ctx: {
++      userId: '',
++      now: Date.now(),
++      timeZone: Intl.DateTimeFormat().resolvedOptions().timeZone || 'UTC',
++      members: new Map(),
++    },
++    users: new Map(),
++    canEditValues: true,
++    canEditSchema: false,
++    canEditViews: false,
++    linkId: null,
++  }
++
++  let content
++  if (query.data) {
++    const detail = {
++      database: query.data.database,
++      properties: query.data.properties,
++      views: [query.data.view],
++      rows: [],
++    } as unknown as DatabaseDetail
++    const database = parseDatabase(detail)
++    const view = database.views.find((candidate) => candidate.id === viewId)
++    const form = view ? formConfig(repairConfig(view, database.properties), database.properties) : null
++    content =
++      form && view ? (
++        <FormFill
++          database={database}
++          viewId={viewId}
++          form={query.data.enabled ? form : { ...form, access: 'closed' }}
++          poll={{
++            notice: POLL_NOTICE,
++            onSubmit: (answers) => submitPollVote(workspaceId, databaseId, viewId, capability, voterKey, answers),
++          }}
++        />
++      ) : (
++        <EmptyState icon={ClipboardText} title="Form not found" description="This form was deleted." />
++      )
++  } else if (query.isPending) {
++    content = <Spinner className="mx-auto text-muted-foreground" />
++  } else {
++    content = (
++      <EmptyState
++        icon={ClipboardText}
++        title="Poll unavailable"
++        description={query.error instanceof Error ? query.error.message : 'This poll link is not valid.'}
++      />
++    )
++  }
++
++  return (
++    <DatabaseEnvContext.Provider value={env}>
++      <div className="flex min-h-svh flex-col overflow-auto bg-background px-6 pt-12 pb-24 max-[899px]:px-3">
++        {content}
++      </div>
++    </DatabaseEnvContext.Provider>
++  )
++}
+diff --git a/apps/web/src/features/docs/database/PollPresenter.tsx b/apps/web/src/features/docs/database/PollPresenter.tsx
+new file mode 100644
+index 00000000..5f31de2f
+--- /dev/null
++++ b/apps/web/src/features/docs/database/PollPresenter.tsx
+@@ -0,0 +1,94 @@
++import { useState } from 'react'
++import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
++import { toast } from 'sonner'
++import { Button } from '@/components/ui/button'
++import { Input } from '@/components/ui/input'
++import { InfoTip } from '@/components/common/InfoTip'
++import { queryKeys } from '@/api/queryKeys'
++import { writeClipboard } from '@/lib/clipboard'
++import { closePoll, enablePoll, fetchPollResults, pollErrorMessage, type PollResults } from './pollApi'
++
++/**
++ * The presenter's poll panel on a form view (torbit#52): enable/close the public link and read
++ * the tally (counts only). The tally query key sits under the database key, so the workspace
++ * events socket's database invalidation refreshes it with every new vote — no new push protocol.
++ */
++export function PollPresenter({ workspaceId, databaseId, viewId }: { workspaceId: string; databaseId: string; viewId: string }) {
++  const queryClient = useQueryClient()
++  const [link, setLink] = useState<string | null>(null)
++  const key = [...queryKeys.database(workspaceId, databaseId), 'poll-results', viewId] as const
++  const results = useQuery({ queryKey: key, queryFn: () => fetchPollResults(workspaceId, databaseId, viewId) })
++  const invalidate = () => void queryClient.invalidateQueries({ queryKey: key })
++  const enable = useMutation({
++    mutationFn: () => enablePoll(workspaceId, databaseId, viewId),
++    onSuccess: ({ token }) => {
++      setLink(`${window.location.origin}/poll/${workspaceId}/${databaseId}/${viewId}?t=${token}`)
++      invalidate()
++    },
++    onError: (error) => toast.error(error instanceof Error ? error.message : pollErrorMessage(undefined)),
++  })
++  const close = useMutation({
++    mutationFn: () => closePoll(workspaceId, databaseId, viewId),
++    onSuccess: invalidate,
++    onError: (error) => toast.error(error instanceof Error ? error.message : pollErrorMessage(undefined)),
++  })
++
++  const tally: PollResults | undefined = results.data
++  return (
++    <div className="flex w-full max-w-[640px] flex-col gap-3 rounded-lg border border-border p-3">
++      <div className="flex items-center justify-between gap-3 text-sm">
++        <span className="inline-flex items-center gap-1.5">
++          Live poll
++          <InfoTip text="Anyone with the link can vote, no account needed; votes stored without your name; presenter sees totals. Closing the poll stops new votes." />
++        </span>
++        {tally?.enabled ? (
++          <Button type="button" variant="outline" size="sm" disabled={close.isPending} onClick={() => close.mutate()}>
++            Close poll
++          </Button>
++        ) : (
++          <Button type="button" size="sm" disabled={enable.isPending} onClick={() => enable.mutate()}>
++            Enable poll link
++          </Button>
++        )}
++      </div>
++      {link ? (
++        <div className="flex items-center gap-2">
++          <Input readOnly aria-label="Poll link" value={link} onFocus={(event) => event.target.select()} />
++          <Button
++            type="button"
++            variant="outline"
++            size="sm"
++            onClick={() => void writeClipboard(link).then(() => toast.success('Poll link copied.'), () => toast.error('Could not copy the link.'))}
++          >
++            Copy
++          </Button>
++        </div>
++      ) : null}
++      {tally ? (
++        <div className="flex flex-col gap-2 text-sm">
++          <p className="text-muted-foreground">
++            {tally.enabled ? 'Poll open' : 'Poll closed'} · {tally.total_votes} {tally.total_votes === 1 ? 'vote' : 'votes'}
++          </p>
++          {tally.questions.map((question) => (
++            <div key={question.property_id} className="flex flex-col gap-1">
++              <span className="font-medium">{question.label || question.name}</span>
++              {question.options ? (
++                question.options.map((option) => (
++                  <div key={option.id} className="flex items-center gap-2">
++                    <span className="w-40 truncate">{option.name}</span>
++                    <span className="h-2 rounded bg-primary" style={{ width: `${option.count * 24}px`, maxWidth: '12rem' }} aria-hidden="true" />
++                    <span>{option.count}</span>
++                  </div>
++                ))
++              ) : (
++                <span className="text-muted-foreground">{question.responses} responses</span>
++              )}
++            </div>
++          ))}
++        </div>
++      ) : results.isError ? (
++        <p className="text-sm text-destructive">Could not load the tally.</p>
++      ) : null}
++    </div>
++  )
++}
+diff --git a/apps/web/src/features/docs/database/pollApi.test.ts b/apps/web/src/features/docs/database/pollApi.test.ts
+new file mode 100644
+index 00000000..fc43ecfc
+--- /dev/null
++++ b/apps/web/src/features/docs/database/pollApi.test.ts
+@@ -0,0 +1,92 @@
++import { expect, test } from 'bun:test'
++import { isCanonicalUuidV7, newVoterUuid, pollErrorMessage, pollVoterKey } from './pollApi'
++
++const CANONICAL_V7 = /^[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/
++
++function memoryStorage(initial: Record<string, string> = {}) {
++  const values = new Map(Object.entries(initial))
++  return {
++    getItem: (key: string) => values.get(key) ?? null,
++    setItem: (key: string, value: string) => void values.set(key, value),
++  }
++}
++
++test('the voter key is one UUID per poll, kept in storage', () => {
++  const storage = memoryStorage()
++  let made = 0
++  const make = () => `00000000-0000-7000-8000-${String(++made).padStart(12, '0')}`
++  const first = pollVoterKey(storage, 'view-1', make)
++  expect(first).toBe('00000000-0000-7000-8000-000000000001')
++  expect(pollVoterKey(storage, 'view-1', make)).toBe(first)
++  expect(pollVoterKey(storage, 'view-2', make)).not.toBe(first)
++  expect(made).toBe(2)
++})
++
++test('a generated voter key is a canonical lowercase UUIDv7 the server accepts', () => {
++  const before = Date.now()
++  for (let index = 0; index < 20; index += 1) {
++    const key = newVoterUuid()
++    expect(key).toMatch(CANONICAL_V7)
++    expect(isCanonicalUuidV7(key)).toBe(true)
++    expect(key[14]).toBe('7')
++    expect('89ab').toContain(key[19]!)
++    expect(key).toBe(key.toLowerCase())
++    // The first 48 bits are the Unix-ms timestamp.
++    const stamp = Number.parseInt(key.slice(0, 8) + key.slice(9, 13), 16)
++    expect(stamp).toBeGreaterThanOrEqual(before)
++    expect(stamp).toBeLessThanOrEqual(Date.now())
++  }
++  expect(isCanonicalUuidV7('9b84d764-4a18-4d74-9a9a-acb365ae2bd4')).toBe(false)
++  expect(isCanonicalUuidV7('01A270DE-104C-7A7B-B48A-384E48DF162D')).toBe(false)
++  expect(isCanonicalUuidV7('not-a-uuid')).toBe(false)
++})
++
++test('a stored non-v7 voter key is regenerated and overwritten, a stored v7 is preserved', () => {
++  const freshV7 = '01a270de-104c-7a7b-b48a-384e48df162d'
++  // The v4 the buggy build stored (e.g. in a real browser) must not be sent again.
++  const healed = memoryStorage({ 'torbit-poll-voter:view-1': '9b84d764-4a18-4d74-9a9a-acb365ae2bd4' })
++  let made = 0
++  const make = () => {
++    made += 1
++    return freshV7
++  }
++  expect(pollVoterKey(healed, 'view-1', make)).toBe(freshV7)
++  expect(made).toBe(1)
++  expect(healed.getItem('torbit-poll-voter:view-1')).toBe(freshV7)
++  // Same for other invalid stored values: uppercase v7 and garbage.
++  for (const bad of ['01A270DE-104C-7A7B-B48A-384E48DF162D', 'not-a-uuid']) {
++    const storage = memoryStorage({ 'torbit-poll-voter:view-1': bad })
++    expect(pollVoterKey(storage, 'view-1', () => freshV7)).toBe(freshV7)
++    expect(storage.getItem('torbit-poll-voter:view-1')).toBe(freshV7)
++  }
++  // A stored valid v7 is kept as-is and the generator is not called.
++  let keptMade = 0
++  const kept = memoryStorage({ 'torbit-poll-voter:view-1': freshV7 })
++  expect(
++    pollVoterKey(kept, 'view-1', () => {
++      keptMade += 1
++      return '00000000-0000-7000-8000-000000000099'
++    }),
++  ).toBe(freshV7)
++  expect(keptMade).toBe(0)
++})
++
++test('blocked storage falls back to a fresh key instead of throwing', () => {
++  const broken = {
++    getItem: () => {
++      throw new Error('blocked')
++    },
++    setItem: () => {
++      throw new Error('blocked')
++    },
++  }
++  expect(pollVoterKey(broken, 'view-1', () => 'fresh-key')).toBe('fresh-key')
++  expect(pollVoterKey(null, 'view-1', () => 'fresh-key')).toBe('fresh-key')
++})
++
++test('poll problems say closed, already-voted and invalid-link in plain words, never "anonymous"', () => {
++  expect(pollErrorMessage('database_poll_closed')).toContain('closed')
++  expect(pollErrorMessage('database_poll_duplicate')).toContain('already voted')
++  expect(pollErrorMessage('database_view_not_found')).toContain('not valid')
++  expect(pollErrorMessage(undefined)).not.toContain('anonymous')
++})
+diff --git a/apps/web/src/features/docs/database/pollApi.ts b/apps/web/src/features/docs/database/pollApi.ts
+new file mode 100644
+index 00000000..36314255
+--- /dev/null
++++ b/apps/web/src/features/docs/database/pollApi.ts
+@@ -0,0 +1,169 @@
++/**
++ * Torbit live-poll client (torbit#52, patch 0009): the undocumented poll endpoints. The public
++ * calls carry only the per-poll capability token (?t=) and the per-poll voter UUID; they never
++ * rely on the session cookie, and the server ignores it there too.
++ */
++
++import { uuidV7 } from '@/features/settings/pages/mail/mailSettingsLib'
++
++export interface PollFormResponse {
++  database: { id: string; title: string; icon: string | null; locked: boolean; row_count: number }
++  properties: unknown[]
++  view: { id: string; name: string; type: string; config: Record<string, unknown>; position: number }
++  enabled: boolean
++}
++
++export interface PollOptionCount {
++  id: string
++  name: string
++  count: number
++}
++
++export interface PollQuestionResult {
++  property_id: string
++  name: string
++  label?: string
++  type: string
++  options?: PollOptionCount[]
++  responses: number
++}
++
++export interface PollResults {
++  view_id: string
++  enabled: boolean
++  total_votes: number
++  questions: PollQuestionResult[]
++}
++
++/** The words for a failed poll request, shown where the respondent or presenter stands. */
++export function pollErrorMessage(code: string | undefined): string {
++  switch (code) {
++    case 'database_poll_closed':
++    case 'database_form_closed':
++      return 'This poll is closed.'
++    case 'database_poll_duplicate':
++      return 'You have already voted in this poll.'
++    case 'database_form_rate_limited':
++      return 'You sent this too often. Try again in an hour.'
++    case 'database_row_limit':
++      return 'This poll has reached its limit.'
++    case 'database_view_not_found':
++    case 'page_not_found':
++      return 'This poll link is not valid.'
++    default:
++      return 'Could not reach the poll. Try again.'
++  }
++}
++
++class PollProblem extends Error {
++  readonly code: string | undefined
++  constructor(code: string | undefined) {
++    super(pollErrorMessage(code))
++    this.code = code
++  }
++}
++
++async function pollRequest<T>(path: string, init: RequestInit): Promise<T> {
++  const response = await fetch(path, init)
++  if (!response.ok) {
++    let code: string | undefined
++    try {
++      code = ((await response.json()) as { code?: string }).code
++    } catch {
++      // a non-JSON failure keeps the generic words
++    }
++    throw new PollProblem(code)
++  }
++  return (await response.json()) as T
++}
++
++const publicBase = (workspaceId: string, databaseId: string, viewId: string) =>
++  `/api/v1/workspaces/${workspaceId}/databases/${databaseId}/polls/${viewId}`
++
++/** The poll's questions for a valid token; no session is sent or needed. */
++export function fetchPollForm(workspaceId: string, databaseId: string, viewId: string, token: string): Promise<PollFormResponse> {
++  return pollRequest<PollFormResponse>(`${publicBase(workspaceId, databaseId, viewId)}?t=${encodeURIComponent(token)}`, {
++    credentials: 'omit',
++  })
++}
++
++/** One vote under the token; the voter UUID is hashed server-side and never sent again. */
++export function submitPollVote(
++  workspaceId: string,
++  databaseId: string,
++  viewId: string,
++  token: string,
++  voterKey: string,
++  answers: Record<string, unknown>,
++): Promise<unknown> {
++  return pollRequest(`${publicBase(workspaceId, databaseId, viewId)}/submit?t=${encodeURIComponent(token)}`, {
++    method: 'POST',
++    credentials: 'omit',
++    headers: { 'Content-Type': 'application/json' },
++    body: JSON.stringify({ answers, voter_key: voterKey }),
++  })
++}
++
++type KeyStorage = Pick<Storage, 'getItem' | 'setItem'>
++
++/** The canonical lowercase UUIDv7 form the server's `id.Parse` accepts (version 7, variant 10xx). */
++const CANONICAL_UUID_V7 = /^[0-9a-f]{8}-[0-9a-f]{4}-7[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/
++
++export function isCanonicalUuidV7(value: string): boolean {
++  return CANONICAL_UUID_V7.test(value)
++}
++
++/**
++ * A fresh voter key. The server accepts only a canonical UUIDv7 `voter_key`, so this reuses the
++ * web app's existing `uuidV7()` generator rather than `crypto.randomUUID()` (v4). When Web Crypto
++ * is unavailable the reused generator still stamps the v7 bits; only its random bytes change source.
++ */
++export function newVoterUuid(): string {
++  try {
++    return uuidV7()
++  } catch {
++    return uuidV7(
++      Date.now(),
++      Uint8Array.from({ length: 10 }, () => Math.floor(Math.random() * 256)),
++    )
++  }
++}
++
++/**
++ * This browser's voter UUID for one poll (localStorage `torbit-poll-voter:<viewId>`); a fresh one when storage is blocked.
++ * A stored value that is not a canonical UUIDv7 (for example a v4 from the earlier buggy build) is
++ * regenerated and overwritten, never sent as-is.
++ */
++export function pollVoterKey(storage: KeyStorage | null, viewId: string, make: () => string = newVoterUuid): string {
++  const key = `torbit-poll-voter:${viewId}`
++  try {
++    const existing = storage?.getItem(key)
++    if (existing && isCanonicalUuidV7(existing)) return existing
++    const fresh = make()
++    storage?.setItem(key, fresh)
++    return fresh
++  } catch {
++    return make()
++  }
++}
++
++/** Presenter calls (signed in): enable returns the one-time plaintext token. */
++export function enablePoll(workspaceId: string, databaseId: string, viewId: string): Promise<{ token: string; enabled: boolean }> {
++  return pollRequest(`/api/v1/workspaces/${workspaceId}/databases/${databaseId}/forms/${viewId}/poll`, {
++    method: 'POST',
++    credentials: 'include',
++  })
++}
++
++export function closePoll(workspaceId: string, databaseId: string, viewId: string): Promise<{ enabled: boolean }> {
++  return pollRequest(`/api/v1/workspaces/${workspaceId}/databases/${databaseId}/forms/${viewId}/poll/close`, {
++    method: 'POST',
++    credentials: 'include',
++  })
++}
++
++export function fetchPollResults(workspaceId: string, databaseId: string, viewId: string): Promise<PollResults> {
++  return pollRequest(`/api/v1/workspaces/${workspaceId}/databases/${databaseId}/forms/${viewId}/poll/results`, {
++    credentials: 'include',
++  })
++}
+diff --git a/server/internal/app/app.go b/server/internal/app/app.go
+index 7600b917..7f8c94f8 100644
+--- a/server/internal/app/app.go
++++ b/server/internal/app/app.go
+@@ -19,6 +19,7 @@ import (
+ 	"syscall"
+ 	"time"
+ 
++	"github.com/coollabsio/orbit/server/internal/databases"
+ 	"github.com/coollabsio/orbit/server/internal/hooks"
+ 	"github.com/coollabsio/orbit/server/internal/httpx"
+ 	"github.com/coollabsio/orbit/server/internal/platform/backup"
+@@ -123,6 +124,9 @@ func Build(ctx context.Context, cfg config.Config, options Options) (*App, error
+ 	if err := githubbinding.Bind(ctx, database, cfg.GitHub); err != nil {
+ 		return fail(fmt.Errorf("invalid configuration: %w", err))
+ 	}
++	if err := databases.EnsurePollSchema(ctx, database); err != nil {
++		return fail(fmt.Errorf("poll schema initialization failed: %w", err))
++	}
+ 
+ 	if err := checkIntegrity(ctx, database); err != nil {
+ 		return fail(fmt.Errorf("database integrity check failed before listener bind: %w", err))
+diff --git a/server/internal/databases/forms.go b/server/internal/databases/forms.go
+index d30bc7a9..f9fb1ce2 100644
+--- a/server/internal/databases/forms.go
++++ b/server/internal/databases/forms.go
+@@ -51,7 +51,7 @@ func (s *Store) SubmitForm(ctx context.Context, workspaceID, databaseID, actorID
+ 		return DatabaseRow{}, err
+ 	}
+ 	var input NewRow
+-	if err := admitForm(ctx, tx, workspaceID, databaseID, actorID, submission, &input, now); err != nil {
++	if err := admitForm(ctx, tx, workspaceID, databaseID, actorID, submission, &input, now, false); err != nil {
+ 		return DatabaseRow{}, err
+ 	}
+ 	row, err := insertRowInTx(ctx, tx, id.New(), workspaceID, databaseID, actorID, input, nil, requestID, now)
+@@ -67,9 +67,11 @@ func (s *Store) SubmitForm(ctx context.Context, workspaceID, databaseID, actorID
+ 
+ // admitForm runs inside the submission's write transaction: it refuses a closed form and a member over the hourly
+ // limit, then checks the answers against the questions and puts them into input. Answers to properties the form
+-// does not ask for and empty required answers are 422 answers.<id>.
++// does not ask for and empty required answers are 422 answers.<id>. Torbit's poll path passes skipActorRate: its
++// submissions share the sentinel actor, whose audit-counted limit would cap the whole poll, so SubmitPoll counts
++// per voter hash instead.
+ func admitForm(ctx context.Context, tx *sql.Tx, workspaceID, databaseID, actorID id.ID, submission FormSubmission,
+-	input *NewRow, now timestamp.Millis) error {
++	input *NewRow, now timestamp.Millis, skipActorRate bool) error {
+ 	properties, err := propertiesInTx(ctx, tx, databaseID)
+ 	if err != nil {
+ 		return err
+@@ -91,14 +93,16 @@ func admitForm(ctx context.Context, tx *sql.Tx, workspaceID, databaseID, actorID
+ 	if form.Access == FormClosed {
+ 		return ErrFormClosed
+ 	}
+-	var recent int64
+-	if err := tx.QueryRowContext(ctx, "SELECT CAST(COUNT(*) AS BIGINT) FROM audit_events WHERE workspace_id = $1 "+
+-		"AND occurred_at > $2 AND actor_id = $3 AND action = $4", workspaceID.String(), int64(now)-hourMillis,
+-		actorID.String(), formSubmitted).Scan(&recent); err != nil {
+-		return err
+-	}
+-	if recent >= MaxSubmissionsPerHour {
+-		return ErrFormRateLimit
++	if !skipActorRate {
++		var recent int64
++		if err := tx.QueryRowContext(ctx, "SELECT CAST(COUNT(*) AS BIGINT) FROM audit_events WHERE workspace_id = $1 "+
++			"AND occurred_at > $2 AND actor_id = $3 AND action = $4", workspaceID.String(), int64(now)-hourMillis,
++			actorID.String(), formSubmitted).Scan(&recent); err != nil {
++			return err
++		}
++		if recent >= MaxSubmissionsPerHour {
++			return ErrFormRateLimit
++		}
+ 	}
+ 	answers := make(map[id.ID]any, len(submission.Answers))
+ 	for _, answer := range submission.Answers {
+diff --git a/server/internal/databases/poll.go b/server/internal/databases/poll.go
+new file mode 100644
+index 00000000..4fbdff24
+--- /dev/null
++++ b/server/internal/databases/poll.go
+@@ -0,0 +1,534 @@
++package databases
++
++// Torbit poll spike (torbit#52): a form view can be opened to respondents who have no workspace
++// account through a per-poll capability token. The stock form config is unchanged (no new
++// FormAccess value); the token hash and the enabled flag live in the unmanaged
++// torbit_poll_views table, and one-vote-per-voter dedup plus the per-voter hourly count live in
++// torbit_poll_votes (voter keys are client UUIDs, stored only as SHA-256 hashes). Both tables are
++// created at startup (EnsurePollSchema) without a schema migration, so schema_migrations stays at
++// the stock Orbit version, following the torbit_github_host_binding precedent (patch 0002).
++//
++// Submissions through the public link are always recorded under a sentinel per-workspace service
++// user (uniform-anon decision): the session cookie is never consulted on the public routes, so a
++// signed-in member following the link is recorded exactly like a non-member. The sentinel is
++// suspended and its password hash is random and unusable, so it cannot sign in; access.Require
++// does not check suspension, which is what lets open() accept it as a member. Poll databases are
++// teamspace-only for this spike: a personal-space database is never reachable through a token.
++
++import (
++	"context"
++	"crypto/rand"
++	"crypto/sha256"
++	"crypto/subtle"
++	"database/sql"
++	"encoding/hex"
++	"errors"
++	"strings"
++
++	"github.com/coollabsio/orbit/server/internal/platform/db"
++	"github.com/coollabsio/orbit/server/internal/platform/id"
++	"github.com/coollabsio/orbit/server/internal/platform/timestamp"
++)
++
++var (
++	// ErrPollClosed: the presenter closed the poll (torbit_poll_views.enabled = 0); 409.
++	ErrPollClosed = errors.New("database poll is closed")
++	// ErrPollDuplicate: this voter key already voted in this poll; 409.
++	ErrPollDuplicate = errors.New("database poll already has this vote")
++)
++
++// pollTokenHash is the stored form of a capability token (and, for voter keys, of a voter UUID).
++func pollTokenHash(token string) string {
++	sum := sha256.Sum256([]byte(token))
++	return hex.EncodeToString(sum[:])
++}
++
++func ensurePollSchemaTx(ctx context.Context, tx *sql.Tx) error {
++	if _, err := tx.ExecContext(ctx, "CREATE TABLE IF NOT EXISTS torbit_poll_views ("+
++		"view_id TEXT PRIMARY KEY, "+
++		"workspace_id TEXT NOT NULL, "+
++		"database_id TEXT NOT NULL, "+
++		"token_hash TEXT NOT NULL, "+
++		"enabled BIGINT NOT NULL DEFAULT 1"+
++		")"); err != nil {
++		return err
++	}
++	_, err := tx.ExecContext(ctx, "CREATE TABLE IF NOT EXISTS torbit_poll_votes ("+
++		"view_id TEXT NOT NULL, "+
++		"voter_hash TEXT NOT NULL, "+
++		"row_id TEXT NOT NULL, "+
++		"created_at BIGINT NOT NULL, "+
++		"UNIQUE (view_id, voter_hash)"+
++		")")
++	return err
++}
++
++// EnsurePollSchema creates the torbit poll tables at startup. It is idempotent and also run inside
++// each poll transaction, so stores built without app.Build (tests) work too.
++func EnsurePollSchema(ctx context.Context, database *db.Database) error {
++	tx, err := database.ImmediateTransaction(ctx)
++	if err != nil {
++		return err
++	}
++	defer tx.Rollback()
++	if err := ensurePollSchemaTx(ctx, tx); err != nil {
++		return err
++	}
++	return tx.Commit()
++}
++
++// sentinelEmail is the sentinel user's unique normalized email for one workspace.
++func sentinelEmail(workspaceID id.ID) string {
++	return "torbit-poll-anon-" + strings.ReplaceAll(workspaceID.String(), "-", "") + "@torbit.invalid"
++}
++
++// ensureSentinel returns the workspace's sentinel poll user, inserting it (suspended, unusable
++// password hash, member role) on first use. Inside the caller's write transaction.
++func ensureSentinel(ctx context.Context, tx *sql.Tx, workspaceID id.ID, now timestamp.Millis) (id.ID, error) {
++	email := sentinelEmail(workspaceID)
++	var userID id.ID
++	err := tx.QueryRowContext(ctx, "SELECT id FROM users WHERE normalized_email = $1", email).Scan(&userID)
++	switch {
++	case errors.Is(err, sql.ErrNoRows):
++		raw := make([]byte, 32)
++		if _, err := rand.Read(raw); err != nil {
++			return id.ID{}, err
++		}
++		userID = id.New()
++		if _, err := tx.ExecContext(ctx, "INSERT INTO users (id, email, normalized_email, display_name, "+
++			"password_hash, suspended_at, created_at, updated_at) VALUES ($1, $2, $3, $4, $5, $6, $7, $8)",
++			userID, email, email, "Poll respondent (no account)",
++			"torbit-poll-disabled:"+hex.EncodeToString(raw), now, now, now); err != nil {
++			return id.ID{}, err
++		}
++	case err != nil:
++		return id.ID{}, err
++	}
++	if _, err := tx.ExecContext(ctx, "INSERT INTO memberships (id, workspace_id, user_id, role, "+
++		"created_at, updated_at) VALUES ($1, $2, $3, 'member', $4, $5) ON CONFLICT DO NOTHING",
++		id.New(), workspaceID, userID, now, now); err != nil {
++		return id.ID{}, err
++	}
++	return userID, nil
++}
++
++// pollPageTx is pollPage without any actor: a live teamspace database page of the workspace.
++func pollPageTx(ctx context.Context, tx *sql.Tx, workspaceID, databaseID id.ID) (databasePage, error) {
++	var page databasePage
++	err := tx.QueryRowContext(ctx, "SELECT id, title, icon, kind, locked_at, parent_id, teamspace_id FROM pages "+
++		"WHERE id = $1 AND workspace_id = $2 AND teamspace_id IS NOT NULL AND deleted_at IS NULL",
++		databaseID, workspaceID).
++		Scan(&page.ID, &page.Title, &page.Icon, &page.Kind, &page.LockedAt, &page.ParentID, &page.TeamspaceID)
++	if errors.Is(err, sql.ErrNoRows) {
++		return page, ErrNotFound
++	}
++	if err != nil {
++		return page, err
++	}
++	if page.Kind != "database" {
++		return page, ErrNotFound
++	}
++	return page, nil
++}
++
++// findFormViewTx loads the form view (and properties) of a database inside tx.
++func findFormViewTx(ctx context.Context, tx *sql.Tx, databaseID, viewID id.ID) (*DatabaseView, []Property, error) {
++	properties, err := propertiesInTx(ctx, tx, databaseID)
++	if err != nil {
++		return nil, nil, err
++	}
++	views, err := viewsInTx(ctx, tx, databaseID, allViews, properties)
++	if err != nil {
++		return nil, nil, err
++	}
++	for i := range views {
++		if views[i].ID == viewID && views[i].Type == ViewForm {
++			return &views[i], properties, nil
++		}
++	}
++	return nil, nil, ErrViewNotFound
++}
++
++type pollRecord struct {
++	tokenHash string
++	enabled   bool
++}
++
++// pollRecordTx reads the torbit_poll_views row of a view; a missing row is ErrViewNotFound, so a
++// wrong/absent token and a never-enabled poll are indistinguishable (404).
++func pollRecordTx(ctx context.Context, tx *sql.Tx, workspaceID, databaseID, viewID id.ID) (pollRecord, error) {
++	var record pollRecord
++	var storedWorkspace, storedDatabase string
++	var enabled db.Flag
++	err := tx.QueryRowContext(ctx, "SELECT token_hash, enabled, workspace_id, database_id "+
++		"FROM torbit_poll_views WHERE view_id = $1", viewID).
++		Scan(&record.tokenHash, &enabled, &storedWorkspace, &storedDatabase)
++	if errors.Is(err, sql.ErrNoRows) {
++		return record, ErrViewNotFound
++	}
++	if err != nil {
++		return record, err
++	}
++	if storedWorkspace != workspaceID.String() || storedDatabase != databaseID.String() {
++		return record, ErrViewNotFound
++	}
++	record.enabled = bool(enabled)
++	return record, nil
++}
++
++// checkPollToken compares the presented token's hash with the stored one in constant time.
++func checkPollToken(record pollRecord, token string) error {
++	if token == "" || subtle.ConstantTimeCompare([]byte(record.tokenHash), []byte(pollTokenHash(token))) != 1 {
++		return ErrViewNotFound
++	}
++	return nil
++}
++
++// EnablePoll opens a form view to token respondents (rotating the token): it lazily seeds the
++// workspace sentinel, stores only the token hash, and returns the plaintext token once.
++func (s *Store) EnablePoll(ctx context.Context, workspaceID, databaseID, viewID, actorID id.ID,
++	now timestamp.Millis) (string, error) {
++	tx, err := s.db.ImmediateTransaction(ctx)
++	if err != nil {
++		return "", err
++	}
++	defer tx.Rollback()
++	if _, err := open(ctx, tx, workspaceID, databaseID, actorID); err != nil {
++		return "", err
++	}
++	if err := ensurePollSchemaTx(ctx, tx); err != nil {
++		return "", err
++	}
++	if _, _, err := findFormViewTx(ctx, tx, databaseID, viewID); err != nil {
++		return "", err
++	}
++	if _, err := ensureSentinel(ctx, tx, workspaceID, now); err != nil {
++		return "", err
++	}
++	raw := make([]byte, 32)
++	if _, err := rand.Read(raw); err != nil {
++		return "", err
++	}
++	token := hex.EncodeToString(raw)
++	if _, err := tx.ExecContext(ctx, "INSERT INTO torbit_poll_views (view_id, workspace_id, database_id, "+
++		"token_hash, enabled) VALUES ($1, $2, $3, $4, 1) "+
++		"ON CONFLICT (view_id) DO UPDATE SET workspace_id = excluded.workspace_id, "+
++		"database_id = excluded.database_id, token_hash = excluded.token_hash, enabled = 1",
++		viewID, workspaceID, databaseID, pollTokenHash(token)); err != nil {
++		return "", err
++	}
++	if err := tx.Commit(); err != nil {
++		return "", err
++	}
++	return token, nil
++}
++
++// ClosePoll closes a poll: the public link stops taking answers (409), the token row stays.
++func (s *Store) ClosePoll(ctx context.Context, workspaceID, databaseID, viewID, actorID id.ID) error {
++	tx, err := s.db.ImmediateTransaction(ctx)
++	if err != nil {
++		return err
++	}
++	defer tx.Rollback()
++	if _, err := open(ctx, tx, workspaceID, databaseID, actorID); err != nil {
++		return err
++	}
++	if err := ensurePollSchemaTx(ctx, tx); err != nil {
++		return err
++	}
++	if _, _, err := findFormViewTx(ctx, tx, databaseID, viewID); err != nil {
++		return err
++	}
++	result, err := tx.ExecContext(ctx, "UPDATE torbit_poll_views SET enabled = 0 WHERE view_id = $1 "+
++		"AND workspace_id = $2 AND database_id = $3", viewID, workspaceID, databaseID)
++	if err != nil {
++		return err
++	}
++	if changed, err := result.RowsAffected(); err != nil || changed == 0 {
++		if err != nil {
++			return err
++		}
++		return ErrViewNotFound
++	}
++	return tx.Commit()
++}
++
++// PollFormDetail is what the public poll page renders: the database head, its properties and the
++// form view, plus whether the poll currently takes answers.
++type PollFormDetail struct {
++	Database   DatabaseHead       `json:"database"`
++	Properties []DatabaseProperty `json:"properties"`
++	View       DatabaseView       `json:"view"`
++	Enabled    bool               `json:"enabled"`
++}
++
++// PollForm loads a poll's questions for a valid token, without any session.
++func (s *Store) PollForm(ctx context.Context, workspaceID, databaseID, viewID id.ID, token string) (PollFormDetail, error) {
++	tx, err := s.db.ImmediateTransaction(ctx)
++	if err != nil {
++		return PollFormDetail{}, err
++	}
++	defer tx.Rollback()
++	if err := ensurePollSchemaTx(ctx, tx); err != nil {
++		return PollFormDetail{}, err
++	}
++	record, err := pollRecordTx(ctx, tx, workspaceID, databaseID, viewID)
++	if err != nil {
++		return PollFormDetail{}, err
++	}
++	if err := checkPollToken(record, token); err != nil {
++		return PollFormDetail{}, err
++	}
++	page, err := pollPageTx(ctx, tx, workspaceID, databaseID)
++	if err != nil {
++		return PollFormDetail{}, err
++	}
++	view, properties, err := findFormViewTx(ctx, tx, databaseID, viewID)
++	if err != nil {
++		return PollFormDetail{}, err
++	}
++	out := PollFormDetail{
++		Database:   DatabaseHead{ID: page.ID, Title: page.Title, Icon: page.Icon, Locked: page.LockedAt != nil},
++		Properties: make([]DatabaseProperty, len(properties)),
++		View:       *view,
++		Enabled:    record.enabled,
++	}
++	for i, property := range properties {
++		out.Properties[i] = property.Output()
++	}
++	return out, tx.Commit()
++}
++
++// SubmitPoll records one token respondent's answers as a new row created by the sentinel, in one
++// transaction with the token check, the per-voter dedup and hourly count (counted by voter hash,
++// never by the shared sentinel actor, whose audit-counted stock limit would cap the whole poll at
++// 30 submissions/hour), the form's own answer checks, and the row-capacity check inside
++// insertRowInTx. A repeat voter key, a closed poll and a closed stock form are 409; a wrong or
++// absent token names no poll (404).
++func (s *Store) SubmitPoll(ctx context.Context, workspaceID, databaseID, viewID id.ID, token, voterKey string,
++	submission FormSubmission, requestID string, now timestamp.Millis) (DatabaseRow, error) {
++	voterID, err := id.Parse(voterKey)
++	if err != nil {
++		return DatabaseRow{}, fieldError("voter_key")
++	}
++	voterHash := pollTokenHash(voterID.String())
++	tx, err := s.db.ImmediateTransaction(ctx)
++	if err != nil {
++		return DatabaseRow{}, err
++	}
++	defer tx.Rollback()
++	if err := ensurePollSchemaTx(ctx, tx); err != nil {
++		return DatabaseRow{}, err
++	}
++	record, err := pollRecordTx(ctx, tx, workspaceID, databaseID, viewID)
++	if err != nil {
++		return DatabaseRow{}, err
++	}
++	if err := checkPollToken(record, token); err != nil {
++		return DatabaseRow{}, err
++	}
++	if !record.enabled {
++		return DatabaseRow{}, ErrPollClosed
++	}
++	if _, err := pollPageTx(ctx, tx, workspaceID, databaseID); err != nil {
++		return DatabaseRow{}, err
++	}
++	sentinelID, err := ensureSentinel(ctx, tx, workspaceID, now)
++	if err != nil {
++		return DatabaseRow{}, err
++	}
++	if _, err := open(ctx, tx, workspaceID, databaseID, sentinelID); err != nil {
++		return DatabaseRow{}, err
++	}
++	var already int64
++	if err := tx.QueryRowContext(ctx, "SELECT CAST(COUNT(*) AS BIGINT) FROM torbit_poll_votes "+
++		"WHERE view_id = $1 AND voter_hash = $2", viewID, voterHash).Scan(&already); err != nil {
++		return DatabaseRow{}, err
++	}
++	if already > 0 {
++		return DatabaseRow{}, ErrPollDuplicate
++	}
++	var recent int64
++	if err := tx.QueryRowContext(ctx, "SELECT CAST(COUNT(*) AS BIGINT) FROM torbit_poll_votes "+
++		"WHERE voter_hash = $1 AND created_at > $2", voterHash, int64(now)-hourMillis).Scan(&recent); err != nil {
++		return DatabaseRow{}, err
++	}
++	if recent >= MaxSubmissionsPerHour {
++		return DatabaseRow{}, ErrFormRateLimit
++	}
++	var input NewRow
++	if err := admitForm(ctx, tx, workspaceID, databaseID, sentinelID, submission, &input, now, true); err != nil {
++		return DatabaseRow{}, err
++	}
++	row, err := insertRowInTx(ctx, tx, id.New(), workspaceID, databaseID, sentinelID, input, nil, requestID, now)
++	if err != nil {
++		return DatabaseRow{}, err
++	}
++	if _, err := tx.ExecContext(ctx, "INSERT INTO torbit_poll_votes (view_id, voter_hash, row_id, created_at) "+
++		"VALUES ($1, $2, $3, $4)", viewID, voterHash, row.ID, now); err != nil {
++		return DatabaseRow{}, err
++	}
++	if err := recordWith(ctx, tx, workspaceID, sentinelID, formSubmitted, databaseID, map[string]any{
++		"row_id": row.ID.String(), "view_id": submission.ViewID.String()}, requestID, now); err != nil {
++		return DatabaseRow{}, err
++	}
++	if err := tx.Commit(); err != nil {
++		return DatabaseRow{}, err
++	}
++	return row, nil
++}
++
++// PollOptionCount is one option's tally in PollResults.
++type PollOptionCount struct {
++	ID    string `json:"id"`
++	Name  string `json:"name"`
++	Count uint64 `json:"count"`
++}
++
++// PollQuestionResult is one question's tally: per-option counts for choice questions, otherwise
++// only how many poll votes answered it (free text is never listed).
++type PollQuestionResult struct {
++	PropertyID id.ID             `json:"property_id"`
++	Name       string            `json:"name"`
++	Label      *string           `json:"label,omitempty"`
++	Type       PropertyType      `json:"type"`
++	Options    []PollOptionCount `json:"options,omitempty"`
++	Responses  uint64            `json:"responses"`
++}
++
++// PollResults is the presenter tally: counts over poll-submitted rows only, no voter ids, no
++// free-text values, no row ids.
++type PollResults struct {
++	ViewID     id.ID                `json:"view_id"`
++	Enabled    bool                 `json:"enabled"`
++	TotalVotes uint64               `json:"total_votes"`
++	Questions  []PollQuestionResult `json:"questions"`
++}
++
++// PollResultsFor aggregates the poll votes of one form view for a member who can read its database.
++func (s *Store) PollResultsFor(ctx context.Context, workspaceID, databaseID, viewID, actorID id.ID) (PollResults, error) {
++	tx, err := s.db.ImmediateTransaction(ctx)
++	if err != nil {
++		return PollResults{}, err
++	}
++	defer tx.Rollback()
++	if _, err := open(ctx, tx, workspaceID, databaseID, actorID); err != nil {
++		return PollResults{}, err
++	}
++	if err := ensurePollSchemaTx(ctx, tx); err != nil {
++		return PollResults{}, err
++	}
++	view, properties, err := findFormViewTx(ctx, tx, databaseID, viewID)
++	if err != nil {
++		return PollResults{}, err
++	}
++	out := PollResults{ViewID: viewID, Questions: []PollQuestionResult{}}
++	if record, err := pollRecordTx(ctx, tx, workspaceID, databaseID, viewID); err == nil {
++		out.Enabled = record.enabled
++	} else if !errors.Is(err, ErrViewNotFound) {
++		return PollResults{}, err
++	}
++	pollRows := map[id.ID]bool{}
++	rows, err := tx.QueryContext(ctx, "SELECT row_id FROM torbit_poll_votes WHERE view_id = $1", viewID)
++	if err != nil {
++		return PollResults{}, err
++	}
++	for rows.Next() {
++		var rowID id.ID
++		if err := rows.Scan(&rowID); err != nil {
++			rows.Close()
++			return PollResults{}, err
++		}
++		pollRows[rowID] = true
++	}
++	if err := rows.Err(); err != nil {
++		rows.Close()
++		return PollResults{}, err
++	}
++	rows.Close()
++	out.TotalVotes = uint64(len(pollRows))
++	if len(pollRows) == 0 {
++		return out, tx.Commit()
++	}
++	allRows, err := rowsInTx(ctx, tx, databaseID, nil)
++	if err != nil {
++		return PollResults{}, err
++	}
++	var voted []DatabaseRow
++	for _, row := range allRows {
++		if pollRows[row.ID] {
++			voted = append(voted, row)
++		}
++	}
++	form := view.Config.Form
++	if form == nil {
++		return out, tx.Commit()
++	}
++	for _, question := range form.Questions {
++		property := findProperty(properties, question.PropertyID)
++		if property == nil {
++			continue
++		}
++		result := PollQuestionResult{
++			PropertyID: property.ID, Name: property.Name, Label: question.Label, Type: property.Kind.Type,
++		}
++		switch property.Kind.Type {
++		case TypeSelect, TypeMultiSelect, TypeStatus:
++			counts := map[string]uint64{}
++			for _, row := range voted {
++				for _, optionID := range pollOptionIDs(row.Values[property.ID.String()]) {
++					counts[optionID]++
++					result.Responses++
++				}
++			}
++			for _, option := range property.Kind.Options {
++				result.Options = append(result.Options, PollOptionCount{
++					ID: option.ID, Name: option.Name, Count: counts[option.ID]})
++			}
++			if result.Options == nil {
++				result.Options = []PollOptionCount{}
++			}
++		case TypeTitle:
++			for _, row := range voted {
++				if row.Title != "" {
++					result.Responses++
++				}
++			}
++		default:
++			for _, row := range voted {
++				if value := row.Values[property.ID.String()]; value != nil && value != "" {
++					result.Responses++
++				}
++			}
++		}
++		out.Questions = append(out.Questions, result)
++	}
++	if err := tx.Commit(); err != nil {
++		return PollResults{}, err
++	}
++	return out, nil
++}
++
++// pollOptionIDs reads a select (one option id), status or multi-select value as option ids.
++func pollOptionIDs(value any) []string {
++	switch v := value.(type) {
++	case nil:
++		return nil
++	case string:
++		if v == "" {
++			return nil
++		}
++		return []string{v}
++	case []string:
++		return v
++	case []any:
++		var out []string
++		for _, item := range v {
++			if s, ok := item.(string); ok && s != "" {
++				out = append(out, s)
++			}
++		}
++		return out
++	}
++	return nil
++}
+diff --git a/server/internal/databases/poll_behavior_test.go b/server/internal/databases/poll_behavior_test.go
+new file mode 100644
+index 00000000..bf2e4772
+--- /dev/null
++++ b/server/internal/databases/poll_behavior_test.go
+@@ -0,0 +1,301 @@
++package databases
++
++import (
++	"context"
++	"encoding/json"
++	"net/http/httptest"
++	"strings"
++	"testing"
++
++	"github.com/coollabsio/orbit/server/internal/httpx"
++	"github.com/coollabsio/orbit/server/internal/platform/db"
++	"github.com/coollabsio/orbit/server/internal/platform/id"
++	"github.com/coollabsio/orbit/server/internal/platform/jsonx"
++	"github.com/coollabsio/orbit/server/internal/platform/timestamp"
++	"github.com/coollabsio/orbit/server/internal/session"
++	"github.com/coollabsio/orbit/server/internal/testdb"
++)
++
++// The torbit poll spike (torbit#52), on the store and the public routes.
++
++func pollEnable(t *testing.T, f *tbForm) string {
++	t.Helper()
++	token, err := f.store.EnablePoll(tbCtx, f.workspace, f.database, f.view, f.owner, timestamp.Now())
++	if err != nil {
++		t.Fatal(err)
++	}
++	if token == "" {
++		t.Fatal("empty token")
++	}
++	return token
++}
++
++func pollSubmit(t *testing.T, f *tbForm, token, voter, answers string) (DatabaseRow, error) {
++	t.Helper()
++	submission := FormSubmission{ViewID: f.view}
++	for _, value := range tbValues(t, answers) {
++		submission.Answers = append(submission.Answers, FormAnswer{PropertyID: value.PropertyID, Value: value.Value})
++	}
++	return f.store.SubmitPoll(tbCtx, f.workspace, f.database, f.view, token, voter, submission, "req", timestamp.Now())
++}
++
++func pollSentinel(t *testing.T, f *tbForm) id.ID {
++	t.Helper()
++	var sentinel, hash string
++	var suspended *int64
++	err := f.db.Pool().QueryRowContext(context.Background(),
++		"SELECT id, password_hash, suspended_at FROM users WHERE normalized_email = $1",
++		sentinelEmail(f.workspace)).Scan(&sentinel, &hash, &suspended)
++	if err != nil {
++		t.Fatal(err)
++	}
++	if suspended == nil {
++		t.Fatal("sentinel is not suspended")
++	}
++	if !strings.HasPrefix(hash, "torbit-poll-disabled:") {
++		t.Fatalf("sentinel password hash %q is usable-looking", hash)
++	}
++	return id.MustParse(sentinel)
++}
++
++// 31 distinct voters pass: the stock audit-counted limit (shared sentinel actor) must not cap the
++// poll, and every row is recorded under the sentinel, never under a member. A repeat voter is 409.
++func TestPoll31stDistinctVoterPassesRecordedAsSentinel(t *testing.T) {
++	testdb.EachBackend(t, func(t *testing.T, database *db.Database) {
++		f := tbNewForm(t, database)
++		token := pollEnable(t, f)
++		sentinel := pollSentinel(t, f)
++		if sentinel == f.owner || sentinel == f.member {
++			t.Fatalf("sentinel %s is a real member", sentinel)
++		}
++		var firstVoter string
++		for i := 0; i < 31; i++ {
++			voter := id.New().String()
++			if i == 0 {
++				firstVoter = voter
++			}
++			row, err := pollSubmit(t, f, token, voter, f.jam())
++			if err != nil {
++				t.Fatalf("voter %d: %v", i+1, err)
++			}
++			if row.CreatedBy != sentinel {
++				t.Fatalf("voter %d row created_by %s, want sentinel %s", i+1, row.CreatedBy, sentinel)
++			}
++		}
++		if rows := len(tbGet(t, f.fixture, f.database).Rows); rows != 31 {
++			t.Fatalf("rows %d, want 31", rows)
++		}
++		_, err := pollSubmit(t, f, token, firstVoter, f.jam())
++		tbWantErr(t, err, ErrPollDuplicate)
++		// The voter key is stored only as a hash.
++		if count := tbCount(t, f.fixture, "SELECT CAST(COUNT(*) AS BIGINT) FROM torbit_poll_votes WHERE voter_hash = $1",
++			firstVoter); count != 0 {
++			t.Fatalf("raw voter key stored %d times", count)
++		}
++		if count := tbCount(t, f.fixture, "SELECT CAST(COUNT(*) AS BIGINT) FROM torbit_poll_votes WHERE voter_hash = $1",
++			pollTokenHash(firstVoter)); count != 1 {
++			t.Fatalf("hashed voter key stored %d times, want 1", count)
++		}
++		// Stock Orbit still reads the database and view config, unchanged (access stays members).
++		detail := tbGet(t, f.fixture, f.database)
++		for _, view := range detail.Views {
++			if view.ID == f.view && (view.Config.Form == nil || view.Config.Form.Access != FormMembers) {
++				t.Fatalf("stock view config changed: %+v", view.Config.Form)
++			}
++		}
++	})
++}
++
++func TestPollWrongTokenAndClosedPoll(t *testing.T) {
++	testdb.EachBackend(t, func(t *testing.T, database *db.Database) {
++		f := tbNewForm(t, database)
++		token := pollEnable(t, f)
++		voter := id.New().String()
++		// Wrong and absent tokens name no poll (404), for both the questions and a submission.
++		if _, err := f.store.PollForm(tbCtx, f.workspace, f.database, f.view, "wrong-token"); err == nil {
++			t.Fatal("wrong token form loaded")
++		} else {
++			tbWantErr(t, err, ErrViewNotFound)
++		}
++		if _, err := pollSubmit(t, f, "wrong-token", voter, f.jam()); err == nil {
++			t.Fatal("wrong token submitted")
++		} else {
++			tbWantErr(t, err, ErrViewNotFound)
++		}
++		if _, err := pollSubmit(t, f, "", voter, f.jam()); err == nil {
++			t.Fatal("absent token submitted")
++		} else {
++			tbWantErr(t, err, ErrViewNotFound)
++		}
++		if _, err := f.store.PollForm(tbCtx, f.workspace, f.database, f.view, ""); err == nil {
++			t.Fatal("absent token loaded the form")
++		} else {
++			tbWantErr(t, err, ErrViewNotFound)
++		}
++		// A malformed voter key is a field error, not a vote.
++		if _, err := pollSubmit(t, f, token, "not-a-uuid", f.jam()); err == nil {
++			t.Fatal("malformed voter key submitted")
++		}
++		// Presenter closes: submissions are 409, the questions still load and say so.
++		if err := f.store.ClosePoll(tbCtx, f.workspace, f.database, f.view, f.owner); err != nil {
++			t.Fatal(err)
++		}
++		_, err := pollSubmit(t, f, token, voter, f.jam())
++		tbWantErr(t, err, ErrPollClosed)
++		detail, err := f.store.PollForm(tbCtx, f.workspace, f.database, f.view, token)
++		if err != nil {
++			t.Fatal(err)
++		}
++		if detail.Enabled {
++			t.Fatal("closed poll still enabled")
++		}
++		if rows := len(tbGet(t, f.fixture, f.database).Rows); rows != 0 {
++			t.Fatalf("rows %d, want 0", rows)
++		}
++	})
++}
++
++func TestPollResultsCountPollVotesOnly(t *testing.T) {
++	testdb.EachBackend(t, func(t *testing.T, database *db.Database) {
++		f := tbNewForm(t, database)
++		token := pollEnable(t, f)
++		for i := 0; i < 3; i++ {
++			answers := `{"` + f.title + `": "Secret text ` + string(rune('a'+i)) + `", "` + f.stage + `": "s1"}`
++			if _, err := pollSubmit(t, f, token, id.New().String(), answers); err != nil {
++				t.Fatal(err)
++			}
++		}
++		// A member's ordinary form row is not a poll vote and does not enter the tally.
++		if _, err := f.submit(t, f.member, f.database, f.view, f.jam()); err != nil {
++			t.Fatal(err)
++		}
++		results, err := f.store.PollResultsFor(tbCtx, f.workspace, f.database, f.view, f.owner)
++		if err != nil {
++			t.Fatal(err)
++		}
++		if !results.Enabled || results.TotalVotes != 3 {
++			t.Fatalf("results %+v", results)
++		}
++		encoded, err := jsonx.Marshal(results)
++		if err != nil {
++			t.Fatal(err)
++		}
++		if strings.Contains(string(encoded), "Secret text") || strings.Contains(string(encoded), "Jam") {
++			t.Fatalf("tally leaks row text: %s", encoded)
++		}
++		var stage *PollQuestionResult
++		for i := range results.Questions {
++			if results.Questions[i].PropertyID.String() == f.stage {
++				stage = &results.Questions[i]
++			}
++		}
++		if stage == nil || len(stage.Options) != 1 || stage.Options[0].ID != "s1" || stage.Options[0].Count != 3 {
++			t.Fatalf("stage tally %+v", stage)
++		}
++	})
++}
++
++func TestPollPersonalSpaceDatabaseIsNotPublic(t *testing.T) {
++	testdb.EachBackend(t, func(t *testing.T, database *db.Database) {
++		f := tbNewForm(t, database)
++		private, _, _, _ := f.databasePage(t, "Diary")
++		tbPrivate(t, f.fixture, private)
++		privateView := tbView(t, f.fixture, private, "Form", ViewForm, "").ID
++		token, err := f.store.EnablePoll(tbCtx, f.workspace, private, privateView, f.owner, timestamp.Now())
++		if err != nil {
++			t.Fatal(err)
++		}
++		_, err = f.store.PollForm(tbCtx, f.workspace, private, privateView, token)
++		tbWantErr(t, err, ErrNotFound)
++	})
++}
++
++func TestPollSubmissionToAFullDatabaseIsRefused(t *testing.T) {
++	testdb.EachBackend(t, func(t *testing.T, database *db.Database) {
++		f := tbNewForm(t, database)
++		token := pollEnable(t, f)
++		tbSeedRows(t, f.fixture, f.database, MaxRows)
++		_, err := pollSubmit(t, f, token, id.New().String(), f.jam())
++		tbWantErr(t, err, ErrRowLimit)
++		if count := tbCount(t, f.fixture, "SELECT CAST(COUNT(*) AS BIGINT) FROM torbit_poll_votes WHERE view_id = $1",
++			f.view); count != 0 {
++			t.Fatalf("votes recorded for refused submissions: %d", count)
++		}
++	})
++}
++
++// The public routes need no session, and a signed-in member's session is ignored there: both are
++// recorded as the sentinel. Wrong tokens are 404 over HTTP too.
++func TestPollPublicRoutesIgnoreSession(t *testing.T) {
++	testdb.EachBackend(t, func(t *testing.T, database *db.Database) {
++		f := tbNewForm(t, database)
++		token := pollEnable(t, f)
++		sentinel := pollSentinel(t, f)
++		router := httpx.NewRouter()
++		Register(router, session.NewAuthenticator(f.db, session.SecureCookies()), f.store)
++		call := func(method, path, body, auth string) (int, string) {
++			t.Helper()
++			request := httptest.NewRequest(method, path, strings.NewReader(body))
++			if body != "" {
++				request.Header.Set("Content-Type", "application/json")
++			}
++			if auth != "" {
++				request.Header.Set("Authorization", "Bearer "+auth)
++			}
++			response := httptest.NewRecorder()
++			router.ServeHTTP(response, request)
++			return response.Code, response.Body.String()
++		}
++		base := "/api/v1/workspaces/" + f.workspace.String() + "/databases/" + f.database.String() +
++			"/polls/" + f.view.String()
++		// Logged out: questions load and a vote lands.
++		status, _ := call("GET", base+"?t="+token, "", "")
++		if status != 200 {
++			t.Fatalf("logged-out GET: %d", status)
++		}
++		body := `{"answers": {"` + f.title + `": "Jam", "` + f.stage + `": "s1"}, "voter_key": "` + id.New().String() + `"}`
++		status, text := call("POST", base+"/submit?t="+token, body, "")
++		if status != 201 {
++			t.Fatalf("logged-out POST: %d %s", status, text)
++		}
++		var row DatabaseRow
++		if err := json.Unmarshal([]byte(text), &row); err != nil {
++			t.Fatal(err)
++		}
++		if row.CreatedBy != sentinel {
++			t.Fatalf("logged-out row created_by %s, want sentinel %s", row.CreatedBy, sentinel)
++		}
++		// Signed in as a member: still the sentinel (uniform-anon), never the member.
++		memberToken := testdb.Session(t, f.db, f.member)
++		body = `{"answers": {"` + f.title + `": "Jam", "` + f.stage + `": "s1"}, "voter_key": "` + id.New().String() + `"}`
++		status, text = call("POST", base+"/submit?t="+token, body, memberToken)
++		if status != 201 {
++			t.Fatalf("member POST: %d %s", status, text)
++		}
++		if err := json.Unmarshal([]byte(text), &row); err != nil {
++			t.Fatal(err)
++		}
++		if row.CreatedBy != sentinel || row.CreatedBy == f.member {
++			t.Fatalf("member row created_by %s, want sentinel %s", row.CreatedBy, sentinel)
++		}
++		// Wrong token over HTTP: 404, no session challenge.
++		status, _ = call("GET", base+"?t=nope", "", "")
++		if status != 404 {
++			t.Fatalf("wrong token GET: %d, want 404", status)
++		}
++		// Presenter tally over HTTP with the member session.
++		status, text = call("GET", "/api/v1/workspaces/"+f.workspace.String()+"/databases/"+f.database.String()+
++			"/forms/"+f.view.String()+"/poll/results", "", memberToken)
++		if status != 200 {
++			t.Fatalf("results GET: %d %s", status, text)
++		}
++		var results PollResults
++		if err := json.Unmarshal([]byte(text), &results); err != nil {
++			t.Fatal(err)
++		}
++		if results.TotalVotes != 2 {
++			t.Fatalf("http tally total %d, want 2", results.TotalVotes)
++		}
++		_ = json.Marshal
++	})
++}
+diff --git a/server/internal/databases/routes.go b/server/internal/databases/routes.go
+index 227b2bf3..3ee1420f 100644
+--- a/server/internal/databases/routes.go
++++ b/server/internal/databases/routes.go
+@@ -42,6 +42,11 @@ func Register(r *httpx.Router, auth *session.Authenticator, store *Store) {
+ 	r.Handle("POST /api/v1/workspaces/{workspace_id}/databases/import", h.importNewDatabase)
+ 	r.Handle("POST "+base+"/import", h.importIntoDatabase)
+ 	r.Handle("POST "+base+"/forms/{view_id}/submit", h.submitForm)
++	r.HandleUndocumented("POST "+base+"/forms/{view_id}/poll", h.enablePoll)
++	r.HandleUndocumented("POST "+base+"/forms/{view_id}/poll/close", h.closePoll)
++	r.HandleUndocumented("GET "+base+"/forms/{view_id}/poll/results", h.pollResults)
++	r.HandleUndocumented("GET "+pollBase, h.publicPollForm)
++	r.HandleUndocumented("POST "+pollBase+"/submit", h.publicPollSubmit)
+ 	r.Handle("POST "+base+"/formula/preview", h.previewFormula)
+ 	r.Handle("POST "+base+"/templates", h.createTemplate)
+ 	r.Handle("PATCH "+base+"/templates/{template_id}", h.updateTemplate)
+@@ -153,6 +158,9 @@ var problems = []struct {
+ 	{ErrFormClosed, http.StatusConflict, "database_form_closed", "Form closed", "This form does not take answers."},
+ 	{ErrFormRateLimit, http.StatusTooManyRequests, "database_form_rate_limited", "Too many form submissions",
+ 		"You can submit at most 30 forms an hour. Try again later."},
++	{ErrPollClosed, http.StatusConflict, "database_poll_closed", "Poll closed", "This poll does not take answers."},
++	{ErrPollDuplicate, http.StatusConflict, "database_poll_duplicate", "Already voted",
++		"This poll already has a vote from this device."},
+ 	{ErrTitleProperty, http.StatusConflict, "database_title_property", "Title property",
+ 		"The title property cannot be deleted or change its type."},
+ }
+diff --git a/server/internal/databases/routes_poll.go b/server/internal/databases/routes_poll.go
+new file mode 100644
+index 00000000..74ec3701
+--- /dev/null
++++ b/server/internal/databases/routes_poll.go
+@@ -0,0 +1,153 @@
++package databases
++
++// Torbit poll routes (torbit#52), registered undocumented (no OpenAPI change). The presenter
++// routes use the session like every database route; the public routes under .../polls/ never look
++// at the session (a signed-in member following the link is recorded as the sentinel, exactly like
++// a non-member) and authenticate only by the per-poll capability token in ?t= (or the
++// X-Torbit-Poll-Token header).
++
++import (
++	"encoding/json"
++	"net/http"
++	"sort"
++
++	"github.com/coollabsio/orbit/server/internal/httpx"
++	"github.com/coollabsio/orbit/server/internal/platform/id"
++	"github.com/coollabsio/orbit/server/internal/platform/timestamp"
++)
++
++const pollBase = "/api/v1/workspaces/{workspace_id}/databases/{database_id}/polls/{view_id}"
++
++// pollIDs parses the public route's workspace, database and view ids; anything unparseable names
++// no poll (404), never a session problem.
++func pollIDs(c *httpx.Ctx) (workspaceID, databaseID, viewID id.ID, err error) {
++	notFound := problem(ErrNotFound)
++	if workspaceID, err = httpx.ParseID(c.Path("workspace_id"), notFound); err != nil {
++		return
++	}
++	if databaseID, err = httpx.ParseID(c.Path("database_id"), notFound); err != nil {
++		return
++	}
++	viewID, err = childID(c.Path("view_id"), ErrViewNotFound)
++	return
++}
++
++func pollToken(c *httpx.Ctx) string {
++	if token := c.R.URL.Query().Get("t"); token != "" {
++		return token
++	}
++	return c.R.Header.Get("X-Torbit-Poll-Token")
++}
++
++// enablePoll: POST …/forms/{view_id}/poll (presenter, signed in) opens the poll and returns the
++// one-time plaintext token for the link/QR.
++func (h *routes) enablePoll(c *httpx.Ctx) error {
++	workspaceID, databaseID, actorID, err := h.scope(c)
++	if err != nil {
++		return err
++	}
++	viewID, err := childID(c.Path("view_id"), ErrViewNotFound)
++	if err != nil {
++		return err
++	}
++	token, err := h.store.EnablePoll(c.Context(), workspaceID, databaseID, viewID, actorID, timestamp.Now())
++	if err != nil {
++		return problem(err)
++	}
++	return c.OK(map[string]any{"token": token, "enabled": true})
++}
++
++// closePoll: POST …/forms/{view_id}/poll/close (presenter, signed in) closes the poll.
++func (h *routes) closePoll(c *httpx.Ctx) error {
++	workspaceID, databaseID, actorID, err := h.scope(c)
++	if err != nil {
++		return err
++	}
++	viewID, err := childID(c.Path("view_id"), ErrViewNotFound)
++	if err != nil {
++		return err
++	}
++	if err := h.store.ClosePoll(c.Context(), workspaceID, databaseID, viewID, actorID); err != nil {
++		return problem(err)
++	}
++	return c.OK(map[string]any{"enabled": false})
++}
++
++// pollResults: GET …/forms/{view_id}/poll/results (presenter, signed in) is the tally: counts only.
++func (h *routes) pollResults(c *httpx.Ctx) error {
++	workspaceID, databaseID, actorID, err := h.scope(c)
++	if err != nil {
++		return err
++	}
++	viewID, err := childID(c.Path("view_id"), ErrViewNotFound)
++	if err != nil {
++		return err
++	}
++	results, err := h.store.PollResultsFor(c.Context(), workspaceID, databaseID, viewID, actorID)
++	if err != nil {
++		return problem(err)
++	}
++	return c.OK(results)
++}
++
++// publicPollForm: GET …/polls/{view_id}?t=… (no session) returns the form's questions.
++func (h *routes) publicPollForm(c *httpx.Ctx) error {
++	workspaceID, databaseID, viewID, err := pollIDs(c)
++	if err != nil {
++		return err
++	}
++	detail, err := h.store.PollForm(c.Context(), workspaceID, databaseID, viewID, pollToken(c))
++	if err != nil {
++		return problem(err)
++	}
++	return c.OK(detail)
++}
++
++type submitPollBody struct {
++	Answers  map[string]json.RawMessage `json:"answers"`
++	VoterKey string                     `json:"voter_key"`
++}
++
++// publicPollSubmit: POST …/polls/{view_id}/submit?t=… (no session) records one vote under the
++// sentinel. The body mirrors the member form submit, plus the client-generated voter_key UUID
++// whose hash keys the dedup and the hourly count.
++func (h *routes) publicPollSubmit(c *httpx.Ctx) error {
++	var body submitPollBody
++	if err := c.DecodeJSON(&body); err != nil {
++		return err
++	}
++	if body.Answers == nil {
++		return httpx.NewError(http.StatusBadRequest, "invalid_request", "Invalid request",
++			"The request body is not valid for this endpoint.")
++	}
++	decoded, err := rawValues(body.Answers)
++	if err != nil {
++		return err
++	}
++	workspaceID, databaseID, viewID, err := pollIDs(c)
++	if err != nil {
++		return err
++	}
++	if len(decoded) > MaxProperties {
++		return httpx.Validation("answers")
++	}
++	keys := make([]string, 0, len(decoded))
++	for key := range decoded {
++		keys = append(keys, key)
++	}
++	sort.Strings(keys)
++	submission := FormSubmission{ViewID: viewID}
++	for _, key := range keys {
++		propertyID, err := id.Parse(key)
++		if err != nil {
++			return httpx.Validation("answers").WithDetail("answers." + key)
++		}
++		submission.Answers = append(submission.Answers, FormAnswer{PropertyID: propertyID, Value: decoded[key]})
++	}
++	row, err := h.store.SubmitPoll(c.Context(), workspaceID, databaseID, viewID, pollToken(c),
++		body.VoterKey, submission, c.RequestID(), timestamp.Now())
++	if err != nil {
++		return problem(err)
++	}
++	return c.Created(row)
++}
+-- 
+2.54.0 (Apple Git-157)
+

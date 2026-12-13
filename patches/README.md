@@ -15,10 +15,11 @@ The series is linear: each patch is built on top of all earlier ones, and
 | `0006-feat-web-fork-notice.patch` | local | Dismissible "unofficial fork of Orbit" toast shown when the web app opens |
 | `0007-fix-mail-html-frame-coop.patch` | local | Sandboxed mail view document gets `COOP: unsafe-none` so the reading pane iframe renders |
 | `0008-chore-web-pele-diagrams.patch` | local | Mermaid diagrams drawn by Pele (pele.run) instead of Mermaid.js |
+| `0009-feat-poll-public-token.patch` | local | Live poll mode for form views: per-poll capability token, no-account votes under a sentinel user, presenter tally (torbit#52 spike) |
 
 Not included: the outbound proxy patch of the `v0.5.x` series (Go's default
 transport already reads `HTTPS_PROXY`, `HTTP_PROXY` and `NO_PROXY`; 0002 tests
-this), the chat GIF picker, and polling.
+this) and the chat GIF picker.
 
 Torbit-only endpoints are registered as undocumented routes. No patch changes
 Orbit's OpenAPI file, adds a migration, or breaks the downward package-layer
@@ -168,6 +169,31 @@ the bundle (230 kB against 1.6 MB gzip), no dependencies. Code:
   'unsafe-inline'`).
 - `apps/web/src/index.css` — the `--pele-*` variables mapped to the app colours.
 - `apps/web/package.json`, `bun.lock` — `pele` for `mermaid`.
+
+## 0009 details
+
+A form view can be opened as a live poll (torbit#52 spike): the presenter enables it, gets a
+per-poll capability token for the link/QR (`/poll/<workspace>/<database>/<view>?t=<token>`), and
+closes it when the vote is over. Respondents need no account; the public routes never consult the
+session, so a signed-in member following the link is recorded exactly like a non-member
+(uniform-anon). The stock form config is unchanged (no new `FormAccess` value): the token hash
+(SHA-256, plaintext returned once on enable) and the enabled flag live in the unmanaged
+`torbit_poll_views` table, created at startup. Votes are rows created by a lazily seeded sentinel
+service user per workspace (suspended, random unusable password hash, `member` role — it cannot
+sign in, and `access.Require` does not check suspension, so `open()` accepts it); the internal
+rows are attributed to that sentinel, and the UI labels the page "No account needed; votes stored
+without your name; presenter sees totals", never "anonymous". One vote per voter:
+`torbit_poll_votes` stores the SHA-256 of the client-generated per-poll voter UUID
+(localStorage) with `UNIQUE (view_id, voter_hash)`; a repeat is 409. The hourly limit counts per
+voter hash, not per sentinel actor (whose stock audit-counted limit would cap the whole poll at
+30/hour); the stock closed-form check and the `MaxRows` cap still apply, all in the submit
+transaction. The presenter tally (`GET …/poll/results`, signed in) counts poll-submitted rows
+only — per-option counts for choice questions, response counts otherwise — with no voter ids and
+no free text; its query key sits under the database key, so workspace-events invalidation
+refreshes it. Teamspace databases only for the spike: a personal-space database is never
+reachable through a token. Code: `server/internal/databases/poll.go`,
+`routes_poll.go`, `apps/web/src/features/docs/database/PollPage.tsx`,
+`PollPresenter.tsx`, `pollApi.ts`.
 
 ## Changing a patch
 

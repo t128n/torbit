@@ -1,5 +1,9 @@
 # Changelog
 
+## 0.6.0+3
+
+- Add patch `0009`: public token poll mode for form views (issue #52). A teamspace database form can be opened as a capability-link poll — no account needed, votes stored under a sentinel "Poll respondent (no account)" user, one vote per voter (client UUIDv7, hashed server-side), 30 votes/hour per voter, presenter tally shows counts only. Undocumented routes, no OpenAPI or migration changes.
+
 ## Unreleased
 
 - Rebuild `torbit-bridge` in Go with [mygo](https://github.com/egoist/mygo) native UI and tray, replacing Rust + Rune. Every command, the sweep engine, `msoutlook-mcp` stdio client, enrollment, `torbit-bridge-v1` signing, install/auto-start, upgrades and diagnostics are ported. `config.json`, `state.json`, keys and their locations stay compatible, so enrolled PCs upgrade in place.

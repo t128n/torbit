@@ -211,6 +211,16 @@ personal-space database is never reachable through a token. Code:
 `server/internal/databases/poll.go`, `routes_poll.go`,
 `apps/web/src/features/docs/database/PollPage.tsx`, `PollPresenter.tsx`, `pollApi.ts`.
 
+Runtime behavior (performance): `EnsurePollSchema` runs at startup and records the database; a
+Store whose database was not ensured (tests without `app.Build`) ensures it lazily at most once per
+Store, retryable after a failure, outside request transactions. Poll requests execute no DDL.
+`PollForm` and the common `PollResultsFor` path use plain read transactions (`db.Transaction`), not
+`ImmediateTransaction`; a legacy enabled poll still rotates its token once in a short separate write
+transaction. `PollResultsFor` counts distinct vote row ids and reads only live voted rows and their
+values by joining `torbit_poll_votes` on `view_id` and `row_id` (filtering `pages.parent_id` and
+`deleted_at IS NULL`, preserving fields and `position, id` order) instead of loading every live row
+of the database. Write paths (`EnablePoll`, `ClosePoll`, `SubmitPoll`) keep `ImmediateTransaction`.
+
 ## Changing a patch
 
 Work on a linear stack of commits on the pinned tag, one commit per patch, and

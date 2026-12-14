@@ -83,15 +83,15 @@ Open PowerShell in the `bridge\` folder of the release zip. Enroll the PC with [
 
 ## 4. Start delivering
 
-The logon task opens the [desktop app](../reference/bridge-cli.md#desktop-app) the next time you sign in to Windows. To start it now:
+The logon task starts the [desktop app](../reference/bridge-cli.md#desktop-app) in the tray the next time you sign in to Windows. To start it now:
 
 ```powershell
 & "$env:LOCALAPPDATA\Torbit\Bridge\bin\torbit-bridge.exe"
 ```
 
-With **Auto-sync** on, the app sweeps every 60 seconds; **Sync Now** sweeps at once. The first sweep delivers mail received since enrollment. For older mail, use [`backfill`](../reference/bridge-cli.md#backfill).
+It starts hidden, with no taskbar button. Open the window from the tray icon (or run the command again). With **Auto-sync** on, the app sweeps every 60 seconds; **Sync Now** sweeps at once. The first sweep delivers mail received since enrollment. For older mail, use [`backfill`](../reference/bridge-cli.md#backfill).
 
-Closing the window leaves the app running in the tray. While it runs, don't also start [`torbit-bridge run`](../reference/bridge-cli.md#run): nothing stops the two from writing the same delivery state.
+Closing the window hides it back to the tray and removes it from the taskbar. While it runs, don't also start [`torbit-bridge run`](../reference/bridge-cli.md#run): nothing stops the two from writing the same delivery state.
 
 ## Troubleshooting
 

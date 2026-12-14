@@ -15,7 +15,7 @@ The series is linear: each patch is built on top of all earlier ones, and
 | `0006-feat-web-fork-notice.patch` | local | Dismissible "unofficial fork of Orbit" toast shown when the web app opens |
 | `0007-fix-mail-html-frame-coop.patch` | local | Sandboxed mail view document gets `COOP: unsafe-none` so the reading pane iframe renders |
 | `0008-chore-web-pele-diagrams.patch` | local | Mermaid diagrams drawn by Pele (pele.run) instead of Mermaid.js |
-| `0009-feat-poll-public-token.patch` | local | Live poll mode for form views: per-poll capability token, no-account votes under a sentinel user, presenter tally (torbit#52 spike) |
+| `0009-feat-poll-public-token.patch` | local | Live poll mode for form views: per-poll capability token, no-account votes under a sentinel user, presenter tally with persistent participant link, CORS + Bearer and aggregated words (torbit#52 spike, #54) |
 
 Not included: the outbound proxy patch of the `v0.5.x` series (Go's default
 transport already reads `HTTPS_PROXY`, `HTTP_PROXY` and `NO_PROXY`; 0002 tests
@@ -177,8 +177,12 @@ per-poll capability token for the link/QR (`/poll/<workspace>/<database>/<view>?
 closes it when the vote is over. Respondents need no account; the public routes never consult the
 session, so a signed-in member following the link is recorded exactly like a non-member
 (uniform-anon). The stock form config is unchanged (no new `FormAccess` value): the token hash
-(SHA-256, plaintext returned once on enable) and the enabled flag live in the unmanaged
-`torbit_poll_views` table, created at startup. Votes are rows created by a lazily seeded sentinel
+(SHA-256) and — since torbit#54, so the tally can always rebuild the participant link — the
+plaintext token beside it, plus the enabled flag, live in the unmanaged `torbit_poll_views`
+table, created at startup; a table created by the released 0009 gains the plaintext column
+idempotently at startup (SQLite and Postgres), and a legacy enabled poll rotates its token once,
+persisting hash + plaintext, on its first presenter tally retrieval (the old link then 404s).
+Votes are rows created by a lazily seeded sentinel
 service user per workspace (suspended, random unusable password hash, `member` role — it cannot
 sign in, and `access.Require` does not check suspension, so `open()` accepts it); the internal
 rows are attributed to that sentinel, and the UI labels the page "No account needed; votes stored
@@ -187,13 +191,25 @@ without your name; presenter sees totals", never "anonymous". One vote per voter
 (localStorage) with `UNIQUE (view_id, voter_hash)`; a repeat is 409. The hourly limit counts per
 voter hash, not per sentinel actor (whose stock audit-counted limit would cap the whole poll at
 30/hour); the stock closed-form check and the `MaxRows` cap still apply, all in the submit
-transaction. The presenter tally (`GET …/poll/results`, signed in) counts poll-submitted rows
-only — per-option counts for choice questions, response counts otherwise — with no voter ids and
-no free text; its query key sits under the database key, so workspace-events invalidation
-refreshes it. Teamspace databases only for the spike: a personal-space database is never
-reachable through a token. Code: `server/internal/databases/poll.go`,
-`routes_poll.go`, `apps/web/src/features/docs/database/PollPage.tsx`,
-`PollPresenter.tsx`, `pollApi.ts`.
+transaction. The presenter tally (`GET …/poll/results`) counts poll-submitted rows only —
+per-option counts for choice questions, response counts otherwise, and for free-text (`text`)
+questions a `words` list of aggregated `{text, count}` with count ≥ 2 (lowercase unicode
+letter/digit tokenization, sorted count desc then text asc, capped at 50, no stopword filtering)
+— with no voter ids, row ids or raw answers beyond those words. Since torbit#54 the tally is
+additive: it also carries `state` (`open`/`closed`) and, while open only, `participant_url`
+built from the configured instance public origin (never `Host`/`Origin` headers), stable across
+calls until close or re-enable; the presenter panel renders that link from the tally, so
+reopening it needs no re-enable. The tally route alone accepts a same-workspace
+`Authorization: Bearer orb_*` token with `docs:read` in addition to the session (database read
+access still applies; the poll capability `?t=` never authorizes it) and answers CORS for that
+route only (`Access-Control-Allow-Origin: *`, `GET, OPTIONS`, `Authorization, Content-Type`,
+`Vary: Origin`, no credentials, unauthenticated preflight) so external decks can fetch it; the
+stock platform Origin middleware already permits foreign-Origin GET/OPTIONS, so no exemption was
+needed (verified full-stack in production config). Its query key sits under the database key, so
+workspace-events invalidation refreshes it. Teamspace databases only for the spike: a
+personal-space database is never reachable through a token. Code:
+`server/internal/databases/poll.go`, `routes_poll.go`,
+`apps/web/src/features/docs/database/PollPage.tsx`, `PollPresenter.tsx`, `pollApi.ts`.
 
 ## Changing a patch
 

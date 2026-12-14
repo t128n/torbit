@@ -1,29 +1,37 @@
-From 1bc93b3a7a53977a32fad3bf565a1fcc519b66ec Mon Sep 17 00:00:00 2001
+From 776897d40068405edcec3bedc29e9247fc51d4a8 Mon Sep 17 00:00:00 2001
 From: t <t@local>
 Date: Sun, 13 Dec 2026 20:14:50 +0100
 Subject: [PATCH] feat(databases): public token poll mode for form views
 
 Torbit spike for torbit#52: a presenter enables a form view as a live poll, gets a per-poll capability token for the link/QR, and closes it when done. Respondents need no account; the session is ignored on the public routes and every vote is recorded under a lazily seeded sentinel service user (suspended, unusable password hash, member role).
 
-Token hashes and one-vote-per-voter dedup (SHA-256 of the client voter UUID) live in unmanaged torbit_poll_views/torbit_poll_votes tables created at startup; the stock form config and OpenAPI are unchanged. The hourly limit counts per voter hash, not per sentinel actor. The presenter tally counts poll rows only - no voter ids, no free text. Teamspace databases only for this spike.
+Token hashes and one-vote-per-voter dedup (SHA-256 of the client voter UUID) live in unmanaged torbit_poll_views/torbit_poll_votes tables created at startup; the stock form config and OpenAPI are unchanged. The hourly limit counts per voter hash, not per sentinel actor. The presenter tally counts poll rows only - no voter ids, no free text beyond aggregated words (torbit#54). Teamspace databases only for this spike.
+
+torbit#54: the tally also returns state (open/closed) and, while open, a participant_url built from the configured instance public origin; the plaintext token is stored beside its hash (startup-upgraded idempotently on SQLite and Postgres, legacy enabled polls rotate once on first presenter retrieval), and the presenter panel renders the link from tally data. The tally route alone accepts a same-workspace Bearer orb_* token with docs:read in addition to the session and answers CORS (GET/OPTIONS, Authorization + Content-Type, no credentials) for external decks; the poll capability token never authorizes the tally. Free-text (text) questions gain words: lowercase unicode letter/digit tokens with count >= 2, sorted count desc then text asc, capped at 50.
 ---
  apps/web/src/app/App.tsx                      |   3 +
  .../features/docs/database/DatabaseForm.tsx   |  53 +-
- .../src/features/docs/database/PollPage.tsx   | 101 ++++
- .../features/docs/database/PollPresenter.tsx  |  94 +++
+ .../src/features/docs/database/PollPage.tsx   | 101 +++
+ .../docs/database/PollPresenter.test.tsx      |  53 ++
+ .../features/docs/database/PollPresenter.tsx  |  92 +++
  .../features/docs/database/pollApi.test.ts    |  92 +++
- .../web/src/features/docs/database/pollApi.ts | 169 ++++++
+ .../web/src/features/docs/database/pollApi.ts | 177 +++++
  server/internal/app/app.go                    |   4 +
+ server/internal/app/mount_databases.go        |   2 +
+ server/internal/app/poll_test.go              | 224 ++++++
+ server/internal/databases/databases.go        |   8 +-
  server/internal/databases/forms.go            |  26 +-
- server/internal/databases/poll.go             | 534 ++++++++++++++++++
- .../internal/databases/poll_behavior_test.go  | 301 ++++++++++
- server/internal/databases/routes.go           |   8 +
- server/internal/databases/routes_poll.go      | 153 +++++
- 12 files changed, 1510 insertions(+), 28 deletions(-)
+ server/internal/databases/poll.go             | 674 ++++++++++++++++++
+ .../internal/databases/poll_behavior_test.go  | 640 +++++++++++++++++
+ server/internal/databases/routes.go           |  13 +-
+ server/internal/databases/routes_poll.go      | 215 ++++++
+ 16 files changed, 2347 insertions(+), 30 deletions(-)
  create mode 100644 apps/web/src/features/docs/database/PollPage.tsx
+ create mode 100644 apps/web/src/features/docs/database/PollPresenter.test.tsx
  create mode 100644 apps/web/src/features/docs/database/PollPresenter.tsx
  create mode 100644 apps/web/src/features/docs/database/pollApi.test.ts
  create mode 100644 apps/web/src/features/docs/database/pollApi.ts
+ create mode 100644 server/internal/app/poll_test.go
  create mode 100644 server/internal/databases/poll.go
  create mode 100644 server/internal/databases/poll_behavior_test.go
  create mode 100644 server/internal/databases/routes_poll.go
@@ -281,13 +289,71 @@ index 00000000..3416b9f8
 +    </DatabaseEnvContext.Provider>
 +  )
 +}
+diff --git a/apps/web/src/features/docs/database/PollPresenter.test.tsx b/apps/web/src/features/docs/database/PollPresenter.test.tsx
+new file mode 100644
+index 00000000..23d5adde
+--- /dev/null
++++ b/apps/web/src/features/docs/database/PollPresenter.test.tsx
+@@ -0,0 +1,53 @@
++import { afterEach, expect, test } from 'bun:test'
++import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
++import { screen, waitFor } from '@testing-library/react'
++import type { ReactNode } from 'react'
++import { MemoryRouter } from 'react-router'
++import { render } from '@/test/render'
++import { PollPresenter } from './PollPresenter'
++import type { PollResults } from './pollApi'
++
++const originalFetch = globalThis.fetch
++afterEach(() => {
++  globalThis.fetch = originalFetch
++})
++
++function wrapper({ children }: { children: ReactNode }) {
++  const client = new QueryClient({ defaultOptions: { queries: { retry: false }, mutations: { retry: false } } })
++  return (
++    <MemoryRouter>
++      <QueryClientProvider client={client}>{children}</QueryClientProvider>
++    </MemoryRouter>
++  )
++}
++
++function stubTally(tally: PollResults) {
++  globalThis.fetch = (async () => Response.json(tally)) as unknown as typeof fetch
++}
++
++const openTally: PollResults = {
++  view_id: 'view-1',
++  enabled: true,
++  state: 'open',
++  participant_url: 'https://orbit.example/poll/ws-1/db-1/view-1?t=token-abc',
++  total_votes: 2,
++  questions: [],
++}
++
++test('an open poll shows the persistent participant link from the tally, without enabling', async () => {
++  stubTally(openTally)
++  render(<PollPresenter workspaceId="ws-1" databaseId="db-1" viewId="view-1" />, { wrapper })
++  // Fresh panel state (no enable click): the link comes straight from the tally data.
++  const input = await screen.findByLabelText('Poll link')
++  await waitFor(() => expect((input as HTMLInputElement).value).toBe(openTally.participant_url!))
++  expect(screen.getByText('Poll open · 2 votes')).toBeTruthy()
++  expect(screen.queryByRole('button', { name: 'Enable poll link' })).toBeNull()
++})
++
++test('a closed poll shows no participant link', async () => {
++  stubTally({ ...openTally, enabled: false, state: 'closed', participant_url: undefined })
++  render(<PollPresenter workspaceId="ws-1" databaseId="db-1" viewId="view-1" />, { wrapper })
++  await screen.findByText('Poll closed · 2 votes')
++  expect(screen.queryByLabelText('Poll link')).toBeNull()
++  expect(screen.getByRole('button', { name: 'Enable poll link' })).toBeTruthy()
++})
 diff --git a/apps/web/src/features/docs/database/PollPresenter.tsx b/apps/web/src/features/docs/database/PollPresenter.tsx
 new file mode 100644
-index 00000000..5f31de2f
+index 00000000..7b322731
 --- /dev/null
 +++ b/apps/web/src/features/docs/database/PollPresenter.tsx
-@@ -0,0 +1,94 @@
-+import { useState } from 'react'
+@@ -0,0 +1,92 @@
 +import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 +import { toast } from 'sonner'
 +import { Button } from '@/components/ui/button'
@@ -299,21 +365,19 @@ index 00000000..5f31de2f
 +
 +/**
 + * The presenter's poll panel on a form view (torbit#52): enable/close the public link and read
-+ * the tally (counts only). The tally query key sits under the database key, so the workspace
-+ * events socket's database invalidation refreshes it with every new vote — no new push protocol.
++ * the tally (counts only). The participant link comes from the tally's participant_url
++ * (torbit#54), so reopening the panel shows it without re-enabling. The tally query key sits
++ * under the database key, so the workspace events socket's database invalidation refreshes it
++ * with every new vote — no new push protocol.
 + */
 +export function PollPresenter({ workspaceId, databaseId, viewId }: { workspaceId: string; databaseId: string; viewId: string }) {
 +  const queryClient = useQueryClient()
-+  const [link, setLink] = useState<string | null>(null)
 +  const key = [...queryKeys.database(workspaceId, databaseId), 'poll-results', viewId] as const
 +  const results = useQuery({ queryKey: key, queryFn: () => fetchPollResults(workspaceId, databaseId, viewId) })
 +  const invalidate = () => void queryClient.invalidateQueries({ queryKey: key })
 +  const enable = useMutation({
 +    mutationFn: () => enablePoll(workspaceId, databaseId, viewId),
-+    onSuccess: ({ token }) => {
-+      setLink(`${window.location.origin}/poll/${workspaceId}/${databaseId}/${viewId}?t=${token}`)
-+      invalidate()
-+    },
++    onSuccess: invalidate,
 +    onError: (error) => toast.error(error instanceof Error ? error.message : pollErrorMessage(undefined)),
 +  })
 +  const close = useMutation({
@@ -323,6 +387,7 @@ index 00000000..5f31de2f
 +  })
 +
 +  const tally: PollResults | undefined = results.data
++  const link = tally?.participant_url ?? null
 +  return (
 +    <div className="flex w-full max-w-[640px] flex-col gap-3 rounded-lg border border-border p-3">
 +      <div className="flex items-center justify-between gap-3 text-sm">
@@ -481,10 +546,10 @@ index 00000000..fc43ecfc
 +})
 diff --git a/apps/web/src/features/docs/database/pollApi.ts b/apps/web/src/features/docs/database/pollApi.ts
 new file mode 100644
-index 00000000..36314255
+index 00000000..9b2fec93
 --- /dev/null
 +++ b/apps/web/src/features/docs/database/pollApi.ts
-@@ -0,0 +1,169 @@
+@@ -0,0 +1,177 @@
 +/**
 + * Torbit live-poll client (torbit#52, patch 0009): the undocumented poll endpoints. The public
 + * calls carry only the per-poll capability token (?t=) and the per-poll voter UUID; they never
@@ -506,18 +571,26 @@ index 00000000..36314255
 +  count: number
 +}
 +
++export interface PollWordCount {
++  text: string
++  count: number
++}
++
 +export interface PollQuestionResult {
 +  property_id: string
 +  name: string
 +  label?: string
 +  type: string
 +  options?: PollOptionCount[]
++  words?: PollWordCount[]
 +  responses: number
 +}
 +
 +export interface PollResults {
 +  view_id: string
 +  enabled: boolean
++  state: 'open' | 'closed'
++  participant_url?: string
 +  total_votes: number
 +  questions: PollQuestionResult[]
 +}
@@ -676,6 +749,268 @@ index 7600b917..7f8c94f8 100644
  
  	if err := checkIntegrity(ctx, database); err != nil {
  		return fail(fmt.Errorf("database integrity check failed before listener bind: %w", err))
+diff --git a/server/internal/app/mount_databases.go b/server/internal/app/mount_databases.go
+index 8c910a64..50401f5f 100644
+--- a/server/internal/app/mount_databases.go
++++ b/server/internal/app/mount_databases.go
+@@ -10,6 +10,8 @@ import (
+ func init() {
+ 	register(func(m *Mount) error {
+ 		store := databases.NewStore(m.DB)
++		// Torbit poll tally participant_url is built from the configured public origin (torbit#54).
++		store.SetPollPublicOrigin(m.Config.HTTP.PublicOrigin)
+ 		databases.Register(m.Router, m.Auth, store)
+ 		// docs.search_text fills the search text of database rows that have none, a batch per transaction.
+ 		return m.Job(maintenanceKind(searchTextFill), func(ctx context.Context, _ jobs.JobContext) error {
+diff --git a/server/internal/app/poll_test.go b/server/internal/app/poll_test.go
+new file mode 100644
+index 00000000..aa961647
+--- /dev/null
++++ b/server/internal/app/poll_test.go
+@@ -0,0 +1,224 @@
++package app
++
++import (
++	"context"
++	"crypto/sha256"
++	"encoding/base64"
++	"encoding/json"
++	"fmt"
++	"net/http"
++	"net/http/httptest"
++	"net/netip"
++	"strings"
++	"testing"
++	"testing/fstest"
++
++	"github.com/coollabsio/orbit/server/internal/apitokens"
++	"github.com/coollabsio/orbit/server/internal/databases"
++	"github.com/coollabsio/orbit/server/internal/platform/config"
++	"github.com/coollabsio/orbit/server/internal/platform/id"
++	"github.com/coollabsio/orbit/server/internal/platform/timestamp"
++	"github.com/coollabsio/orbit/server/internal/testdb"
++)
++
++// Full-stack test through App.Handler (platform Origin middleware + production config, torbit#54):
++// a Bearer orb_* tally GET from a foreign Origin (and a mismatched Host) returns the aggregated
++// body with participant_url built from the configured public origin and free-text words; the
++// CORS preflight succeeds unauthenticated with no credentials header.
++func TestAppPollTallyBearerCORSFullStack(t *testing.T) {
++	ctx := context.Background()
++	cfg := testConfig(t)
++	cfg.Environment = config.EnvironmentProduction
++	cfg.HTTP.PublicOrigin = "https://orbit.example"
++	cfg.HTTP.TrustedProxies = []netip.Prefix{netip.MustParsePrefix("127.0.0.1/32")}
++
++	script := "window.__orbit=1;"
++	sum := sha256.Sum256([]byte(script))
++	cspHash := "sha256-" + base64.StdEncoding.EncodeToString(sum[:])
++	frontend := fstest.MapFS{
++		"index.html":       {Data: []byte("<!doctype html><html><head><script>" + script + "</script></head><body></body></html>")},
++		"orbit-build.json": {Data: []byte(`{"contract":"` + ContractID + `","csp_script_hash":"` + cspHash + `"}`)},
++	}
++	server, err := Build(ctx, cfg, Options{Version: "0.6.0-test", Frontend: frontend})
++	if err != nil {
++		t.Fatal(err)
++	}
++	defer server.Close()
++
++	owner := testdb.User(t, server.database, "owner@example.com")
++	ws := testdb.Workspace(t, server.database, owner, "Acme")
++	sessToken := testdb.Session(t, server.database, owner)
++	now := timestamp.Now()
++	exec := func(query string, args ...any) {
++		t.Helper()
++		if _, err := server.database.Pool().ExecContext(ctx, query, args...); err != nil {
++			t.Fatal(err)
++		}
++	}
++	teamspace := id.New()
++	exec("INSERT INTO teamspaces (id, workspace_id, name, position, version, created_at, updated_at) "+
++		"VALUES ($1, $2, 'General', 0, 0, $3, $4)", teamspace, ws, now, now)
++	databaseID, titleID, notesID, stageID, viewID := id.New(), id.New(), id.New(), id.New(), id.New()
++	exec("INSERT INTO pages (id, workspace_id, parent_id, title, content_json, content_text, position, "+
++		"creator_id, updated_by, version, created_at, updated_at, teamspace_id, full_width, kind, property_text) "+
++		"VALUES ($1, $2, NULL, 'Poll DB', '[]', '', 0, $3, $3, 0, $4, $4, $5, 0, 'database', '')",
++		databaseID, ws, owner, now, teamspace)
++	prop := func(propID id.ID, name, typ, conf string, pos int64) {
++		t.Helper()
++		exec("INSERT INTO database_properties (id, workspace_id, database_id, name, type, config_json, position, "+
++			"created_at, updated_at) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $8)",
++			propID, ws, databaseID, name, typ, conf, pos, now)
++	}
++	prop(titleID, "Name", "title", "{}", 0)
++	prop(notesID, "Notes", "text", "{}", 1)
++	prop(stageID, "Stage", "select", `{"options": [{"id": "s1", "name": "New", "color": "blue"}]}`, 2)
++	formConfig := fmt.Sprintf(`{"columns":[{"property_id":%q,"width":280,"hidden":false},`+
++		`{"property_id":%q,"width":200,"hidden":false},{"property_id":%q,"width":200,"hidden":false}],`+
++		`"sorts":[],"filter":{"op":"and","children":[]},"wrap_cells":false,`+
++		`"form":{"questions":[{"property_id":%q,"required":true},{"property_id":%q},`+
++		`{"property_id":%q,"required":true}]}}`,
++		titleID.String(), notesID.String(), stageID.String(), titleID.String(), notesID.String(), stageID.String())
++	exec("INSERT INTO database_views (id, workspace_id, database_id, name, type, config_json, position, "+
++		"created_at, updated_at) VALUES ($1, $2, $3, 'Intake', 'form', $4, 0, $5, $5)",
++		viewID, ws, databaseID, formConfig, now)
++
++	base := fmt.Sprintf("/api/v1/workspaces/%s/databases/%s", ws, databaseID)
++	call := func(method, path, body string, headers map[string]string) *httptest.ResponseRecorder {
++		t.Helper()
++		var reader *strings.Reader
++		if body != "" {
++			reader = strings.NewReader(body)
++		} else {
++			reader = strings.NewReader("")
++		}
++		request := httptest.NewRequest(method, path, reader)
++		request.RemoteAddr = "127.0.0.1:12345"
++		request.Header.Set("X-Forwarded-Proto", "https")
++		if body != "" {
++			request.Header.Set("Content-Type", "application/json")
++		}
++		for k, v := range headers {
++			request.Header.Set(k, v)
++		}
++		response := httptest.NewRecorder()
++		server.Handler().ServeHTTP(response, request)
++		return response
++	}
++	session := map[string]string{
++		"Origin": "https://orbit.example", "Cookie": "__Host-orbit_session=" + sessToken,
++	}
++	// Enable the poll as the presenter (production session cookie).
++	rec := call("POST", base+"/forms/"+viewID.String()+"/poll", `{}`, session)
++	if rec.Code != http.StatusOK {
++		t.Fatalf("enable poll = %d (%s), want 200", rec.Code, rec.Body.String())
++	}
++	var enabled struct {
++		Token   string `json:"token"`
++		Enabled bool   `json:"enabled"`
++	}
++	if err := json.Unmarshal(rec.Body.Bytes(), &enabled); err != nil || enabled.Token == "" {
++		t.Fatalf("enable poll body %q (%v)", rec.Body.String(), err)
++	}
++	// Three public votes, no account.
++	for _, notes := range []string{"Harness broken cable", "harness! BROKEN?", "harness cable cable"} {
++		body := fmt.Sprintf(`{"answers": {%q: "Jam", %q: %q, %q: "s1"}, "voter_key": %q}`,
++			titleID.String(), notesID.String(), notes, stageID.String(), id.New().String())
++		rec := call("POST", base+"/polls/"+viewID.String()+"/submit?t="+enabled.Token, body,
++			map[string]string{"Origin": "https://orbit.example"})
++		if rec.Code != http.StatusCreated {
++			t.Fatalf("poll submit (%q) = %d (%s), want 201", notes, rec.Code, rec.Body.String())
++		}
++	}
++	issued, err := apitokens.NewStore(server.database).Create(ctx, ws, owner, "deck",
++		apitokens.Projects{All: true}, []apitokens.Scope{apitokens.DocsRead}, false, nil, "req", timestamp.Now())
++	if err != nil {
++		t.Fatal(err)
++	}
++	tallyPath := base + "/forms/" + viewID.String() + "/poll/results"
++	// Bearer orb_* from a foreign origin, with a mismatched Host: the platform permits GETs from
++	// any origin, and participant_url still uses the configured public origin.
++	rec = call("GET", tallyPath, "", map[string]string{
++		"Origin": "https://deck.example", "Authorization": "Bearer " + issued.Token,
++	})
++	if rec.Code != http.StatusOK {
++		t.Fatalf("bearer tally = %d (%s), want 200", rec.Code, rec.Body.String())
++	}
++	if got := rec.Header().Get("Access-Control-Allow-Origin"); got != "*" {
++		t.Fatalf("allow-origin %q, want *", got)
++	}
++	if got := rec.Header().Get("Access-Control-Allow-Credentials"); got == "true" {
++		t.Fatalf("allow-credentials must not be true")
++	}
++	var results databases.PollResults
++	if err := json.Unmarshal(rec.Body.Bytes(), &results); err != nil {
++		t.Fatal(err)
++	}
++	wantURL := "https://orbit.example/poll/" + ws.String() + "/" + databaseID.String() + "/" +
++		viewID.String() + "?t=" + enabled.Token
++	if results.State != "open" || results.ParticipantURL != wantURL || results.TotalVotes != 3 {
++		t.Fatalf("tally %+v, want open url %q with 3 votes", results, wantURL)
++	}
++	var words []databases.PollWordCount
++	for _, q := range results.Questions {
++		if q.PropertyID == notesID {
++			words = q.Words
++		}
++	}
++	wantWords := []databases.PollWordCount{{Text: "cable", Count: 3}, {Text: "harness", Count: 3}, {Text: "broken", Count: 2}}
++	if len(words) != len(wantWords) {
++		t.Fatalf("words %+v, want %+v", words, wantWords)
++	}
++	for i := range wantWords {
++		if words[i] != wantWords[i] {
++			t.Fatalf("words[%d] %+v, want %+v (all %+v)", i, words[i], wantWords[i], words)
++		}
++	}
++	// Unauthenticated CORS preflight from the foreign origin.
++	rec = call(http.MethodOptions, tallyPath, "", map[string]string{
++		"Origin": "https://deck.example", "Access-Control-Request-Method": "GET",
++		"Access-Control-Request-Headers": "authorization",
++	})
++	if rec.Code != http.StatusOK && rec.Code != http.StatusNoContent {
++		t.Fatalf("preflight = %d (%s), want success", rec.Code, rec.Body.String())
++	}
++	if got := rec.Header().Get("Access-Control-Allow-Origin"); got != "*" {
++		t.Fatalf("preflight allow-origin %q", got)
++	}
++	if methods := rec.Header().Get("Access-Control-Allow-Methods"); !strings.Contains(methods, "GET") || !strings.Contains(methods, "OPTIONS") {
++		t.Fatalf("preflight allow-methods %q", methods)
++	}
++	if headers := rec.Header().Get("Access-Control-Allow-Headers"); !strings.Contains(headers, "Authorization") {
++		t.Fatalf("preflight allow-headers %q", headers)
++	}
++	if got := rec.Header().Get("Access-Control-Allow-Credentials"); got == "true" {
++		t.Fatalf("preflight allow-credentials must not be true")
++	}
++	// The poll capability token alone must not authorize the tally.
++	rec = call("GET", tallyPath+"?t="+enabled.Token, "", map[string]string{"Origin": "https://deck.example"})
++	if rec.Code != http.StatusUnauthorized {
++		t.Fatalf("capability-token tally = %d (%s), want 401", rec.Code, rec.Body.String())
++	}
++	// Session-cookie same-origin access still works.
++	rec = call("GET", tallyPath, "", session)
++	if rec.Code != http.StatusOK {
++		t.Fatalf("session tally = %d (%s), want 200", rec.Code, rec.Body.String())
++	}
++	// Close: state closed, no participant_url.
++	rec = call("POST", base+"/forms/"+viewID.String()+"/poll/close", `{}`, session)
++	if rec.Code != http.StatusOK {
++		t.Fatalf("close poll = %d (%s), want 200", rec.Code, rec.Body.String())
++	}
++	rec = call("GET", tallyPath, "", map[string]string{
++		"Origin": "https://deck.example", "Authorization": "Bearer " + issued.Token,
++	})
++	if rec.Code != http.StatusOK {
++		t.Fatalf("closed tally = %d (%s), want 200", rec.Code, rec.Body.String())
++	}
++	results = databases.PollResults{}
++	if err := json.Unmarshal(rec.Body.Bytes(), &results); err != nil {
++		t.Fatal(err)
++	}
++	if results.State != "closed" || results.ParticipantURL != "" || strings.Contains(rec.Body.String(), "participant_url") {
++		t.Fatalf("closed tally %+v body %s", results, rec.Body.String())
++	}
++}
+diff --git a/server/internal/databases/databases.go b/server/internal/databases/databases.go
+index 118dba74..45883bf8 100644
+--- a/server/internal/databases/databases.go
++++ b/server/internal/databases/databases.go
+@@ -217,7 +217,13 @@ func ensureTrialCapacity(ctx context.Context, tx *sql.Tx, workspaceID id.ID, add
+ 	return hooks.EnsureTrialCapacity(ctx, tx, workspaceID, hooks.TrialLimitPages, added)
+ }
+ 
+-type Store struct{ db *db.Database }
++type Store struct {
++	db *db.Database
++	// pollPublicOrigin is the configured instance public origin the poll presenter tally builds
++	// participant_url from (torbit#54); empty until the app mount sets it, so tests that never
++	// set it simply get no participant_url.
++	pollPublicOrigin string
++}
+ 
+ func NewStore(database *db.Database) *Store { return &Store{db: database} }
+ 
 diff --git a/server/internal/databases/forms.go b/server/internal/databases/forms.go
 index d30bc7a9..f9fb1ce2 100644
 --- a/server/internal/databases/forms.go
@@ -730,17 +1065,19 @@ index d30bc7a9..f9fb1ce2 100644
  	for _, answer := range submission.Answers {
 diff --git a/server/internal/databases/poll.go b/server/internal/databases/poll.go
 new file mode 100644
-index 00000000..4fbdff24
+index 00000000..1e01ebca
 --- /dev/null
 +++ b/server/internal/databases/poll.go
-@@ -0,0 +1,534 @@
+@@ -0,0 +1,674 @@
 +package databases
 +
-+// Torbit poll spike (torbit#52): a form view can be opened to respondents who have no workspace
-+// account through a per-poll capability token. The stock form config is unchanged (no new
-+// FormAccess value); the token hash and the enabled flag live in the unmanaged
-+// torbit_poll_views table, and one-vote-per-voter dedup plus the per-voter hourly count live in
-+// torbit_poll_votes (voter keys are client UUIDs, stored only as SHA-256 hashes). Both tables are
++// Torbit poll spike (torbit#52, tally link/words torbit#54): a form view can be opened to
++// respondents who have no workspace account through a per-poll capability token. The stock form
++// config is unchanged (no new FormAccess value); the token hash, the plaintext token beside it
++// (so the presenter tally can always rebuild the participant link) and the enabled flag live in
++// the unmanaged torbit_poll_views table, and one-vote-per-voter dedup plus the per-voter hourly
++// count live in torbit_poll_votes (voter keys are client UUIDs, stored only as SHA-256 hashes).
++// Both tables are
 +// created at startup (EnsurePollSchema) without a schema migration, so schema_migrations stays at
 +// the stock Orbit version, following the torbit_github_host_binding precedent (patch 0002).
 +//
@@ -759,7 +1096,9 @@ index 00000000..4fbdff24
 +	"database/sql"
 +	"encoding/hex"
 +	"errors"
++	"sort"
 +	"strings"
++	"unicode"
 +
 +	"github.com/coollabsio/orbit/server/internal/platform/db"
 +	"github.com/coollabsio/orbit/server/internal/platform/id"
@@ -779,14 +1118,36 @@ index 00000000..4fbdff24
 +	return hex.EncodeToString(sum[:])
 +}
 +
-+func ensurePollSchemaTx(ctx context.Context, tx *sql.Tx) error {
++// newPollToken mints a fresh per-poll capability token.
++func newPollToken() (string, error) {
++	raw := make([]byte, 32)
++	if _, err := rand.Read(raw); err != nil {
++		return "", err
++	}
++	return hex.EncodeToString(raw), nil
++}
++
++// SetPollPublicOrigin sets the configured instance public origin used to build the tally's
++// participant_url (torbit#54). It is never derived from a request's Host or Origin headers.
++func (s *Store) SetPollPublicOrigin(origin string) {
++	s.pollPublicOrigin = strings.TrimRight(origin, "/")
++}
++
++func ensurePollSchemaTx(ctx context.Context, tx *sql.Tx, backend db.Backend) error {
 +	if _, err := tx.ExecContext(ctx, "CREATE TABLE IF NOT EXISTS torbit_poll_views ("+
 +		"view_id TEXT PRIMARY KEY, "+
 +		"workspace_id TEXT NOT NULL, "+
 +		"database_id TEXT NOT NULL, "+
 +		"token_hash TEXT NOT NULL, "+
++		"token_plain TEXT NOT NULL DEFAULT '', "+
 +		"enabled BIGINT NOT NULL DEFAULT 1"+
 +		")"); err != nil {
++		return err
++	}
++	// A table created by the released 0009 has no plaintext column (torbit#54 stores the token
++	// beside its hash so the participant link stays reconstructable). Add it idempotently; rows
++	// enabled before the upgrade keep '' and rotate once on first presenter retrieval.
++	if err := addPollTokenPlainColumn(ctx, tx, backend); err != nil {
 +		return err
 +	}
 +	_, err := tx.ExecContext(ctx, "CREATE TABLE IF NOT EXISTS torbit_poll_votes ("+
@@ -799,6 +1160,27 @@ index 00000000..4fbdff24
 +	return err
 +}
 +
++// addPollTokenPlainColumn adds token_plain to a pre-existing (released 0009) torbit_poll_views
++// table. The column check branches on the backend (pragma_table_info on SQLite,
++// information_schema on Postgres); a failed query would poison a Postgres transaction, so this
++// never probes by trial error.
++func addPollTokenPlainColumn(ctx context.Context, tx *sql.Tx, backend db.Backend) error {
++	query := "SELECT CAST(COUNT(*) AS BIGINT) FROM pragma_table_info('torbit_poll_views') WHERE name = 'token_plain'"
++	if backend == db.Postgres {
++		query = "SELECT CAST(COUNT(*) AS BIGINT) FROM information_schema.columns " +
++			"WHERE table_schema = current_schema() AND table_name = 'torbit_poll_views' AND column_name = 'token_plain'"
++	}
++	var columns int64
++	if err := tx.QueryRowContext(ctx, query).Scan(&columns); err != nil {
++		return err
++	}
++	if columns > 0 {
++		return nil
++	}
++	_, err := tx.ExecContext(ctx, "ALTER TABLE torbit_poll_views ADD COLUMN token_plain TEXT NOT NULL DEFAULT ''")
++	return err
++}
++
 +// EnsurePollSchema creates the torbit poll tables at startup. It is idempotent and also run inside
 +// each poll transaction, so stores built without app.Build (tests) work too.
 +func EnsurePollSchema(ctx context.Context, database *db.Database) error {
@@ -807,7 +1189,7 @@ index 00000000..4fbdff24
 +		return err
 +	}
 +	defer tx.Rollback()
-+	if err := ensurePollSchemaTx(ctx, tx); err != nil {
++	if err := ensurePollSchemaTx(ctx, tx, database.Backend()); err != nil {
 +		return err
 +	}
 +	return tx.Commit()
@@ -886,8 +1268,9 @@ index 00000000..4fbdff24
 +}
 +
 +type pollRecord struct {
-+	tokenHash string
-+	enabled   bool
++	tokenHash  string
++	tokenPlain string
++	enabled    bool
 +}
 +
 +// pollRecordTx reads the torbit_poll_views row of a view; a missing row is ErrViewNotFound, so a
@@ -896,9 +1279,9 @@ index 00000000..4fbdff24
 +	var record pollRecord
 +	var storedWorkspace, storedDatabase string
 +	var enabled db.Flag
-+	err := tx.QueryRowContext(ctx, "SELECT token_hash, enabled, workspace_id, database_id "+
++	err := tx.QueryRowContext(ctx, "SELECT token_hash, token_plain, enabled, workspace_id, database_id "+
 +		"FROM torbit_poll_views WHERE view_id = $1", viewID).
-+		Scan(&record.tokenHash, &enabled, &storedWorkspace, &storedDatabase)
++		Scan(&record.tokenHash, &record.tokenPlain, &enabled, &storedWorkspace, &storedDatabase)
 +	if errors.Is(err, sql.ErrNoRows) {
 +		return record, ErrViewNotFound
 +	}
@@ -921,7 +1304,8 @@ index 00000000..4fbdff24
 +}
 +
 +// EnablePoll opens a form view to token respondents (rotating the token): it lazily seeds the
-+// workspace sentinel, stores only the token hash, and returns the plaintext token once.
++// workspace sentinel, stores the token hash beside its plaintext (torbit#54, so the presenter
++// tally can always rebuild the participant link), and returns the plaintext token.
 +func (s *Store) EnablePoll(ctx context.Context, workspaceID, databaseID, viewID, actorID id.ID,
 +	now timestamp.Millis) (string, error) {
 +	tx, err := s.db.ImmediateTransaction(ctx)
@@ -932,7 +1316,7 @@ index 00000000..4fbdff24
 +	if _, err := open(ctx, tx, workspaceID, databaseID, actorID); err != nil {
 +		return "", err
 +	}
-+	if err := ensurePollSchemaTx(ctx, tx); err != nil {
++	if err := ensurePollSchemaTx(ctx, tx, s.db.Backend()); err != nil {
 +		return "", err
 +	}
 +	if _, _, err := findFormViewTx(ctx, tx, databaseID, viewID); err != nil {
@@ -941,16 +1325,16 @@ index 00000000..4fbdff24
 +	if _, err := ensureSentinel(ctx, tx, workspaceID, now); err != nil {
 +		return "", err
 +	}
-+	raw := make([]byte, 32)
-+	if _, err := rand.Read(raw); err != nil {
++	token, err := newPollToken()
++	if err != nil {
 +		return "", err
 +	}
-+	token := hex.EncodeToString(raw)
 +	if _, err := tx.ExecContext(ctx, "INSERT INTO torbit_poll_views (view_id, workspace_id, database_id, "+
-+		"token_hash, enabled) VALUES ($1, $2, $3, $4, 1) "+
++		"token_hash, token_plain, enabled) VALUES ($1, $2, $3, $4, $5, 1) "+
 +		"ON CONFLICT (view_id) DO UPDATE SET workspace_id = excluded.workspace_id, "+
-+		"database_id = excluded.database_id, token_hash = excluded.token_hash, enabled = 1",
-+		viewID, workspaceID, databaseID, pollTokenHash(token)); err != nil {
++		"database_id = excluded.database_id, token_hash = excluded.token_hash, "+
++		"token_plain = excluded.token_plain, enabled = 1",
++		viewID, workspaceID, databaseID, pollTokenHash(token), token); err != nil {
 +		return "", err
 +	}
 +	if err := tx.Commit(); err != nil {
@@ -969,7 +1353,7 @@ index 00000000..4fbdff24
 +	if _, err := open(ctx, tx, workspaceID, databaseID, actorID); err != nil {
 +		return err
 +	}
-+	if err := ensurePollSchemaTx(ctx, tx); err != nil {
++	if err := ensurePollSchemaTx(ctx, tx, s.db.Backend()); err != nil {
 +		return err
 +	}
 +	if _, _, err := findFormViewTx(ctx, tx, databaseID, viewID); err != nil {
@@ -1005,7 +1389,7 @@ index 00000000..4fbdff24
 +		return PollFormDetail{}, err
 +	}
 +	defer tx.Rollback()
-+	if err := ensurePollSchemaTx(ctx, tx); err != nil {
++	if err := ensurePollSchemaTx(ctx, tx, s.db.Backend()); err != nil {
 +		return PollFormDetail{}, err
 +	}
 +	record, err := pollRecordTx(ctx, tx, workspaceID, databaseID, viewID)
@@ -1053,7 +1437,7 @@ index 00000000..4fbdff24
 +		return DatabaseRow{}, err
 +	}
 +	defer tx.Rollback()
-+	if err := ensurePollSchemaTx(ctx, tx); err != nil {
++	if err := ensurePollSchemaTx(ctx, tx, s.db.Backend()); err != nil {
 +		return DatabaseRow{}, err
 +	}
 +	record, err := pollRecordTx(ctx, tx, workspaceID, databaseID, viewID)
@@ -1121,24 +1505,37 @@ index 00000000..4fbdff24
 +	Count uint64 `json:"count"`
 +}
 +
-+// PollQuestionResult is one question's tally: per-option counts for choice questions, otherwise
-+// only how many poll votes answered it (free text is never listed).
++// PollWordCount is one aggregated word of a free-text tally (torbit#54): no raw answers, only
++// words seen at least twice across the poll votes of the question.
++type PollWordCount struct {
++	Text  string `json:"text"`
++	Count uint64 `json:"count"`
++}
++
++// PollQuestionResult is one question's tally: per-option counts for choice questions, aggregated
++// word counts (count >= 2, at most 50) for free-text (TypeText) questions, otherwise only how
++// many poll votes answered it. Raw answer text is never listed beyond those aggregated words.
 +type PollQuestionResult struct {
 +	PropertyID id.ID             `json:"property_id"`
 +	Name       string            `json:"name"`
 +	Label      *string           `json:"label,omitempty"`
 +	Type       PropertyType      `json:"type"`
 +	Options    []PollOptionCount `json:"options,omitempty"`
++	Words      []PollWordCount   `json:"words,omitempty"`
 +	Responses  uint64            `json:"responses"`
 +}
 +
 +// PollResults is the presenter tally: counts over poll-submitted rows only, no voter ids, no
-+// free-text values, no row ids.
++// raw free-text values beyond aggregated words, no row ids. State mirrors Enabled ("open" iff
++// enabled, torbit#54); ParticipantURL is present only while the poll is open and is built from
++// the configured instance public origin, never from request headers.
 +type PollResults struct {
-+	ViewID     id.ID                `json:"view_id"`
-+	Enabled    bool                 `json:"enabled"`
-+	TotalVotes uint64               `json:"total_votes"`
-+	Questions  []PollQuestionResult `json:"questions"`
++	ViewID         id.ID                `json:"view_id"`
++	Enabled        bool                 `json:"enabled"`
++	State          string               `json:"state"`
++	ParticipantURL string               `json:"participant_url,omitempty"`
++	TotalVotes     uint64               `json:"total_votes"`
++	Questions      []PollQuestionResult `json:"questions"`
 +}
 +
 +// PollResultsFor aggregates the poll votes of one form view for a member who can read its database.
@@ -1151,16 +1548,38 @@ index 00000000..4fbdff24
 +	if _, err := open(ctx, tx, workspaceID, databaseID, actorID); err != nil {
 +		return PollResults{}, err
 +	}
-+	if err := ensurePollSchemaTx(ctx, tx); err != nil {
++	if err := ensurePollSchemaTx(ctx, tx, s.db.Backend()); err != nil {
 +		return PollResults{}, err
 +	}
 +	view, properties, err := findFormViewTx(ctx, tx, databaseID, viewID)
 +	if err != nil {
 +		return PollResults{}, err
 +	}
-+	out := PollResults{ViewID: viewID, Questions: []PollQuestionResult{}}
++	out := PollResults{ViewID: viewID, State: "closed", Questions: []PollQuestionResult{}}
 +	if record, err := pollRecordTx(ctx, tx, workspaceID, databaseID, viewID); err == nil {
 +		out.Enabled = record.enabled
++		if record.enabled {
++			out.State = "open"
++			token := record.tokenPlain
++			if token == "" {
++				// Legacy poll enabled by the released 0009: no plaintext was stored, so
++				// rotate once here, persist hash + plaintext, and return the new link
++				// (the old link stops working). Later retrievals reuse the stored token.
++				rotated, err := newPollToken()
++				if err != nil {
++					return PollResults{}, err
++				}
++				if _, err := tx.ExecContext(ctx, "UPDATE torbit_poll_views SET token_hash = $1, "+
++					"token_plain = $2 WHERE view_id = $3", pollTokenHash(rotated), rotated, viewID); err != nil {
++					return PollResults{}, err
++				}
++				token = rotated
++			}
++			if s.pollPublicOrigin != "" {
++				out.ParticipantURL = s.pollPublicOrigin + "/poll/" + workspaceID.String() + "/" +
++					databaseID.String() + "/" + viewID.String() + "?t=" + token
++			}
++		}
 +	} else if !errors.Is(err, ErrViewNotFound) {
 +		return PollResults{}, err
 +	}
@@ -1230,6 +1649,18 @@ index 00000000..4fbdff24
 +					result.Responses++
 +				}
 +			}
++		case TypeText:
++			counts := map[string]uint64{}
++			for _, row := range voted {
++				value, _ := row.Values[property.ID.String()].(string)
++				if value != "" {
++					result.Responses++
++				}
++				for _, word := range pollWords(value) {
++					counts[word]++
++				}
++			}
++			result.Words = pollTopWords(counts)
 +		default:
 +			for _, row := range voted {
 +				if value := row.Values[property.ID.String()]; value != nil && value != "" {
@@ -1268,21 +1699,68 @@ index 00000000..4fbdff24
 +	}
 +	return nil
 +}
++
++// pollWords tokenizes a free-text answer (torbit#54): lowercase (unicode), then split into runs
++// of unicode letters and digits, so punctuation and whitespace are separators and "Harness" and
++// "harness!" yield the same token.
++func pollWords(text string) []string {
++	var words []string
++	var b strings.Builder
++	flush := func() {
++		if b.Len() > 0 {
++			words = append(words, b.String())
++			b.Reset()
++		}
++	}
++	for _, r := range strings.ToLower(text) {
++		if unicode.IsLetter(r) || unicode.IsDigit(r) {
++			b.WriteRune(r)
++		} else {
++			flush()
++		}
++	}
++	flush()
++	return words
++}
++
++// pollTopWords keeps words seen at least twice, sorted count desc then text asc, capped at 50.
++// No stopword filtering: the deck decides what is interesting.
++func pollTopWords(counts map[string]uint64) []PollWordCount {
++	var out []PollWordCount
++	for text, count := range counts {
++		if count >= 2 {
++			out = append(out, PollWordCount{Text: text, Count: count})
++		}
++	}
++	sort.Slice(out, func(i, j int) bool {
++		if out[i].Count != out[j].Count {
++			return out[i].Count > out[j].Count
++		}
++		return out[i].Text < out[j].Text
++	})
++	if len(out) > 50 {
++		out = out[:50]
++	}
++	return out
++}
 diff --git a/server/internal/databases/poll_behavior_test.go b/server/internal/databases/poll_behavior_test.go
 new file mode 100644
-index 00000000..bf2e4772
+index 00000000..97a2fe62
 --- /dev/null
 +++ b/server/internal/databases/poll_behavior_test.go
-@@ -0,0 +1,301 @@
+@@ -0,0 +1,640 @@
 +package databases
 +
 +import (
 +	"context"
 +	"encoding/json"
++	"fmt"
++	"net/http"
 +	"net/http/httptest"
 +	"strings"
 +	"testing"
 +
++	"github.com/coollabsio/orbit/server/internal/apitokens"
 +	"github.com/coollabsio/orbit/server/internal/httpx"
 +	"github.com/coollabsio/orbit/server/internal/platform/db"
 +	"github.com/coollabsio/orbit/server/internal/platform/id"
@@ -1575,23 +2053,383 @@ index 00000000..bf2e4772
 +		_ = json.Marshal
 +	})
 +}
++
++// pollWordsView builds a form asking title (required), a free-text Notes property and the Stage
++// select (required), and returns the view and the Notes property id.
++func pollWordsView(t *testing.T, f *tbForm) (id.ID, id.ID) {
++	t.Helper()
++	notes := tbProp(t, f.fixture, f.database, "Notes", TypeText, "")
++	view := tbView(t, f.fixture, f.database, "Poll", ViewForm, `{"form": {"questions": [
++		{"property_id": "`+f.title+`", "required": true},
++		{"property_id": "`+notes.String()+`"},
++		{"property_id": "`+f.stage+`", "required": true}]}}`).ID
++	return view, notes
++}
++
++func pollQuestion(t *testing.T, results PollResults, propertyID id.ID) PollQuestionResult {
++	t.Helper()
++	for _, q := range results.Questions {
++		if q.PropertyID == propertyID {
++			return q
++		}
++	}
++	t.Fatalf("no tally question for %s in %+v", propertyID, results.Questions)
++	return PollQuestionResult{}
++}
++
++// The participant URL is built from the configured public origin, is identical across repeated
++// tally calls while open, disappears (with state closed) after close, and changes on re-enable.
++func TestPollResultsParticipantURLStableClosedAndReenabled(t *testing.T) {
++	testdb.EachBackend(t, func(t *testing.T, database *db.Database) {
++		f := tbNewForm(t, database)
++		f.store.SetPollPublicOrigin("https://orbit.example/")
++		token := pollEnable(t, f)
++		want := "https://orbit.example/poll/" + f.workspace.String() + "/" + f.database.String() +
++			"/" + f.view.String() + "?t=" + token
++		for i := 0; i < 2; i++ {
++			results, err := f.store.PollResultsFor(tbCtx, f.workspace, f.database, f.view, f.owner)
++			if err != nil {
++				t.Fatal(err)
++			}
++			if results.State != "open" || !results.Enabled || results.ParticipantURL != want {
++				t.Fatalf("tally %d: state=%q enabled=%v url=%q, want open + %q", i, results.State, results.Enabled, results.ParticipantURL, want)
++			}
++		}
++		if err := f.store.ClosePoll(tbCtx, f.workspace, f.database, f.view, f.owner); err != nil {
++			t.Fatal(err)
++		}
++		results, err := f.store.PollResultsFor(tbCtx, f.workspace, f.database, f.view, f.owner)
++		if err != nil {
++			t.Fatal(err)
++		}
++		if results.State != "closed" || results.Enabled || results.ParticipantURL != "" {
++			t.Fatalf("closed tally %+v", results)
++		}
++		encoded, err := jsonx.Marshal(results)
++		if err != nil {
++			t.Fatal(err)
++		}
++		if strings.Contains(string(encoded), "participant_url") || strings.Contains(string(encoded), token) {
++			t.Fatalf("closed tally leaks the participant link: %s", encoded)
++		}
++		token2, err := f.store.EnablePoll(tbCtx, f.workspace, f.database, f.view, f.owner, timestamp.Now())
++		if err != nil {
++			t.Fatal(err)
++		}
++		results, err = f.store.PollResultsFor(tbCtx, f.workspace, f.database, f.view, f.owner)
++		if err != nil {
++			t.Fatal(err)
++		}
++		if results.State != "open" || !strings.HasSuffix(results.ParticipantURL, "?t="+token2) {
++			t.Fatalf("re-enabled tally %+v, want url ending ?t=<new token>", results)
++		}
++	})
++}
++
++// A table created by the released 0009 (hash only, poll enabled) gains plaintext storage at
++// startup; the first presenter retrieval rotates the token once, the old link stops working, and
++// the second retrieval returns the same URL.
++func TestPollLegacyHashOnlyPollRotatesOnceOnFirstTally(t *testing.T) {
++	testdb.EachBackend(t, func(t *testing.T, database *db.Database) {
++		f := tbNewForm(t, database)
++		f.store.SetPollPublicOrigin("https://orbit.example")
++		oldToken := "legacy-token-0123456789abcdef"
++		f.exec(t, "DROP TABLE IF EXISTS torbit_poll_views")
++		f.exec(t, "CREATE TABLE torbit_poll_views (view_id TEXT PRIMARY KEY, workspace_id TEXT NOT NULL, "+
++			"database_id TEXT NOT NULL, token_hash TEXT NOT NULL, enabled BIGINT NOT NULL DEFAULT 1)")
++		f.exec(t, "INSERT INTO torbit_poll_views (view_id, workspace_id, database_id, token_hash, enabled) "+
++			"VALUES ($1, $2, $3, $4, 1)", f.view, f.workspace.String(), f.database.String(), pollTokenHash(oldToken))
++		if err := EnsurePollSchema(tbCtx, f.db); err != nil {
++			t.Fatal(err)
++		}
++		columnQuery := "SELECT CAST(COUNT(*) AS BIGINT) FROM pragma_table_info('torbit_poll_views') WHERE name = 'token_plain'"
++		if f.db.Backend() == db.Postgres {
++			columnQuery = "SELECT CAST(COUNT(*) AS BIGINT) FROM information_schema.columns " +
++				"WHERE table_schema = current_schema() AND table_name = 'torbit_poll_views' AND column_name = 'token_plain'"
++		}
++		var columns int64
++		if err := f.db.Pool().QueryRowContext(tbCtx, columnQuery).Scan(&columns); err != nil {
++			t.Fatal(err)
++		}
++		if columns != 1 {
++			t.Fatalf("token_plain columns after startup upgrade: %d, want 1", columns)
++		}
++		// Before any presenter retrieval the old link still loads the form.
++		if _, err := f.store.PollForm(tbCtx, f.workspace, f.database, f.view, oldToken); err != nil {
++			t.Fatalf("legacy form before rotation: %v", err)
++		}
++		results, err := f.store.PollResultsFor(tbCtx, f.workspace, f.database, f.view, f.owner)
++		if err != nil {
++			t.Fatal(err)
++		}
++		if results.State != "open" || !strings.HasPrefix(results.ParticipantURL, "https://orbit.example/poll/") {
++			t.Fatalf("rotated tally %+v", results)
++		}
++		newToken := results.ParticipantURL[strings.Index(results.ParticipantURL, "?t=")+3:]
++		if newToken == oldToken || newToken == "" {
++			t.Fatalf("first retrieval did not rotate: %q", results.ParticipantURL)
++		}
++		if _, err := f.store.PollForm(tbCtx, f.workspace, f.database, f.view, oldToken); err == nil {
++			t.Fatal("old token still loads the form after rotation")
++		} else {
++			tbWantErr(t, err, ErrViewNotFound)
++		}
++		if _, err := f.store.PollForm(tbCtx, f.workspace, f.database, f.view, newToken); err != nil {
++			t.Fatalf("new token does not load the form: %v", err)
++		}
++		again, err := f.store.PollResultsFor(tbCtx, f.workspace, f.database, f.view, f.owner)
++		if err != nil {
++			t.Fatal(err)
++		}
++		if again.ParticipantURL != results.ParticipantURL {
++			t.Fatalf("second retrieval %q, want stable %q", again.ParticipantURL, results.ParticipantURL)
++		}
++	})
++}
++
++// Free-text words: case-folded, punctuation-split unicode tokens with count >= 2, sorted count
++// desc then text asc; choice and title questions carry no words.
++func TestPollResultsWordsAggregateFreeText(t *testing.T) {
++	testdb.EachBackend(t, func(t *testing.T, database *db.Database) {
++		f := tbNewForm(t, database)
++		view, notes := pollWordsView(t, f)
++		token, err := f.store.EnablePoll(tbCtx, f.workspace, f.database, view, f.owner, timestamp.Now())
++		if err != nil {
++			t.Fatal(err)
++		}
++		submit := func(text string) {
++			t.Helper()
++			answers := `{"` + f.title + `": "Jam", "` + notes.String() + `": "` + text + `", "` + f.stage + `": "s1"}`
++			if _, err := pollSubmitForView(t, f, view, token, answers); err != nil {
++				t.Fatal(err)
++			}
++		}
++		submit("Harness broken cable once café")
++		submit("harness! BROKEN? café")
++		submit("harness cable cable")
++		results, err := f.store.PollResultsFor(tbCtx, f.workspace, f.database, view, f.owner)
++		if err != nil {
++			t.Fatal(err)
++		}
++		if results.TotalVotes != 3 {
++			t.Fatalf("total votes %d, want 3", results.TotalVotes)
++		}
++		notesResult := pollQuestion(t, results, notes)
++		if notesResult.Responses != 3 {
++			t.Fatalf("notes responses %d, want 3", notesResult.Responses)
++		}
++		want := []PollWordCount{{Text: "cable", Count: 3}, {Text: "harness", Count: 3}, {Text: "broken", Count: 2}, {Text: "café", Count: 2}}
++		if len(notesResult.Words) != len(want) {
++			t.Fatalf("words %+v, want %+v", notesResult.Words, want)
++		}
++		for i := range want {
++			if notesResult.Words[i] != want[i] {
++				t.Fatalf("words[%d] %+v, want %+v (all: %+v)", i, notesResult.Words[i], want[i], notesResult.Words)
++			}
++		}
++		if stage := pollQuestion(t, results, id.MustParse(f.stage)); len(stage.Words) != 0 || len(stage.Options) != 1 {
++			t.Fatalf("choice question gained words: %+v", stage)
++		}
++		if title := pollQuestion(t, results, id.MustParse(f.title)); len(title.Words) != 0 {
++			t.Fatalf("title question gained words: %+v", title)
++		}
++		encoded, err := jsonx.Marshal(results)
++		if err != nil {
++			t.Fatal(err)
++		}
++		if strings.Contains(string(encoded), "once") {
++			t.Fatalf("count-1 word leaked into tally: %s", encoded)
++		}
++	})
++}
++
++// Words are capped at 50 per question (count desc, text asc breaks the tie).
++func TestPollResultsWordsCappedAt50(t *testing.T) {
++	testdb.EachBackend(t, func(t *testing.T, database *db.Database) {
++		f := tbNewForm(t, database)
++		view, notes := pollWordsView(t, f)
++		token, err := f.store.EnablePoll(tbCtx, f.workspace, f.database, view, f.owner, timestamp.Now())
++		if err != nil {
++			t.Fatal(err)
++		}
++		var words []string
++		for i := 0; i < 60; i++ {
++			words = append(words, fmt.Sprintf("w%02d w%02d", i, i))
++		}
++		answers := `{"` + f.title + `": "Jam", "` + notes.String() + `": "` + strings.Join(words, " ") +
++			`", "` + f.stage + `": "s1"}`
++		if _, err := pollSubmitForView(t, f, view, token, answers); err != nil {
++			t.Fatal(err)
++		}
++		results, err := f.store.PollResultsFor(tbCtx, f.workspace, f.database, view, f.owner)
++		if err != nil {
++			t.Fatal(err)
++		}
++		got := pollQuestion(t, results, notes).Words
++		if len(got) != 50 || got[0].Text != "w00" || got[49].Text != "w49" {
++			t.Fatalf("capped words len=%d first/last=%+v", len(got), got)
++		}
++	})
++}
++
++func pollSubmitForView(t *testing.T, f *tbForm, view id.ID, token, answers string) (DatabaseRow, error) {
++	t.Helper()
++	submission := FormSubmission{ViewID: view}
++	for _, value := range tbValues(t, answers) {
++		submission.Answers = append(submission.Answers, FormAnswer{PropertyID: value.PropertyID, Value: value.Value})
++	}
++	return f.store.SubmitPoll(tbCtx, f.workspace, f.database, view, token, id.New().String(), submission, "req", timestamp.Now())
++}
++
++// Through the platform Origin middleware (production public origin) the tally accepts a
++// same-workspace orb_* Bearer with docs:read, answers CORS on this route only, and rejects no
++// auth, a poll capability token, another workspace's token and a token without the scope.
++func TestPollResultsBearerCORSAndAuthNegatives(t *testing.T) {
++	testdb.EachBackend(t, func(t *testing.T, database *db.Database) {
++		f := tbNewForm(t, database)
++		f.store.SetPollPublicOrigin("https://orbit.example")
++		token := pollEnable(t, f)
++		if _, err := pollSubmit(t, f, token, id.New().String(), f.jam()); err != nil {
++			t.Fatal(err)
++		}
++		router := httpx.NewRouter()
++		Register(router, session.NewAuthenticator(f.db, session.SecureCookies()), f.store)
++		handler := httpx.Platform(httpx.PlatformOptions{PublicOrigin: "https://orbit.example"}, router)
++		tallyPath := "/api/v1/workspaces/" + f.workspace.String() + "/databases/" + f.database.String() +
++			"/forms/" + f.view.String() + "/poll/results"
++		issue := func(workspace, creator id.ID, scopes []apitokens.Scope) string {
++			t.Helper()
++			issued, err := apitokens.NewStore(f.db).Create(tbCtx, workspace, creator, "deck",
++				apitokens.Projects{All: true}, scopes, false, nil, "req", timestamp.Now())
++			if err != nil {
++				t.Fatal(err)
++			}
++			return issued.Token
++		}
++		deckToken := issue(f.workspace, f.owner, []apitokens.Scope{apitokens.DocsRead})
++		call := func(method, target string, headers map[string]string) *httptest.ResponseRecorder {
++			t.Helper()
++			request := httptest.NewRequest(method, target, nil)
++			request.Host = "foreign-host.example"
++			for k, v := range headers {
++				request.Header.Set(k, v)
++			}
++			response := httptest.NewRecorder()
++			handler.ServeHTTP(response, request)
++			return response
++		}
++		foreign := map[string]string{"Origin": "https://deck.example", "Authorization": "Bearer " + deckToken}
++		rec := call("GET", tallyPath, foreign)
++		if rec.Code != 200 {
++			t.Fatalf("bearer tally = %d (%s), want 200", rec.Code, rec.Body.String())
++		}
++		if got := rec.Header().Get("Access-Control-Allow-Origin"); got != "*" {
++			t.Fatalf("allow-origin %q, want *", got)
++		}
++		if got := rec.Header().Get("Vary"); !strings.Contains(got, "Origin") {
++			t.Fatalf("vary %q, want Origin", got)
++		}
++		if got := rec.Header().Get("Access-Control-Allow-Credentials"); got == "true" {
++			t.Fatalf("allow-credentials must not be true")
++		}
++		var results PollResults
++		if err := json.Unmarshal(rec.Body.Bytes(), &results); err != nil {
++			t.Fatal(err)
++		}
++		wantURL := "https://orbit.example/poll/" + f.workspace.String() + "/" + f.database.String() +
++			"/" + f.view.String() + "?t=" + token
++		if results.ParticipantURL != wantURL || results.State != "open" {
++			t.Fatalf("tally %+v, want participant_url %q", results, wantURL)
++		}
++		// Preflight succeeds without any auth.
++		rec = call(http.MethodOptions, tallyPath, map[string]string{
++			"Origin": "https://deck.example", "Access-Control-Request-Method": "GET",
++			"Access-Control-Request-Headers": "authorization, content-type"})
++		if rec.Code != 200 && rec.Code != 204 {
++			t.Fatalf("preflight = %d (%s), want success", rec.Code, rec.Body.String())
++		}
++		if got := rec.Header().Get("Access-Control-Allow-Origin"); got != "*" {
++			t.Fatalf("preflight allow-origin %q", got)
++		}
++		if methods := rec.Header().Get("Access-Control-Allow-Methods"); !strings.Contains(methods, "GET") || !strings.Contains(methods, "OPTIONS") {
++			t.Fatalf("preflight allow-methods %q", methods)
++		}
++		if headers := rec.Header().Get("Access-Control-Allow-Headers"); !strings.Contains(headers, "Authorization") {
++			t.Fatalf("preflight allow-headers %q", headers)
++		}
++		if got := rec.Header().Get("Access-Control-Allow-Credentials"); got == "true" {
++			t.Fatalf("preflight allow-credentials must not be true")
++		}
++		// No auth: 401. The poll capability token alone: 401 (voters never read the tally).
++		if rec := call("GET", tallyPath, map[string]string{"Origin": "https://deck.example"}); rec.Code != 401 {
++			t.Fatalf("no-auth tally = %d, want 401", rec.Code)
++		}
++		if rec := call("GET", tallyPath+"?t="+token, map[string]string{"Origin": "https://deck.example"}); rec.Code != 401 {
++			t.Fatalf("capability-token tally = %d, want 401", rec.Code)
++		}
++		// Another workspace's token: 404.
++		otherOwner := testdb.User(t, f.db, "other@example.com")
++		otherWS := testdb.Workspace(t, f.db, otherOwner, "Other")
++		otherToken := issue(otherWS, otherOwner, []apitokens.Scope{apitokens.DocsRead})
++		if rec := call("GET", tallyPath, map[string]string{
++			"Origin": "https://deck.example", "Authorization": "Bearer " + otherToken}); rec.Code != 404 {
++			t.Fatalf("other-workspace tally = %d, want 404", rec.Code)
++		}
++		// A token without docs:read: 403.
++		weakToken := issue(f.workspace, f.owner, []apitokens.Scope{apitokens.TasksRead})
++		if rec := call("GET", tallyPath, map[string]string{
++			"Origin": "https://deck.example", "Authorization": "Bearer " + weakToken}); rec.Code != 403 {
++			t.Fatalf("tasks-only tally = %d, want 403", rec.Code)
++		}
++		// Session access still works.
++		sessionToken := testdb.Session(t, f.db, f.member)
++		if rec := call("GET", tallyPath, map[string]string{
++			"Origin": "https://orbit.example", "Authorization": "Bearer " + sessionToken}); rec.Code != 200 {
++			t.Fatalf("session tally = %d (%s), want 200", rec.Code, rec.Body.String())
++		}
++	})
++}
 diff --git a/server/internal/databases/routes.go b/server/internal/databases/routes.go
-index 227b2bf3..3ee1420f 100644
+index 227b2bf3..87c0190f 100644
 --- a/server/internal/databases/routes.go
 +++ b/server/internal/databases/routes.go
-@@ -42,6 +42,11 @@ func Register(r *httpx.Router, auth *session.Authenticator, store *Store) {
+@@ -5,6 +5,7 @@ import (
+ 	"net/http"
+ 	"strings"
+ 
++	"github.com/coollabsio/orbit/server/internal/apitokens"
+ 	"github.com/coollabsio/orbit/server/internal/hooks"
+ 	"github.com/coollabsio/orbit/server/internal/httpx"
+ 	"github.com/coollabsio/orbit/server/internal/platform/id"
+@@ -19,12 +20,13 @@ const base = "/api/v1/workspaces/{workspace_id}/databases/{database_id}"
+ type routes struct {
+ 	auth    *session.Authenticator
+ 	store   *Store
++	tokens  *apitokens.Store
+ 	presses *pressLimiter
+ }
+ 
+ // Register adds the database routes (database_router).
+ func Register(r *httpx.Router, auth *session.Authenticator, store *Store) {
+-	h := &routes{auth: auth, store: store, presses: newPressLimiter()}
++	h := &routes{auth: auth, store: store, tokens: apitokens.NewStore(store.db), presses: newPressLimiter()}
+ 	r.Handle("GET "+base, h.getDatabase)
+ 	r.Handle("POST "+base+"/properties", h.createProperty)
+ 	r.Handle("PATCH "+base+"/properties/{property_id}", h.updateProperty)
+@@ -42,6 +44,12 @@ func Register(r *httpx.Router, auth *session.Authenticator, store *Store) {
  	r.Handle("POST /api/v1/workspaces/{workspace_id}/databases/import", h.importNewDatabase)
  	r.Handle("POST "+base+"/import", h.importIntoDatabase)
  	r.Handle("POST "+base+"/forms/{view_id}/submit", h.submitForm)
 +	r.HandleUndocumented("POST "+base+"/forms/{view_id}/poll", h.enablePoll)
 +	r.HandleUndocumented("POST "+base+"/forms/{view_id}/poll/close", h.closePoll)
 +	r.HandleUndocumented("GET "+base+"/forms/{view_id}/poll/results", h.pollResults)
++	r.HandleUndocumented("OPTIONS "+base+"/forms/{view_id}/poll/results", h.pollResultsOptions)
 +	r.HandleUndocumented("GET "+pollBase, h.publicPollForm)
 +	r.HandleUndocumented("POST "+pollBase+"/submit", h.publicPollSubmit)
  	r.Handle("POST "+base+"/formula/preview", h.previewFormula)
  	r.Handle("POST "+base+"/templates", h.createTemplate)
  	r.Handle("PATCH "+base+"/templates/{template_id}", h.updateTemplate)
-@@ -153,6 +158,9 @@ var problems = []struct {
+@@ -153,6 +161,9 @@ var problems = []struct {
  	{ErrFormClosed, http.StatusConflict, "database_form_closed", "Form closed", "This form does not take answers."},
  	{ErrFormRateLimit, http.StatusTooManyRequests, "database_form_rate_limited", "Too many form submissions",
  		"You can submit at most 30 forms an hour. Try again later."},
@@ -1603,23 +2441,29 @@ index 227b2bf3..3ee1420f 100644
  }
 diff --git a/server/internal/databases/routes_poll.go b/server/internal/databases/routes_poll.go
 new file mode 100644
-index 00000000..74ec3701
+index 00000000..f983a757
 --- /dev/null
 +++ b/server/internal/databases/routes_poll.go
-@@ -0,0 +1,153 @@
+@@ -0,0 +1,215 @@
 +package databases
 +
-+// Torbit poll routes (torbit#52), registered undocumented (no OpenAPI change). The presenter
-+// routes use the session like every database route; the public routes under .../polls/ never look
-+// at the session (a signed-in member following the link is recorded as the sentinel, exactly like
-+// a non-member) and authenticate only by the per-poll capability token in ?t= (or the
-+// X-Torbit-Poll-Token header).
++// Torbit poll routes (torbit#52; tally Bearer/CORS/link torbit#54), registered undocumented (no
++// OpenAPI change). The presenter enable/close routes use the session like every database route;
++// the tally additionally accepts a same-workspace `Authorization: Bearer orb_*` API token and
++// answers CORS, so an external presentation deck can fetch it (this route only). The public
++// routes under .../polls/ never look at the session (a signed-in member following the link is
++// recorded as the sentinel, exactly like a non-member) and authenticate only by the per-poll
++// capability token in ?t= (or the X-Torbit-Poll-Token header); that token never authorizes the
++// tally.
 +
 +import (
 +	"encoding/json"
++	"errors"
 +	"net/http"
 +	"sort"
++	"strings"
 +
++	"github.com/coollabsio/orbit/server/internal/apitokens"
 +	"github.com/coollabsio/orbit/server/internal/httpx"
 +	"github.com/coollabsio/orbit/server/internal/platform/id"
 +	"github.com/coollabsio/orbit/server/internal/platform/timestamp"
@@ -1682,9 +2526,65 @@ index 00000000..74ec3701
 +	return c.OK(map[string]any{"enabled": false})
 +}
 +
-+// pollResults: GET …/forms/{view_id}/poll/results (presenter, signed in) is the tally: counts only.
++// setPollResultsCORS answers CORS for the tally route only (torbit#54): any origin may read it
++// cross-origin with a Bearer token (no cookie credentials), so an external deck can fetch the
++// aggregates. It is set before authentication so error responses are readable cross-origin too.
++func setPollResultsCORS(c *httpx.Ctx) {
++	header := c.W.Header()
++	header.Set("Access-Control-Allow-Origin", "*")
++	header.Set("Access-Control-Allow-Methods", "GET, OPTIONS")
++	header.Set("Access-Control-Allow-Headers", "Authorization, Content-Type")
++	header.Add("Vary", "Origin")
++}
++
++// pollResultsOptions: OPTIONS …/forms/{view_id}/poll/results — the CORS preflight, which browsers
++// send without credentials, so it never authenticates.
++func (h *routes) pollResultsOptions(c *httpx.Ctx) error {
++	setPollResultsCORS(c)
++	return c.NoContent()
++}
++
++// tallyScope is the tally's authorization (torbit#54): the stock session scope, or a
++// same-workspace `Authorization: Bearer orb_*` API token holding docs:read (databases are doc
++// pages, and the tally carries the participant link, so a lesser scope must not read it). A
++// token of another workspace names no database here (404); PollResultsFor then checks the
++// actor's database read access as for a session. The poll capability token (?t=) is not a
++// credential here and never authorizes the tally.
++func (h *routes) tallyScope(c *httpx.Ctx) (workspaceID, databaseID, actorID id.ID, err error) {
++	token, fromCookie, ok := h.auth.Mode().Credential(c.R.Header)
++	if !ok || fromCookie || !strings.HasPrefix(token, "orb_") {
++		return h.scope(c)
++	}
++	principal, authErr := h.tokens.Authenticate(c.Context(), token, nil, timestamp.Now())
++	if errors.Is(authErr, apitokens.ErrNotFound) {
++		// Unknown/revoked token: the stock 401 of a session-less request.
++		return h.scope(c)
++	}
++	if authErr != nil {
++		return workspaceID, databaseID, actorID, problem(authErr)
++	}
++	notFound := problem(ErrNotFound)
++	if workspaceID, err = httpx.ParseID(c.Path("workspace_id"), notFound); err != nil {
++		return workspaceID, databaseID, actorID, err
++	}
++	if databaseID, err = httpx.ParseID(c.Path("database_id"), notFound); err != nil {
++		return workspaceID, databaseID, actorID, err
++	}
++	if principal.WorkspaceID != workspaceID {
++		return workspaceID, databaseID, actorID, notFound
++	}
++	if !principal.Allows(apitokens.DocsRead) {
++		return workspaceID, databaseID, actorID, httpx.NewError(http.StatusForbidden, "missing_scope",
++			"Missing scope", "This API token lacks the docs:read scope the poll tally requires.")
++	}
++	return workspaceID, databaseID, principal.ActorID, nil
++}
++
++// pollResults: GET …/forms/{view_id}/poll/results (presenter session or orb_* Bearer, torbit#54)
++// is the tally: aggregates only, plus the participant link while the poll is open.
 +func (h *routes) pollResults(c *httpx.Ctx) error {
-+	workspaceID, databaseID, actorID, err := h.scope(c)
++	setPollResultsCORS(c)
++	workspaceID, databaseID, actorID, err := h.tallyScope(c)
 +	if err != nil {
 +		return err
 +	}

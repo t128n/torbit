@@ -6,7 +6,7 @@ Flags take their value as `--flag value` or `--flag=value`. The bridge ignores f
 
 ## Desktop app
 
-Running `torbit-bridge` with no command, or with a first argument that isn't a command, opens the desktop app with a tray icon. Closing the window keeps it running; **Quit** in the tray menu stops it.
+Running `torbit-bridge` with no command, or with a first argument that isn't a command, starts the desktop app in the tray. It starts hidden, with no taskbar button (and no Dock icon on macOS). The window appears in the taskbar/Dock only while it is shown, from the tray menu or tray click or by launching `torbit-bridge` again; closing the window hides it back to the tray. **Quit** in the tray menu or the app menu stops it.
 
 - **Status**: Outlook and Orbit state, delivery counts, enrollment, **Install** and **Uninstall**, **Start at login**, software updates, and **Unenroll**. **Sync Now** appears when the PC is enrolled and signed in to Outlook; otherwise the button is **Recheck**.
 - **Diagnostics**: the [`doctor`](#doctor) checks.

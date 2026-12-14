@@ -10,6 +10,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -133,7 +134,13 @@ type mcpClient struct {
 	closeOnce   sync.Once
 	// mu serializes call/initialize/rpc because the JSON-RPC transport is a
 	// single request/response stream keyed by ID.
-	mu sync.Mutex
+	mu   sync.Mutex
+	done chan struct{}
+	dead atomic.Bool
+}
+
+func (c *mcpClient) alive() bool {
+	return !c.dead.Load()
 }
 
 func spawnMCP(cmd string, args []string, timeout time.Duration) (*mcpClient, *mcpError) {
@@ -159,16 +166,24 @@ func spawnMCP(cmd string, args []string, timeout time.Duration) (*mcpClient, *mc
 		lines:   make(chan mcpLine, 4),
 		nextID:  1,
 		timeout: timeout,
+		done:    make(chan struct{}),
 	}
 	go func() {
+		send := func(line mcpLine) {
+			select {
+			case c.lines <- line:
+			case <-c.done:
+			}
+		}
 		reader := bufio.NewReader(stdout)
 		for {
 			line, err := reader.ReadString('\n')
 			if line != "" {
-				c.lines <- mcpLine{text: line}
+				send(mcpLine{text: line})
 			}
 			if err != nil {
-				c.lines <- mcpLine{err: err}
+				c.dead.Store(true)
+				send(mcpLine{err: err})
 				return
 			}
 		}
@@ -177,6 +192,10 @@ func spawnMCP(cmd string, args []string, timeout time.Duration) (*mcpClient, *mc
 }
 
 func (c *mcpClient) initialize() *mcpError {
+	return c.initializeWithTimeout(c.timeout)
+}
+
+func (c *mcpClient) initializeWithTimeout(timeout time.Duration) *mcpError {
 	if c.initialized {
 		return nil
 	}
@@ -185,14 +204,16 @@ func (c *mcpClient) initialize() *mcpError {
 		"capabilities":    map[string]any{},
 		"clientInfo":      map[string]any{"name": "torbit-bridge", "version": Version},
 	}
-	if _, err := c.rpc("initialize", params); err != nil {
+	if _, err := c.rpcWithTimeout("initialize", params, timeout); err != nil {
 		return err
 	}
 	notif, _ := json.Marshal(map[string]any{"jsonrpc": "2.0", "method": "notifications/initialized"})
 	if _, err := c.stdin.WriteString(string(notif) + "\n"); err != nil {
+		c.dead.Store(true)
 		return &mcpError{message: "write initialized notification: " + err.Error(), retryable: true}
 	}
 	if err := c.stdin.Flush(); err != nil {
+		c.dead.Store(true)
 		return &mcpError{message: "flush initialized notification: " + err.Error(), retryable: true}
 	}
 	c.initialized = true
@@ -200,22 +221,35 @@ func (c *mcpClient) initialize() *mcpError {
 }
 
 func (c *mcpClient) rpc(method string, params any) (any, *mcpError) {
+	return c.rpcWithTimeout(method, params, c.timeout)
+}
+
+func (c *mcpClient) rpcWithTimeout(method string, params any, timeout time.Duration) (any, *mcpError) {
+	if !c.alive() {
+		return nil, &mcpError{
+			message:   "msoutlook-mcp exited without answering (ensure msoutlook-mcp >= 0.3.0 is installed)",
+			retryable: true,
+		}
+	}
 	id := c.nextID
 	c.nextID++
 	req, _ := json.Marshal(map[string]any{"jsonrpc": "2.0", "id": id, "method": method, "params": params})
 	if _, err := c.stdin.WriteString(string(req) + "\n"); err != nil {
+		c.dead.Store(true)
 		return nil, &mcpError{message: fmt.Sprintf("write %s: %v", method, err), retryable: true}
 	}
 	if err := c.stdin.Flush(); err != nil {
+		c.dead.Store(true)
 		return nil, &mcpError{message: fmt.Sprintf("flush %s: %v", method, err), retryable: true}
 	}
 
-	timer := time.NewTimer(c.timeout)
+	timer := time.NewTimer(timeout)
 	defer timer.Stop()
 	for {
 		select {
 		case line := <-c.lines:
 			if line.err != nil {
+				c.dead.Store(true)
 				return nil, &mcpError{
 					message:   "msoutlook-mcp exited without answering (ensure msoutlook-mcp >= 0.3.0 is installed)",
 					retryable: true,
@@ -226,19 +260,30 @@ func (c *mcpClient) rpc(method string, params any) (any, *mcpError) {
 				continue
 			}
 			return parsed.value, parsed.err
+		case <-c.done:
+			c.dead.Store(true)
+			return nil, &mcpError{message: "msoutlook-mcp closed", retryable: true}
 		case <-timer.C:
+			c.dead.Store(true)
 			return nil, &mcpError{message: fmt.Sprintf("msoutlook-mcp timed out on %s", method), retryable: true}
 		}
 	}
 }
 
 func (c *mcpClient) call(name string, args any) (any, *mcpError) {
+	return c.callWithTimeout(name, args, c.timeout)
+}
+
+// callWithTimeout holds mu across initialize and the RPC so concurrent sweep
+// workers serialize complete request/response transactions. initialize and
+// rpcWithTimeout assume the caller holds mu.
+func (c *mcpClient) callWithTimeout(name string, args any, timeout time.Duration) (any, *mcpError) {
 	c.mu.Lock()
 	defer c.mu.Unlock()
-	if err := c.initialize(); err != nil {
+	if err := c.initializeWithTimeout(timeout); err != nil {
 		return nil, err
 	}
-	res, err := c.rpc("tools/call", map[string]any{"name": name, "arguments": args})
+	res, err := c.rpcWithTimeout("tools/call", map[string]any{"name": name, "arguments": args}, timeout)
 	if err != nil {
 		return nil, err
 	}
@@ -256,6 +301,8 @@ func (c *mcpClient) call(name string, args any) (any, *mcpError) {
 
 func (c *mcpClient) close() {
 	c.closeOnce.Do(func() {
+		c.dead.Store(true)
+		close(c.done)
 		if c.cmd.Process != nil {
 			_ = c.cmd.Process.Kill()
 		}
@@ -597,9 +644,15 @@ func readMCPHealth() mcpHealth {
 	if err != nil {
 		return mcpHealth{authStatus: authUnknown, err: err.message}
 	}
-	healthRes, healthErr := client.call("health_check", map[string]any{})
-	authRes, authErr := client.call("outlook_status", map[string]any{})
+	health := probeMCPHealth(client)
 	client.close()
+	return health
+}
+
+func probeMCPHealth(client *mcpClient) mcpHealth {
+	const timeout = 15 * time.Second
+	healthRes, healthErr := client.callWithTimeout("health_check", map[string]any{}, timeout)
+	authRes, authErr := client.callWithTimeout("outlook_status", map[string]any{}, timeout)
 
 	if healthErr != nil || authErr != nil {
 		e := healthErr
@@ -632,5 +685,98 @@ func readMCPHealth() mcpHealth {
 		sessionPresent: hasSession,
 		tokenValid:     tokenValid,
 		authStatus:     status,
+	}
+}
+
+// mcpSession owns one long-lived msoutlook-mcp process for the UI worker so
+// auto-sync ticks and health probes reuse it instead of spawning per call.
+// Callers use it from the worker goroutine only; shutdown/reset may run from
+// the UI thread and synchronize through mu.
+type mcpSession struct {
+	mu      sync.Mutex
+	timeout time.Duration
+	client  *mcpClient
+	closed  bool
+}
+
+func newMCPSession(timeout time.Duration) *mcpSession {
+	return &mcpSession{timeout: timeout}
+}
+
+func (s *mcpSession) acquire() (*mcpClient, *mcpError) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.closed {
+		return nil, &mcpError{message: "msoutlook-mcp session closed", retryable: false}
+	}
+	if s.client != nil {
+		if s.client.alive() {
+			return s.client, nil
+		}
+		old := s.client
+		s.client = nil
+		old.close()
+	}
+	cmd, args := resolveMCPCommand()
+	client, err := spawnMCP(cmd, args, s.timeout)
+	if err != nil {
+		return nil, err
+	}
+	s.client = client
+	return client, nil
+}
+
+func (s *mcpSession) health() mcpHealth {
+	client, err := s.acquire()
+	if err != nil {
+		return mcpHealth{authStatus: authUnknown, err: err.message}
+	}
+	health := probeMCPHealth(client)
+	if !client.alive() {
+		s.drop(client)
+	}
+	return health
+}
+
+func (s *mcpSession) adapter() (*mcpOutlookAdapter, *mcpError) {
+	client, err := s.acquire()
+	if err != nil {
+		return nil, err
+	}
+	return &mcpOutlookAdapter{client: client}, nil
+}
+
+func (s *mcpSession) drop(client *mcpClient) {
+	s.mu.Lock()
+	if s.client == client {
+		s.client = nil
+	}
+	s.mu.Unlock()
+	if client != nil {
+		client.close()
+	}
+}
+
+// reset closes the current process but keeps the session usable, so the next
+// health probe or sweep reconnects.
+func (s *mcpSession) reset() {
+	s.mu.Lock()
+	client := s.client
+	s.client = nil
+	s.mu.Unlock()
+	if client != nil {
+		client.close()
+	}
+}
+
+// shutdown closes the current process and refuses further connections.
+func (s *mcpSession) shutdown() {
+	s.mu.Lock()
+	s.closed = true
+	client := s.client
+	s.client = nil
+	s.mu.Unlock()
+	if client != nil {
+		client.close()
 	}
 }

@@ -115,6 +115,9 @@ type uiState struct {
 	ctx       *ui.Context
 	cmds      chan uiCommand
 	startOnce sync.Once
+	stopOnce  sync.Once
+	stopCh    chan struct{}
+	mcp       *mcpSession
 	autoFlag  atomic.Bool
 	test      bool
 
@@ -140,9 +143,16 @@ func newUIState() *uiState {
 		fieldToken:      ui.NewSignal(""),
 		fieldName:       ui.NewSignal(""),
 		cmds:            make(chan uiCommand, 8),
+		stopCh:          make(chan struct{}),
+		mcp:             newMCPSession(120 * time.Second),
 	}
 	st.autoFlag.Store(true)
 	return st
+}
+
+func (st *uiState) stop() {
+	st.stopOnce.Do(func() { close(st.stopCh) })
+	st.mcp.shutdown()
 }
 
 func equalChecks(a, b []doctorCheck) bool {
@@ -233,6 +243,7 @@ func (st *uiState) postNotice(text string, kind noticeKind) {
 }
 
 func (st *uiState) worker() {
+	defer st.mcp.shutdown()
 	h, err := newHTTPClient()
 	if err != nil {
 		st.postNotice("HTTP client error: "+err.Error(), noticeError)
@@ -243,6 +254,8 @@ func (st *uiState) worker() {
 	defer ticker.Stop()
 	for {
 		select {
+		case <-st.stopCh:
+			return
 		case cmd := <-st.cmds:
 			st.runCommand(h, cmd)
 			st.post(func() { st.busy.Set(false) })
@@ -297,6 +310,7 @@ func (st *uiState) runCommand(h *httpClient, cmd uiCommand) {
 			return
 		}
 		st.setSnapshot(h, noticeView{text: "Local enrollment removed", kind: noticeSuccess})
+		st.mcp.reset()
 	case cmdInstall:
 		dest, err := installSelf()
 		if err != nil {
@@ -319,7 +333,7 @@ func (st *uiState) runCommand(h *httpClient, cmd uiCommand) {
 
 func (st *uiState) snapshotWith(h *httpClient, msg noticeView) uiSnapshot {
 	snap := localFastSnapshot()
-	health := readMCPHealth()
+	health := st.mcp.health()
 	snap.mcpAvailable = health.available
 	snap.mcpVersion = health.version
 	snap.outlookAuth = health.authStatus
@@ -340,7 +354,7 @@ func (st *uiState) snapshotWith(h *httpClient, msg noticeView) uiSnapshot {
 			snap.outlookDetail = "Unavailable"
 		}
 	}
-	checks := diagnose(h)
+	checks := diagnoseWithHealth(h, health)
 	rows := st.logRows()
 	st.post(func() {
 		st.snap.Set(snap)
@@ -378,14 +392,16 @@ func (st *uiState) syncNow(h *httpClient) (string, bool) {
 		st.postNotice(err.Error(), noticeError)
 		return "", false
 	}
-	adapter, mcpErr := connectMCP(120 * time.Second)
+	adapter, mcpErr := st.mcp.adapter()
 	if mcpErr != nil {
 		st.postNotice(mcpErr.message, noticeError)
 		return "", false
 	}
 	eng := newEngine(h, cfg, signer, adapter)
 	res, sweepErr := eng.runOnce()
-	eng.close()
+	if sweepErr != nil || !adapter.client.alive() {
+		st.mcp.drop(adapter.client)
+	}
 	if sweepErr != nil {
 		st.postNotice(sweepErr.Error(), noticeError)
 		return "", false
@@ -577,6 +593,7 @@ func runUI() {
 	quitting := atomic.Bool{}
 
 	mygo.App.OnBeforeQuit(func(*mygo.QuitEvent) { quitting.Store(true) })
+	mygo.App.OnQuit(func() { st.stop() })
 	mygo.App.OnQuitCanceled(func() { quitting.Store(false) })
 	mygo.App.OnSecondInstance(func([]string, string) { st.showWindow() })
 	mygo.App.OnWindowAllClosed(func() {})
@@ -615,6 +632,7 @@ func runUI() {
 			mygo.Separator(),
 			{ID: "quit", Label: "Quit", Click: func(*mygo.MenuItem, *mygo.Window) {
 				quitting.Store(true)
+				st.stop()
 				mygo.App.Quit()
 			}},
 		})
@@ -636,6 +654,7 @@ func runUI() {
 	if err := mygo.App.Run(); err != nil {
 		fmt.Println("torbit-bridge:", err)
 	}
+	st.stop()
 }
 
 // trayIconPNG draws the same 16x16 envelope the Rune tray icon had: a border,

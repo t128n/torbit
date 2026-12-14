@@ -38,12 +38,15 @@ func worst(check []doctorCheck) checkLevel {
 }
 
 func diagnose(h *httpClient) []doctorCheck {
+	return diagnoseWithHealth(h, readMCPHealth())
+}
+
+func diagnoseWithHealth(h *httpClient, mcp mcpHealth) []doctorCheck {
 	var out []doctorCheck
 	add := func(name string, level checkLevel, detail, hint string) {
 		out = append(out, doctorCheck{name: name, level: level, detail: detail, hint: hint})
 	}
 
-	mcp := readMCPHealth()
 	if !mcp.available {
 		detail := mcp.err
 		if detail == "" {

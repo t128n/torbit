@@ -133,6 +133,21 @@ func containsSuffix(s, suffix string) bool {
 	return len(s) >= len(suffix) && s[len(s)-len(suffix):] == suffix
 }
 
+func TestSweepLogBuffersLinesUntilFlush(t *testing.T) {
+	tempDir(t)
+	log := &sweepLog{}
+	log.printf("first %d", 1)
+	log.printf("second")
+	if lines := readRecentLogs(10); len(lines) != 0 {
+		t.Fatalf("log must stay buffered before flush: %v", lines)
+	}
+	log.flush()
+	lines := readRecentLogs(10)
+	if len(lines) != 2 || !containsSuffix(lines[0], "first 1") || !containsSuffix(lines[1], "second") {
+		t.Fatalf("logs: %v", lines)
+	}
+}
+
 func TestComputeSinceUsesEnrolledAtAndOverlap(t *testing.T) {
 	now := time.Date(2026, 12, 4, 12, 0, 0, 0, time.UTC)
 	got := computeSince(stringPtr("2026-12-04T11:30:00Z"), "2026-12-01T00:00:00Z", now)

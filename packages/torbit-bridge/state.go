@@ -264,19 +264,39 @@ func updateState(mutate func(*State)) error {
 	return updateStateIn(dir, mutate)
 }
 
-func logf(format string, args ...any) {
+func writeState(st *State) error {
+	dir, err := dataDir()
+	if err != nil {
+		return err
+	}
+	return writeStateTo(dir, st)
+}
+
+func formatLogLine(at time.Time, format string, args ...any) string {
+	return fmtTime(at) + "  " + fmt.Sprintf(format, args...) + "\n"
+}
+
+// appendLogText appends preformatted log lines in one open/write/close so a
+// batched sweep does not reopen bridge.log for every message.
+func appendLogText(text string) {
+	if text == "" {
+		return
+	}
 	dir, err := dataDir()
 	if err != nil {
 		return
 	}
 	path := filepath.Join(dir, "bridge.log")
-	line := fmtTime(time.Now()) + "  " + fmt.Sprintf(format, args...) + "\n"
 	f, err := os.OpenFile(path, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o644)
 	if err != nil {
 		return
 	}
-	_, _ = f.WriteString(line)
+	_, _ = f.WriteString(text)
 	_ = f.Close()
+}
+
+func logf(format string, args ...any) {
+	appendLogText(formatLogLine(time.Now(), format, args...))
 }
 
 func readRecentLogs(limit int) []string {

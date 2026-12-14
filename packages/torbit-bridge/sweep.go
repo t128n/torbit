@@ -2,14 +2,18 @@ package main
 
 import (
 	"fmt"
+	"sort"
+	"strings"
+	"sync"
 	"time"
 )
 
 var retryDelaysSecs = []int{5, 15, 45}
 
 const (
-	cursorOverlapMins = 10
-	maxAttempts       = 4
+	cursorOverlapMins       = 10
+	maxAttempts             = 4
+	defaultSweepConcurrency = 4
 )
 
 type sweepResult struct {
@@ -20,14 +24,82 @@ type sweepResult struct {
 }
 
 type engine struct {
-	http    *httpClient
-	cfg     *Config
-	signer  *p256Signer
-	adapter *mcpOutlookAdapter
+	http        *httpClient
+	cfg         *Config
+	signer      *p256Signer
+	adapter     outlookAdapter
+	concurrency int
+	retryDelays []int
 }
 
-func newEngine(h *httpClient, cfg *Config, signer *p256Signer, adapter *mcpOutlookAdapter) *engine {
-	return &engine{http: h, cfg: cfg, signer: signer, adapter: adapter}
+func newEngine(h *httpClient, cfg *Config, signer *p256Signer, adapter outlookAdapter) *engine {
+	return &engine{
+		http:        h,
+		cfg:         cfg,
+		signer:      signer,
+		adapter:     adapter,
+		concurrency: defaultSweepConcurrency,
+	}
+}
+
+type sweepLog struct {
+	mu  sync.Mutex
+	buf strings.Builder
+}
+
+func (l *sweepLog) printf(format string, args ...any) {
+	line := formatLogLine(time.Now(), format, args...)
+	l.mu.Lock()
+	l.buf.WriteString(line)
+	l.mu.Unlock()
+}
+
+func (l *sweepLog) flush() {
+	l.mu.Lock()
+	text := l.buf.String()
+	l.mu.Unlock()
+	appendLogText(text)
+}
+
+type sweepJob struct {
+	index int
+	item  itemRef
+}
+
+type sweepEventKind int
+
+const (
+	sweepRetrying sweepEventKind = iota
+	sweepDone
+)
+
+type sweepEvent struct {
+	kind   sweepEventKind
+	index  int
+	result sendResult
+	err    error
+}
+
+type deliverOutcome struct {
+	delivered  int
+	skipped    int
+	unresolved []itemRef
+	changed    bool
+	fatalErr   error
+}
+
+func (e *engine) retryDelay(attempt int) time.Duration {
+	if len(e.retryDelays) > 0 {
+		idx := attempt - 1
+		if idx < 0 {
+			idx = 0
+		}
+		if idx >= len(e.retryDelays) {
+			idx = len(e.retryDelays) - 1
+		}
+		return time.Duration(e.retryDelays[idx]) * time.Second
+	}
+	return time.Duration(retryDelaySecs(attempt)) * time.Second
 }
 
 func (e *engine) sweep(since time.Time, trackPending bool) (sweepResult, error) {
@@ -49,78 +121,212 @@ func (e *engine) sweep(since time.Time, trackPending bool) (sweepResult, error) 
 	}
 
 	res := sweepResult{seen: len(items)}
-	var unresolved []itemRef
-	halted := false
-
+	newItems := make([]itemRef, 0, len(items))
 	for _, it := range items {
-		if _, ok := known[it.entryID]; ok {
-			continue
+		if _, ok := known[it.entryID]; !ok {
+			newItems = append(newItems, it)
 		}
-		if halted {
-			unresolved = append(unresolved, it)
-			continue
-		}
-
-		var last *sendResult
-		for attempt := 1; attempt <= maxAttempts; attempt++ {
-			r, err := sendItem(e.http, e.cfg, e.signer, it, e.adapter)
-			if err != nil {
-				return sweepResult{}, err
-			}
-			last = &r
-			if r.outcome != outcomeRetry || attempt >= maxAttempts {
-				break
-			}
-			time.Sleep(time.Duration(retryDelaySecs(attempt)) * time.Second)
-		}
-		r := *last
-		if r.outcome == outcomeRetry {
-			halted = true
-			unresolved = append(unresolved, it)
-			continue
-		}
-
-		var rec ItemRecord
-		if r.outcome == outcomeDelivered {
-			res.delivered++
-			rec = ItemRecord{Outcome: OutcomeDelivered, Status: r.status, At: fmtTime(time.Now())}
-		} else {
-			res.skipped++
-			rec = ItemRecord{
-				Outcome:  OutcomeSkipped,
-				Status:   r.status,
-				At:       fmtTime(time.Now()),
-				Received: stringPtr(fmtTime(it.receivedTime)),
-			}
-		}
-		if err := updateState(func(s *State) { s.Items[it.entryID] = rec }); err != nil {
-			return sweepResult{}, err
-		}
-		known[it.entryID] = rec
 	}
 
-	res.pending = len(unresolved)
+	log := &sweepLog{}
+	defer log.flush()
+
+	var out deliverOutcome
+	if len(newItems) > 0 {
+		out = e.deliverItems(&st, newItems, log)
+	}
+	res.delivered = out.delivered
+	res.skipped = out.skipped
+	res.pending = len(out.unresolved)
+
+	if out.fatalErr != nil {
+		if out.changed {
+			if werr := writeState(&st); werr != nil {
+				return sweepResult{}, werr
+			}
+		}
+		return sweepResult{}, out.fatalErr
+	}
+
 	if trackPending {
-		cursor, hasCursor := nextCursorFor(unresolved, items)
+		cursor, hasCursor := nextCursorFor(out.unresolved, items)
 		now := fmtTime(time.Now())
-		ids := make([]string, 0, len(unresolved))
-		for _, u := range unresolved {
+		ids := make([]string, 0, len(out.unresolved))
+		for _, u := range out.unresolved {
 			ids = append(ids, u.entryID)
 		}
-		if err := updateState(func(s *State) {
-			s.Pending = ids
-			s.LastRun = stringPtr(now)
-			s.LastSweep = stringPtr(now)
-			if hasCursor {
-				s.Cursor = stringPtr(fmtTime(cursor))
-			}
-		}); err != nil {
+		st.Pending = ids
+		st.LastRun = stringPtr(now)
+		st.LastSweep = stringPtr(now)
+		if hasCursor {
+			st.Cursor = stringPtr(fmtTime(cursor))
+		}
+	}
+
+	if trackPending || out.changed {
+		if err := writeState(&st); err != nil {
 			return sweepResult{}, err
 		}
 	}
 
-	logf("sweep: seen %d, delivered %d, skipped %d, pending %d", res.seen, res.delivered, res.skipped, res.pending)
+	log.printf("sweep: seen %d, delivered %d, skipped %d, pending %d",
+		res.seen, res.delivered, res.skipped, res.pending)
 	return res, nil
+}
+
+// deliverItems sends independent messages through a bounded worker pool. Once
+// any item enters a retry backoff, no new items are dispatched until it
+// resolves; if it exhausts retries, stop is closed so other retry waits abort
+// and every undispatched item remains unresolved. Results mutate st only from
+// the coordinator loop, then sweep writes state.json once.
+func (e *engine) deliverItems(st *State, pending []itemRef, log *sweepLog) deliverOutcome {
+	workers := e.concurrency
+	if workers < 1 {
+		workers = defaultSweepConcurrency
+	}
+	if workers > len(pending) {
+		workers = len(pending)
+	}
+
+	jobs := make(chan sweepJob)
+	events := make(chan sweepEvent, workers*4)
+	stop := make(chan struct{})
+	var stopOnce sync.Once
+	closeStop := func() {
+		stopOnce.Do(func() { close(stop) })
+	}
+
+	var wg sync.WaitGroup
+	for i := 0; i < workers; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for job := range jobs {
+				e.runSweepJob(job, events, stop, log)
+			}
+		}()
+	}
+
+	var out deliverOutcome
+	outstanding := 0
+	next := 0
+	halted := false
+	fatal := false
+	retrying := map[int]bool{}
+	var unresolvedIdx []int
+
+	for {
+		canDispatch := !halted && !fatal && len(retrying) == 0 && outstanding < workers && next < len(pending)
+		var jobCh chan sweepJob
+		var job sweepJob
+		if canDispatch {
+			jobCh = jobs
+			job = sweepJob{index: next, item: pending[next]}
+		}
+		if !canDispatch && outstanding == 0 {
+			if !fatal && halted {
+				for ; next < len(pending); next++ {
+					unresolvedIdx = append(unresolvedIdx, next)
+				}
+			}
+			break
+		}
+
+		select {
+		case jobCh <- job:
+			next++
+			outstanding++
+		case ev := <-events:
+			switch ev.kind {
+			case sweepRetrying:
+				retrying[ev.index] = true
+			case sweepDone:
+				outstanding--
+				delete(retrying, ev.index)
+				it := pending[ev.index]
+				if ev.err != nil {
+					if !fatal {
+						fatal = true
+						out.fatalErr = ev.err
+						closeStop()
+					}
+					continue
+				}
+				if ev.result.outcome == outcomeRetry {
+					if !fatal {
+						halted = true
+						unresolvedIdx = append(unresolvedIdx, ev.index)
+						closeStop()
+					}
+					continue
+				}
+				// A permanent failure or a delivery that finished concurrently
+				// with a halt is still recorded so it is not sent again.
+				recordSweepItem(st, it, ev.result, &out)
+			}
+		}
+	}
+
+	close(jobs)
+	wg.Wait()
+
+	if !fatal && len(unresolvedIdx) > 0 {
+		sort.Ints(unresolvedIdx)
+		out.unresolved = make([]itemRef, 0, len(unresolvedIdx))
+		for _, idx := range unresolvedIdx {
+			out.unresolved = append(out.unresolved, pending[idx])
+		}
+	}
+	return out
+}
+
+func (e *engine) runSweepJob(job sweepJob, events chan<- sweepEvent, stop <-chan struct{}, log *sweepLog) {
+	it := job.item
+	for attempt := 1; attempt <= maxAttempts; attempt++ {
+		r, err := sendItemWithLog(e.http, e.cfg, e.signer, it, e.adapter, log.printf)
+		if err != nil {
+			events <- sweepEvent{kind: sweepDone, index: job.index, err: err}
+			return
+		}
+		if r.outcome != outcomeRetry || attempt >= maxAttempts {
+			events <- sweepEvent{kind: sweepDone, index: job.index, result: r}
+			return
+		}
+
+		select {
+		case events <- sweepEvent{kind: sweepRetrying, index: job.index}:
+		case <-stop:
+			events <- sweepEvent{kind: sweepDone, index: job.index, result: r}
+			return
+		}
+
+		timer := time.NewTimer(e.retryDelay(attempt))
+		select {
+		case <-timer.C:
+		case <-stop:
+			timer.Stop()
+			events <- sweepEvent{kind: sweepDone, index: job.index, result: r}
+			return
+		}
+	}
+}
+
+func recordSweepItem(st *State, it itemRef, r sendResult, out *deliverOutcome) {
+	var rec ItemRecord
+	if r.outcome == outcomeDelivered {
+		out.delivered++
+		rec = ItemRecord{Outcome: OutcomeDelivered, Status: r.status, At: fmtTime(time.Now())}
+	} else {
+		out.skipped++
+		rec = ItemRecord{
+			Outcome:  OutcomeSkipped,
+			Status:   r.status,
+			At:       fmtTime(time.Now()),
+			Received: stringPtr(fmtTime(it.receivedTime)),
+		}
+	}
+	st.Items[it.entryID] = rec
+	out.changed = true
 }
 
 func (e *engine) runOnce() (sweepResult, error) {

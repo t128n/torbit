@@ -177,27 +177,35 @@ func sendMessage(h *httpClient, cfg *Config, signer *p256Signer, mime []byte) se
 	return result(outcomePermanent, rep.status, fmt.Sprintf("Orbit answered %d.", rep.status))
 }
 
-func sendItem(h *httpClient, cfg *Config, signer *p256Signer, ref itemRef, adapter *mcpOutlookAdapter) (sendResult, error) {
+type itemReader interface {
+	read(entryID string) (*item, *readError)
+}
+
+func sendItem(h *httpClient, cfg *Config, signer *p256Signer, ref itemRef, adapter itemReader) (sendResult, error) {
+	return sendItemWithLog(h, cfg, signer, ref, adapter, logf)
+}
+
+func sendItemWithLog(h *httpClient, cfg *Config, signer *p256Signer, ref itemRef, adapter itemReader, log func(string, ...any)) (sendResult, error) {
 	if ref.size > MaxBodyBytes {
-		logf("item %s -> Permanent (413, too large)", ref.entryID)
+		log("item %s -> Permanent (413, too large)", ref.entryID)
 		return result(outcomePermanent, 413, "Message is larger than 2 MiB."), nil
 	}
 	item, readErr := adapter.read(ref.entryID)
 	if readErr != nil {
 		switch readErr.kind {
 		case readUnusable:
-			logf("item %s -> Permanent (%d, %s)", ref.entryID, readErr.status, readErr.message)
+			log("item %s -> Permanent (%d, %s)", ref.entryID, readErr.status, readErr.message)
 			return result(outcomePermanent, readErr.status, readErr.message), nil
 		case readFatal:
-			logf("item %s -> sweep failed (%s)", ref.entryID, readErr.message)
+			log("item %s -> sweep failed (%s)", ref.entryID, readErr.message)
 			return sendResult{}, fmt.Errorf("%s", readErr.message)
 		default:
-			logf("item %s -> Retry (%s)", ref.entryID, readErr.message)
+			log("item %s -> Retry (%s)", ref.entryID, readErr.message)
 			return result(outcomeRetry, 0, "Could not read item: "+readErr.message), nil
 		}
 	}
 	mime := toMIME(*item)
 	r := sendMessage(h, cfg, signer, mime)
-	logf("item %s -> %s (%d)", ref.entryID, r.outcome, r.status)
+	log("item %s -> %s (%d)", ref.entryID, r.outcome, r.status)
 	return r, nil
 }

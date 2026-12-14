@@ -1,8 +1,12 @@
 package main
 
 import (
+	"bufio"
 	"encoding/base64"
 	"encoding/json"
+	"fmt"
+	"os"
+	"sync"
 	"testing"
 	"time"
 )
@@ -149,5 +153,80 @@ func TestRFC3339OffsetMatchesChrono(t *testing.T) {
 	got := rfc3339Offset(time.Date(2026, 12, 4, 10, 0, 0, 0, time.UTC))
 	if got != "2026-12-04T10:00:00+00:00" {
 		t.Fatalf("offset: %s", got)
+	}
+}
+
+func TestHelperMCPProcess(t *testing.T) {
+	if os.Getenv("TORBIT_TEST_MCP_HELPER") != "1" {
+		return
+	}
+	reader := bufio.NewReader(os.Stdin)
+	writer := bufio.NewWriter(os.Stdout)
+	for {
+		line, err := reader.ReadString('\n')
+		if err != nil {
+			return
+		}
+		var req map[string]any
+		if json.Unmarshal([]byte(line), &req) != nil {
+			continue
+		}
+		method, _ := req["method"].(string)
+		if method == "notifications/initialized" {
+			continue
+		}
+		var result any = map[string]any{}
+		if method == "tools/call" {
+			params, _ := req["params"].(map[string]any)
+			name, _ := params["name"].(string)
+			args, _ := params["arguments"].(map[string]any)
+			time.Sleep(2 * time.Millisecond)
+			result = map[string]any{
+				"structuredContent": map[string]any{"tool": name, "args": args},
+			}
+		}
+		resp, _ := json.Marshal(map[string]any{"jsonrpc": "2.0", "id": req["id"], "result": result})
+		if _, err := writer.WriteString(string(resp) + "\n"); err != nil {
+			return
+		}
+		if err := writer.Flush(); err != nil {
+			return
+		}
+	}
+}
+
+func TestConcurrentCallSerializesMCPRPC(t *testing.T) {
+	t.Setenv("TORBIT_TEST_MCP_HELPER", "1")
+	client, spawnErr := spawnMCP(os.Args[0], []string{"-test.run=^TestHelperMCPProcess$"}, 10*time.Second)
+	if spawnErr != nil {
+		t.Fatal(spawnErr.message)
+	}
+	defer client.close()
+
+	const n = 12
+	var wg sync.WaitGroup
+	errs := make(chan string, n)
+	for i := 0; i < n; i++ {
+		i := i
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			val, callErr := client.call("echo", map[string]any{"i": i})
+			if callErr != nil {
+				errs <- callErr.message
+				return
+			}
+			obj, _ := val.(map[string]any)
+			args, _ := obj["args"].(map[string]any)
+			got, _ := args["i"].(float64)
+			if obj["tool"] != "echo" || int(got) != i {
+				errs <- fmt.Sprintf("mismatched response for %d: %+v", i, val)
+			}
+		}()
+	}
+	wg.Wait()
+	close(errs)
+	for msg := range errs {
+		t.Error(msg)
 	}
 }

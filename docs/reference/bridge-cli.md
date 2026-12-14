@@ -126,7 +126,7 @@ Runs [Outlook bridge](../learn/index.md#outlook-bridge) sweeps in the foreground
 - `--interval <seconds>`: Whole seconds between sweeps (default `60`, minimum `5`). Other formats, such as `1m30s`, fall back to `60`.
 - `--once`: Sweep once and exit.
 
-The first sweep starts at the enrollment time. Later ones start 10 minutes before the newest message of the last sweep, or before the oldest one still pending. A delivery that fails temporarily is tried 4 times, with waits of 5, 15, and 45 seconds, and then stops that sweep, so later messages wait. A permanent failure marks the message skipped. A sweep that fails outright is logged and the loop continues.
+The first sweep starts at the enrollment time. Later ones start 10 minutes before the newest message of the last sweep, or before the oldest one still pending. A sweep works on up to 4 new messages at a time. Once a delivery fails temporarily, no new messages start; that message is tried 4 times, with waits of 5, 15, and 45 seconds, and messages already in flight may finish or stay pending. If it still fails, that sweep stops, and it plus every message not yet delivered stay pending for the next sweep. A permanent failure marks the message skipped. A sweep that fails outright is logged and the loop continues.
 
 Returns `1` if the PC isn't enrolled, the key can't be read, `msoutlook-mcp` can't start, or a `--once` sweep fails.
 

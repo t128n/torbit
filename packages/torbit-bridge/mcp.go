@@ -131,6 +131,9 @@ type mcpClient struct {
 	initialized bool
 	timeout     time.Duration
 	closeOnce   sync.Once
+	// mu serializes call/initialize/rpc because the JSON-RPC transport is a
+	// single request/response stream keyed by ID.
+	mu sync.Mutex
 }
 
 func spawnMCP(cmd string, args []string, timeout time.Duration) (*mcpClient, *mcpError) {
@@ -230,6 +233,8 @@ func (c *mcpClient) rpc(method string, params any) (any, *mcpError) {
 }
 
 func (c *mcpClient) call(name string, args any) (any, *mcpError) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
 	if err := c.initialize(); err != nil {
 		return nil, err
 	}
@@ -374,6 +379,14 @@ type rawDetail struct {
 	HTML             string          `json:"html"`
 	TransportHeaders string          `json:"transport_headers"`
 	Attachments      []rawAttachment `json:"attachments"`
+}
+
+// outlookAdapter is the mail side the sweep engine needs. mcpOutlookAdapter
+// is the production implementation; tests use fakes.
+type outlookAdapter interface {
+	list(since time.Time) ([]itemRef, *mcpError)
+	read(entryID string) (*item, *readError)
+	close()
 }
 
 type mcpOutlookAdapter struct {

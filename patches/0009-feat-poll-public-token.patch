@@ -1,4 +1,4 @@
-From 776897d40068405edcec3bedc29e9247fc51d4a8 Mon Sep 17 00:00:00 2001
+From 13a1e108b1a12f8deed5b8a05c298bbcc34df95f Mon Sep 17 00:00:00 2001
 From: t <t@local>
 Date: Sun, 13 Dec 2026 20:14:50 +0100
 Subject: [PATCH] feat(databases): public token poll mode for form views
@@ -15,17 +15,18 @@ torbit#54: the tally also returns state (open/closed) and, while open, a partici
  .../docs/database/PollPresenter.test.tsx      |  53 ++
  .../features/docs/database/PollPresenter.tsx  |  92 +++
  .../features/docs/database/pollApi.test.ts    |  92 +++
- .../web/src/features/docs/database/pollApi.ts | 177 +++++
+ .../web/src/features/docs/database/pollApi.ts | 177 ++++
  server/internal/app/app.go                    |   4 +
  server/internal/app/mount_databases.go        |   2 +
  server/internal/app/poll_test.go              | 224 ++++++
- server/internal/databases/databases.go        |   8 +-
+ server/internal/databases/databases.go        |  13 +-
  server/internal/databases/forms.go            |  26 +-
- server/internal/databases/poll.go             | 674 ++++++++++++++++++
- .../internal/databases/poll_behavior_test.go  | 640 +++++++++++++++++
+ server/internal/databases/poll.go             | 755 ++++++++++++++++++
+ .../internal/databases/poll_behavior_test.go  | 675 ++++++++++++++++
  server/internal/databases/routes.go           |  13 +-
- server/internal/databases/routes_poll.go      | 215 ++++++
- 16 files changed, 2347 insertions(+), 30 deletions(-)
+ server/internal/databases/routes_poll.go      | 215 +++++
+ server/internal/databases/rows.go             |  22 +-
+ 17 files changed, 2483 insertions(+), 37 deletions(-)
  create mode 100644 apps/web/src/features/docs/database/PollPage.tsx
  create mode 100644 apps/web/src/features/docs/database/PollPresenter.test.tsx
  create mode 100644 apps/web/src/features/docs/database/PollPresenter.tsx
@@ -993,10 +994,18 @@ index 00000000..aa961647
 +	}
 +}
 diff --git a/server/internal/databases/databases.go b/server/internal/databases/databases.go
-index 118dba74..45883bf8 100644
+index 118dba74..6417340a 100644
 --- a/server/internal/databases/databases.go
 +++ b/server/internal/databases/databases.go
-@@ -217,7 +217,13 @@ func ensureTrialCapacity(ctx context.Context, tx *sql.Tx, workspaceID id.ID, add
+@@ -13,6 +13,7 @@ import (
+ 	"database/sql"
+ 	"errors"
+ 	"fmt"
++	"sync"
+ 
+ 	"github.com/coollabsio/orbit/server/internal/access"
+ 	"github.com/coollabsio/orbit/server/internal/audit"
+@@ -217,7 +218,17 @@ func ensureTrialCapacity(ctx context.Context, tx *sql.Tx, workspaceID id.ID, add
  	return hooks.EnsureTrialCapacity(ctx, tx, workspaceID, hooks.TrialLimitPages, added)
  }
  
@@ -1007,6 +1016,10 @@ index 118dba74..45883bf8 100644
 +	// participant_url from (torbit#54); empty until the app mount sets it, so tests that never
 +	// set it simply get no participant_url.
 +	pollPublicOrigin string
++	// pollSchemaMu guards pollSchemaReady: the poll tables are ensured lazily once per store when
++	// they were not already ensured for its database at startup (tests build stores without app.Build).
++	pollSchemaMu    sync.Mutex
++	pollSchemaReady bool
 +}
  
  func NewStore(database *db.Database) *Store { return &Store{db: database} }
@@ -1065,10 +1078,10 @@ index d30bc7a9..f9fb1ce2 100644
  	for _, answer := range submission.Answers {
 diff --git a/server/internal/databases/poll.go b/server/internal/databases/poll.go
 new file mode 100644
-index 00000000..1e01ebca
+index 00000000..b033aaca
 --- /dev/null
 +++ b/server/internal/databases/poll.go
-@@ -0,0 +1,674 @@
+@@ -0,0 +1,755 @@
 +package databases
 +
 +// Torbit poll spike (torbit#52, tally link/words torbit#54): a form view can be opened to
@@ -1098,6 +1111,7 @@ index 00000000..1e01ebca
 +	"errors"
 +	"sort"
 +	"strings"
++	"sync"
 +	"unicode"
 +
 +	"github.com/coollabsio/orbit/server/internal/platform/db"
@@ -1181,8 +1195,13 @@ index 00000000..1e01ebca
 +	return err
 +}
 +
-+// EnsurePollSchema creates the torbit poll tables at startup. It is idempotent and also run inside
-+// each poll transaction, so stores built without app.Build (tests) work too.
++// ensuredPollSchemas records the databases whose poll tables EnsurePollSchema has ensured, so
++// stores built after app.Build do not run schema DDL on their first poll request.
++var ensuredPollSchemas sync.Map // *db.Database -> struct{}
++
++// EnsurePollSchema creates the torbit poll tables at startup. It is idempotent and safe to call
++// again (the legacy token_plain upgrade is conditional). Stores whose database is not recorded
++// here (tests that build a Store without app.Build) ensure it lazily once per Store.
 +func EnsurePollSchema(ctx context.Context, database *db.Database) error {
 +	tx, err := database.ImmediateTransaction(ctx)
 +	if err != nil {
@@ -1192,7 +1211,32 @@ index 00000000..1e01ebca
 +	if err := ensurePollSchemaTx(ctx, tx, database.Backend()); err != nil {
 +		return err
 +	}
-+	return tx.Commit()
++	if err := tx.Commit(); err != nil {
++		return err
++	}
++	ensuredPollSchemas.Store(database, struct{}{})
++	return nil
++}
++
++// ensurePollSchema ensures the poll tables before a poll operation, at most once per Store (and not
++// at all when startup already ran EnsurePollSchema for the database). A failed attempt is not
++// recorded, so the next request retries it. It runs outside the request's transaction, so read
++// paths never execute DDL.
++func (s *Store) ensurePollSchema(ctx context.Context) error {
++	s.pollSchemaMu.Lock()
++	defer s.pollSchemaMu.Unlock()
++	if s.pollSchemaReady {
++		return nil
++	}
++	if _, ok := ensuredPollSchemas.Load(s.db); ok {
++		s.pollSchemaReady = true
++		return nil
++	}
++	if err := EnsurePollSchema(ctx, s.db); err != nil {
++		return err
++	}
++	s.pollSchemaReady = true
++	return nil
 +}
 +
 +// sentinelEmail is the sentinel user's unique normalized email for one workspace.
@@ -1308,15 +1352,15 @@ index 00000000..1e01ebca
 +// tally can always rebuild the participant link), and returns the plaintext token.
 +func (s *Store) EnablePoll(ctx context.Context, workspaceID, databaseID, viewID, actorID id.ID,
 +	now timestamp.Millis) (string, error) {
++	if err := s.ensurePollSchema(ctx); err != nil {
++		return "", err
++	}
 +	tx, err := s.db.ImmediateTransaction(ctx)
 +	if err != nil {
 +		return "", err
 +	}
 +	defer tx.Rollback()
 +	if _, err := open(ctx, tx, workspaceID, databaseID, actorID); err != nil {
-+		return "", err
-+	}
-+	if err := ensurePollSchemaTx(ctx, tx, s.db.Backend()); err != nil {
 +		return "", err
 +	}
 +	if _, _, err := findFormViewTx(ctx, tx, databaseID, viewID); err != nil {
@@ -1345,15 +1389,15 @@ index 00000000..1e01ebca
 +
 +// ClosePoll closes a poll: the public link stops taking answers (409), the token row stays.
 +func (s *Store) ClosePoll(ctx context.Context, workspaceID, databaseID, viewID, actorID id.ID) error {
++	if err := s.ensurePollSchema(ctx); err != nil {
++		return err
++	}
 +	tx, err := s.db.ImmediateTransaction(ctx)
 +	if err != nil {
 +		return err
 +	}
 +	defer tx.Rollback()
 +	if _, err := open(ctx, tx, workspaceID, databaseID, actorID); err != nil {
-+		return err
-+	}
-+	if err := ensurePollSchemaTx(ctx, tx, s.db.Backend()); err != nil {
 +		return err
 +	}
 +	if _, _, err := findFormViewTx(ctx, tx, databaseID, viewID); err != nil {
@@ -1384,14 +1428,14 @@ index 00000000..1e01ebca
 +
 +// PollForm loads a poll's questions for a valid token, without any session.
 +func (s *Store) PollForm(ctx context.Context, workspaceID, databaseID, viewID id.ID, token string) (PollFormDetail, error) {
-+	tx, err := s.db.ImmediateTransaction(ctx)
++	if err := s.ensurePollSchema(ctx); err != nil {
++		return PollFormDetail{}, err
++	}
++	tx, err := s.db.Transaction(ctx)
 +	if err != nil {
 +		return PollFormDetail{}, err
 +	}
 +	defer tx.Rollback()
-+	if err := ensurePollSchemaTx(ctx, tx, s.db.Backend()); err != nil {
-+		return PollFormDetail{}, err
-+	}
 +	record, err := pollRecordTx(ctx, tx, workspaceID, databaseID, viewID)
 +	if err != nil {
 +		return PollFormDetail{}, err
@@ -1432,14 +1476,14 @@ index 00000000..1e01ebca
 +		return DatabaseRow{}, fieldError("voter_key")
 +	}
 +	voterHash := pollTokenHash(voterID.String())
++	if err := s.ensurePollSchema(ctx); err != nil {
++		return DatabaseRow{}, err
++	}
 +	tx, err := s.db.ImmediateTransaction(ctx)
 +	if err != nil {
 +		return DatabaseRow{}, err
 +	}
 +	defer tx.Rollback()
-+	if err := ensurePollSchemaTx(ctx, tx, s.db.Backend()); err != nil {
-+		return DatabaseRow{}, err
-+	}
 +	record, err := pollRecordTx(ctx, tx, workspaceID, databaseID, viewID)
 +	if err != nil {
 +		return DatabaseRow{}, err
@@ -1539,85 +1583,83 @@ index 00000000..1e01ebca
 +}
 +
 +// PollResultsFor aggregates the poll votes of one form view for a member who can read its database.
++// Common reads run in a plain transaction (no write lock); only a legacy enabled poll whose token
++// was stored hash-only (released 0009) rotates once in a short separate write transaction.
 +func (s *Store) PollResultsFor(ctx context.Context, workspaceID, databaseID, viewID, actorID id.ID) (PollResults, error) {
-+	tx, err := s.db.ImmediateTransaction(ctx)
++	if err := s.ensurePollSchema(ctx); err != nil {
++		return PollResults{}, err
++	}
++	out, legacy, err := s.pollResultsRead(ctx, workspaceID, databaseID, viewID, actorID)
 +	if err != nil {
 +		return PollResults{}, err
++	}
++	if !legacy {
++		return out, nil
++	}
++	if err := s.rotateLegacyPollToken(ctx, workspaceID, databaseID, viewID, actorID); err != nil {
++		return PollResults{}, err
++	}
++	out, _, err = s.pollResultsRead(ctx, workspaceID, databaseID, viewID, actorID)
++	if err != nil {
++		return PollResults{}, err
++	}
++	return out, nil
++}
++
++// pollResultsRead runs the tally read inside a plain read transaction. legacy is true when the poll
++// is enabled with no stored plaintext token (a legacy row from the released 0009): the caller
++// rotates it in a write transaction and reads again. It returns before querying votes in that case.
++func (s *Store) pollResultsRead(ctx context.Context, workspaceID, databaseID, viewID, actorID id.ID) (PollResults, bool, error) {
++	tx, err := s.db.Transaction(ctx)
++	if err != nil {
++		return PollResults{}, false, err
 +	}
 +	defer tx.Rollback()
 +	if _, err := open(ctx, tx, workspaceID, databaseID, actorID); err != nil {
-+		return PollResults{}, err
-+	}
-+	if err := ensurePollSchemaTx(ctx, tx, s.db.Backend()); err != nil {
-+		return PollResults{}, err
++		return PollResults{}, false, err
 +	}
 +	view, properties, err := findFormViewTx(ctx, tx, databaseID, viewID)
 +	if err != nil {
-+		return PollResults{}, err
++		return PollResults{}, false, err
 +	}
 +	out := PollResults{ViewID: viewID, State: "closed", Questions: []PollQuestionResult{}}
++	legacy := false
 +	if record, err := pollRecordTx(ctx, tx, workspaceID, databaseID, viewID); err == nil {
 +		out.Enabled = record.enabled
 +		if record.enabled {
 +			out.State = "open"
-+			token := record.tokenPlain
-+			if token == "" {
-+				// Legacy poll enabled by the released 0009: no plaintext was stored, so
-+				// rotate once here, persist hash + plaintext, and return the new link
-+				// (the old link stops working). Later retrievals reuse the stored token.
-+				rotated, err := newPollToken()
-+				if err != nil {
-+					return PollResults{}, err
-+				}
-+				if _, err := tx.ExecContext(ctx, "UPDATE torbit_poll_views SET token_hash = $1, "+
-+					"token_plain = $2 WHERE view_id = $3", pollTokenHash(rotated), rotated, viewID); err != nil {
-+					return PollResults{}, err
-+				}
-+				token = rotated
-+			}
-+			if s.pollPublicOrigin != "" {
++			if record.tokenPlain == "" {
++				// Legacy poll enabled by the released 0009: no plaintext was stored, so rotate
++				// once in a separate write transaction and persist hash + plaintext (the old
++				// link stops working). Later retrievals reuse the stored token.
++				legacy = true
++			} else if s.pollPublicOrigin != "" {
 +				out.ParticipantURL = s.pollPublicOrigin + "/poll/" + workspaceID.String() + "/" +
-+					databaseID.String() + "/" + viewID.String() + "?t=" + token
++					databaseID.String() + "/" + viewID.String() + "?t=" + record.tokenPlain
 +			}
 +		}
 +	} else if !errors.Is(err, ErrViewNotFound) {
-+		return PollResults{}, err
++		return PollResults{}, false, err
 +	}
-+	pollRows := map[id.ID]bool{}
-+	rows, err := tx.QueryContext(ctx, "SELECT row_id FROM torbit_poll_votes WHERE view_id = $1", viewID)
++	if legacy {
++		return out, true, nil
++	}
++	var totalVotes int64
++	if err := tx.QueryRowContext(ctx, "SELECT CAST(COUNT(DISTINCT row_id) AS BIGINT) FROM torbit_poll_votes "+
++		"WHERE view_id = $1", viewID).Scan(&totalVotes); err != nil {
++		return PollResults{}, false, err
++	}
++	out.TotalVotes = uint64(totalVotes)
++	if totalVotes == 0 {
++		return out, false, tx.Commit()
++	}
++	voted, err := pollVotedRowsInTx(ctx, tx, databaseID, viewID)
 +	if err != nil {
-+		return PollResults{}, err
-+	}
-+	for rows.Next() {
-+		var rowID id.ID
-+		if err := rows.Scan(&rowID); err != nil {
-+			rows.Close()
-+			return PollResults{}, err
-+		}
-+		pollRows[rowID] = true
-+	}
-+	if err := rows.Err(); err != nil {
-+		rows.Close()
-+		return PollResults{}, err
-+	}
-+	rows.Close()
-+	out.TotalVotes = uint64(len(pollRows))
-+	if len(pollRows) == 0 {
-+		return out, tx.Commit()
-+	}
-+	allRows, err := rowsInTx(ctx, tx, databaseID, nil)
-+	if err != nil {
-+		return PollResults{}, err
-+	}
-+	var voted []DatabaseRow
-+	for _, row := range allRows {
-+		if pollRows[row.ID] {
-+			voted = append(voted, row)
-+		}
++		return PollResults{}, false, err
 +	}
 +	form := view.Config.Form
 +	if form == nil {
-+		return out, tx.Commit()
++		return out, false, tx.Commit()
 +	}
 +	for _, question := range form.Questions {
 +		property := findProperty(properties, question.PropertyID)
@@ -1671,9 +1713,61 @@ index 00000000..1e01ebca
 +		out.Questions = append(out.Questions, result)
 +	}
 +	if err := tx.Commit(); err != nil {
-+		return PollResults{}, err
++		return PollResults{}, false, err
 +	}
-+	return out, nil
++	return out, false, nil
++}
++
++// rotateLegacyPollToken rotates and persists the plaintext token of an enabled legacy poll in its
++// own write transaction. It re-checks the record under the write lock, so concurrent first tallies
++// rotate once; a poll closed or removed meanwhile is left alone.
++func (s *Store) rotateLegacyPollToken(ctx context.Context, workspaceID, databaseID, viewID, actorID id.ID) error {
++	tx, err := s.db.ImmediateTransaction(ctx)
++	if err != nil {
++		return err
++	}
++	defer tx.Rollback()
++	if _, err := open(ctx, tx, workspaceID, databaseID, actorID); err != nil {
++		return err
++	}
++	record, err := pollRecordTx(ctx, tx, workspaceID, databaseID, viewID)
++	if errors.Is(err, ErrViewNotFound) {
++		return nil
++	}
++	if err != nil {
++		return err
++	}
++	if !record.enabled || record.tokenPlain != "" {
++		return nil
++	}
++	rotated, err := newPollToken()
++	if err != nil {
++		return err
++	}
++	if _, err := tx.ExecContext(ctx, "UPDATE torbit_poll_views SET token_hash = $1, token_plain = $2 "+
++		"WHERE view_id = $3 AND workspace_id = $4 AND database_id = $5 AND enabled = 1 AND token_plain = ''",
++		pollTokenHash(rotated), rotated, viewID, workspaceID, databaseID); err != nil {
++		return err
++	}
++	return tx.Commit()
++}
++
++// pollVotedRowsInTx is the live rows of databaseID whose ids are recorded as votes of viewID, in
++// manual order (position, id), with their stored values. It joins torbit_poll_votes so the tally
++// reads only voted rows instead of every live row of the database; DISTINCT keeps a duplicated
++// vote row id from duplicating the row.
++func pollVotedRowsInTx(ctx context.Context, tx *sql.Tx, databaseID, viewID id.ID) ([]DatabaseRow, error) {
++	rowQuery := "SELECT id, title, icon, position, version, created_at, creator_id, updated_at, updated_by, " +
++		"content_text <> '' AS has_content FROM pages JOIN (SELECT DISTINCT row_id FROM torbit_poll_votes " +
++		"WHERE view_id = $2) AS poll_votes ON poll_votes.row_id = pages.id " +
++		"WHERE pages.parent_id = $1 AND pages.deleted_at IS NULL AND " + notTemplate +
++		" ORDER BY pages.position, pages.id"
++	valuesQuery := "SELECT page_property_values.page_id AS page_id, page_property_values.property_id AS " +
++		"property_id, page_property_values.value_json AS value_json FROM page_property_values " +
++		"JOIN pages ON pages.id = page_property_values.page_id " +
++		"JOIN (SELECT DISTINCT row_id FROM torbit_poll_votes WHERE view_id = $2) AS poll_votes " +
++		"ON poll_votes.row_id = pages.id WHERE pages.parent_id = $1 AND pages.deleted_at IS NULL AND " + notTemplate
++	return scanRowsWithValuesInTx(ctx, tx, rowQuery, valuesQuery, []any{databaseID, viewID})
 +}
 +
 +// pollOptionIDs reads a select (one option id), status or multi-select value as option ids.
@@ -1745,10 +1839,10 @@ index 00000000..1e01ebca
 +}
 diff --git a/server/internal/databases/poll_behavior_test.go b/server/internal/databases/poll_behavior_test.go
 new file mode 100644
-index 00000000..97a2fe62
+index 00000000..056daa43
 --- /dev/null
 +++ b/server/internal/databases/poll_behavior_test.go
-@@ -0,0 +1,640 @@
+@@ -0,0 +1,675 @@
 +package databases
 +
 +import (
@@ -1759,6 +1853,7 @@ index 00000000..97a2fe62
 +	"net/http/httptest"
 +	"strings"
 +	"testing"
++	"time"
 +
 +	"github.com/coollabsio/orbit/server/internal/apitokens"
 +	"github.com/coollabsio/orbit/server/internal/httpx"
@@ -1905,6 +2000,40 @@ index 00000000..97a2fe62
 +		}
 +		if rows := len(tbGet(t, f.fixture, f.database).Rows); rows != 0 {
 +			t.Fatalf("rows %d, want 0", rows)
++		}
++	})
++}
++
++// PollForm and PollResultsFor use a plain read transaction: they complete while another connection
++// holds a write transaction, instead of queueing behind SQLite's BEGIN IMMEDIATE / the Postgres
++// global advisory write lock.
++func TestPollReadsRunWhileAWriterHoldsTheWriteLock(t *testing.T) {
++	testdb.EachBackend(t, func(t *testing.T, database *db.Database) {
++		f := tbNewForm(t, database)
++		token := pollEnable(t, f)
++		if _, err := pollSubmit(t, f, token, id.New().String(), f.jam()); err != nil {
++			t.Fatal(err)
++		}
++		writer, err := database.ImmediateTransaction(tbCtx)
++		if err != nil {
++			t.Fatal(err)
++		}
++		defer writer.Rollback()
++		ctx, cancel := context.WithTimeout(tbCtx, 3*time.Second)
++		defer cancel()
++		detail, err := f.store.PollForm(ctx, f.workspace, f.database, f.view, token)
++		if err != nil {
++			t.Fatalf("poll form behind a writer: %v", err)
++		}
++		if !detail.Enabled {
++			t.Fatal("poll form behind a writer says disabled")
++		}
++		results, err := f.store.PollResultsFor(ctx, f.workspace, f.database, f.view, f.owner)
++		if err != nil {
++			t.Fatalf("poll results behind a writer: %v", err)
++		}
++		if results.TotalVotes != 1 {
++			t.Fatalf("tally behind a writer: total votes %d, want 1", results.TotalVotes)
 +		}
 +	})
 +}
@@ -2660,6 +2789,47 @@ index 00000000..f983a757
 +	}
 +	return c.Created(row)
 +}
+diff --git a/server/internal/databases/rows.go b/server/internal/databases/rows.go
+index bb926d44..4ecb32d8 100644
+--- a/server/internal/databases/rows.go
++++ b/server/internal/databases/rows.go
+@@ -484,10 +484,21 @@ func childrenInTx(ctx context.Context, tx *sql.Tx, databaseID id.ID, children Ch
+ 		filter += " AND pages.id = $2"
+ 		args = append(args, *only)
+ 	}
++	rowQuery := "SELECT id, title, icon, position, version, created_at, creator_id, updated_at, updated_by, " +
++		"content_text <> '' AS has_content FROM pages WHERE parent_id = $1 AND deleted_at IS NULL " +
++		"AND " + filter + " ORDER BY position, id"
++	valuesQuery := "SELECT page_property_values.page_id AS page_id, page_property_values.property_id AS " +
++		"property_id, page_property_values.value_json AS value_json FROM page_property_values " +
++		"JOIN pages ON pages.id = page_property_values.page_id WHERE pages.parent_id = $1 " +
++		"AND pages.deleted_at IS NULL AND " + filter
++	return scanRowsWithValuesInTx(ctx, tx, rowQuery, valuesQuery, args)
++}
++
++// scanRowsWithValuesInTx runs a row query and its values query (same args) and attaches decoded
++// stored values to each row, preserving row order and fields.
++func scanRowsWithValuesInTx(ctx context.Context, tx *sql.Tx, rowQuery, valuesQuery string, args []any) ([]DatabaseRow, error) {
+ 	var rows []DatabaseRow
+-	err := each(ctx, tx, "SELECT id, title, icon, position, version, created_at, creator_id, updated_at, updated_by, "+
+-		"content_text <> '' AS has_content FROM pages WHERE parent_id = $1 AND deleted_at IS NULL "+
+-		"AND "+filter+" ORDER BY position, id", args, func(r *sql.Rows) error {
++	err := each(ctx, tx, rowQuery, args, func(r *sql.Rows) error {
+ 		var row DatabaseRow
+ 		var version int64
+ 		if err := r.Scan(&row.ID, &row.Title, &row.Icon, &row.Position, &version, &row.CreatedAt, &row.CreatedBy,
+@@ -506,10 +517,7 @@ func childrenInTx(ctx context.Context, tx *sql.Tx, databaseID id.ID, children Ch
+ 		return nil, err
+ 	}
+ 	values := map[string]map[string]any{}
+-	err = each(ctx, tx, "SELECT page_property_values.page_id AS page_id, page_property_values.property_id AS "+
+-		"property_id, page_property_values.value_json AS value_json FROM page_property_values "+
+-		"JOIN pages ON pages.id = page_property_values.page_id WHERE pages.parent_id = $1 "+
+-		"AND pages.deleted_at IS NULL AND "+filter, args, func(r *sql.Rows) error {
++	err = each(ctx, tx, valuesQuery, args, func(r *sql.Rows) error {
+ 		var pageID, propertyID, text string
+ 		if err := r.Scan(&pageID, &propertyID, &text); err != nil {
+ 			return err
 -- 
 2.54.0 (Apple Git-157)
 

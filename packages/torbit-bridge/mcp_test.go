@@ -160,6 +160,12 @@ func TestHelperMCPProcess(t *testing.T) {
 	if os.Getenv("TORBIT_TEST_MCP_HELPER") != "1" {
 		return
 	}
+	if counter := os.Getenv("TORBIT_TEST_MCP_COUNTER"); counter != "" {
+		if f, err := os.OpenFile(counter, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o644); err == nil {
+			_, _ = f.WriteString("1\n")
+			_ = f.Close()
+		}
+	}
 	reader := bufio.NewReader(os.Stdin)
 	writer := bufio.NewWriter(os.Stdout)
 	for {
@@ -181,9 +187,18 @@ func TestHelperMCPProcess(t *testing.T) {
 			name, _ := params["name"].(string)
 			args, _ := params["arguments"].(map[string]any)
 			time.Sleep(2 * time.Millisecond)
-			result = map[string]any{
-				"structuredContent": map[string]any{"tool": name, "args": args},
+			var payload any = map[string]any{"tool": name, "args": args}
+			switch name {
+			case "health_check":
+				payload = map[string]any{"version": "0.3.1", "session_present": true, "token_valid": true}
+			case "outlook_status":
+				payload = map[string]any{"status": "AUTHENTICATED", "has_session": true}
+			case "list_mail":
+				payload = map[string]any{"items": []any{}, "truncated": false, "next_cursor": ""}
+			case "read_mail":
+				payload = map[string]any{"entry_id": "msg-1", "received_time": "2026-12-04T12:00:00Z", "subject": "Hi", "body": "x"}
 			}
+			result = map[string]any{"structuredContent": payload}
 		}
 		resp, _ := json.Marshal(map[string]any{"jsonrpc": "2.0", "id": req["id"], "result": result})
 		if _, err := writer.WriteString(string(resp) + "\n"); err != nil {

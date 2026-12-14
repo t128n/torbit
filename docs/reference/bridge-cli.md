@@ -11,7 +11,7 @@ Running `torbit-bridge` with no command, or with a first argument that isn't a c
 - **Status**: Outlook and Orbit state, delivery counts, enrollment, **Install** and **Uninstall**, **Start at login**, software updates, and **Unenroll**. **Sync Now** appears when the PC is enrolled and signed in to Outlook; otherwise the button is **Recheck**.
 - **Diagnostics**: the [`doctor`](#doctor) checks.
 - **Logs**: recent log lines.
-- **Auto-sync** (on by default): sweeps every 60 seconds while the app runs.
+- **Auto-sync** (on by default): sweeps every 60 seconds while the app runs, reusing one `msoutlook-mcp` process for sweeps and status checks and reconnecting if it exits.
 
 The enrollment form treats a token starting with `orb_` as an API token and anything else as a session cookie. It replaces an existing enrollment without asking. **Unenroll** removes only local data, like [`revoke --local-only`](#revoke).
 

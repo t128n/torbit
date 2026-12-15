@@ -7,7 +7,7 @@ Torbit spike for torbit#52: a presenter enables a form view as a live poll, gets
 
 Token hashes and one-vote-per-voter dedup (SHA-256 of the client voter UUID) live in unmanaged torbit_poll_views/torbit_poll_votes tables created at startup; the stock form config and OpenAPI are unchanged. The hourly limit counts per voter hash, not per sentinel actor. The presenter tally counts poll rows only - no voter ids, no free text beyond aggregated words (torbit#54). Teamspace databases only for this spike.
 
-torbit#54: the tally also returns state (open/closed) and, while open, a participant_url built from the configured instance public origin; the plaintext token is stored beside its hash (startup-upgraded idempotently on SQLite and Postgres, legacy enabled polls rotate once on first presenter retrieval), and the presenter panel renders the link from tally data. The tally route alone accepts a same-workspace Bearer orb_* token with docs:read in addition to the session and answers CORS (GET/OPTIONS, Authorization + Content-Type, no credentials) for external decks; the poll capability token never authorizes the tally. Free-text (text) questions gain words: lowercase unicode letter/digit tokens with count >= 2, sorted count desc then text asc, capped at 50.
+torbit#54: the tally also returns state (open/closed) and, while open, a participant_url built from the configured instance public origin; the plaintext token is stored beside its hash (startup-upgraded idempotently on SQLite and Postgres, legacy enabled polls rotate once on first presenter retrieval), and the presenter panel renders the link from tally data. The tally route alone accepts a same-workspace Bearer orb_* token with docs:read in addition to the session and answers CORS (GET/OPTIONS, Authorization + Content-Type, no credentials) for external decks; the poll capability token never authorizes the tally. Free-text (text) questions gain lowercase, normalized terms: comma, semicolon, newline, and slash separated entries preserve short phrases, while entries over five words or 50 characters fall back to individual words; aggregated counts sort by count desc then text asc, capped at 50.
 ---
  apps/web/src/app/App.tsx                      |   3 +
  .../features/docs/database/DatabaseForm.tsx   |  53 +-
@@ -21,12 +21,12 @@ torbit#54: the tally also returns state (open/closed) and, while open, a partici
  server/internal/app/poll_test.go              | 224 ++++++
  server/internal/databases/databases.go        |  13 +-
  server/internal/databases/forms.go            |  26 +-
- server/internal/databases/poll.go             | 755 ++++++++++++++++++
- .../internal/databases/poll_behavior_test.go  | 675 ++++++++++++++++
+ server/internal/databases/poll.go             | 784 ++++++++++++++++++
+ .../internal/databases/poll_behavior_test.go  | 691 ++++++++++++++++++
  server/internal/databases/routes.go           |  13 +-
  server/internal/databases/routes_poll.go      | 215 +++++
  server/internal/databases/rows.go             |  22 +-
- 17 files changed, 2483 insertions(+), 37 deletions(-)
+ 17 files changed, 2528 insertions(+), 37 deletions(-)
  create mode 100644 apps/web/src/features/docs/database/PollPage.tsx
  create mode 100644 apps/web/src/features/docs/database/PollPresenter.test.tsx
  create mode 100644 apps/web/src/features/docs/database/PollPresenter.tsx
@@ -891,7 +891,7 @@ index 00000000..aa961647
 +		t.Fatalf("enable poll body %q (%v)", rec.Body.String(), err)
 +	}
 +	// Three public votes, no account.
-+	for _, notes := range []string{"Harness broken cable", "harness! BROKEN?", "harness cable cable"} {
++	for _, notes := range []string{"Harness, broken, cable, unique, KI lernen", "harness!; BROKEN?; KI-lernen", "harness; cable; cable"} {
 +		body := fmt.Sprintf(`{"answers": {%q: "Jam", %q: %q, %q: "s1"}, "voter_key": %q}`,
 +			titleID.String(), notesID.String(), notes, stageID.String(), id.New().String())
 +		rec := call("POST", base+"/polls/"+viewID.String()+"/submit?t="+enabled.Token, body,
@@ -935,7 +935,7 @@ index 00000000..aa961647
 +			words = q.Words
 +		}
 +	}
-+	wantWords := []databases.PollWordCount{{Text: "cable", Count: 3}, {Text: "harness", Count: 3}, {Text: "broken", Count: 2}}
++	wantWords := []databases.PollWordCount{{Text: "cable", Count: 3}, {Text: "harness", Count: 3}, {Text: "broken", Count: 2}, {Text: "ki lernen", Count: 1}, {Text: "ki-lernen", Count: 1}, {Text: "unique", Count: 1}}
 +	if len(words) != len(wantWords) {
 +		t.Fatalf("words %+v, want %+v", words, wantWords)
 +	}
@@ -1081,7 +1081,7 @@ new file mode 100644
 index 00000000..b033aaca
 --- /dev/null
 +++ b/server/internal/databases/poll.go
-@@ -0,0 +1,755 @@
+@@ -0,0 +1,784 @@
 +package databases
 +
 +// Torbit poll spike (torbit#52, tally link/words torbit#54): a form view can be opened to
@@ -1550,14 +1550,14 @@ index 00000000..b033aaca
 +}
 +
 +// PollWordCount is one aggregated word of a free-text tally (torbit#54): no raw answers, only
-+// words seen at least twice across the poll votes of the question.
++// words seen at least once across the poll votes of the question.
 +type PollWordCount struct {
 +	Text  string `json:"text"`
 +	Count uint64 `json:"count"`
 +}
 +
 +// PollQuestionResult is one question's tally: per-option counts for choice questions, aggregated
-+// word counts (count >= 2, at most 50) for free-text (TypeText) questions, otherwise only how
++// word counts (count >= 1, at most 50) for free-text (TypeText) questions, otherwise only how
 +// many poll votes answered it. Raw answer text is never listed beyond those aggregated words.
 +type PollQuestionResult struct {
 +	PropertyID id.ID             `json:"property_id"`
@@ -1794,10 +1794,39 @@ index 00000000..b033aaca
 +	return nil
 +}
 +
-+// pollWords tokenizes a free-text answer (torbit#54): lowercase (unicode), then split into runs
-+// of unicode letters and digits, so punctuation and whitespace are separators and "Harness" and
-+// "harness!" yield the same token.
++// pollWords aggregates short entries as terms, preserving internal whitespace and punctuation.
++// Long entries fall back to individual Unicode letter and digit runs.
 +func pollWords(text string) []string {
++	var terms []string
++	for _, segment := range strings.FieldsFunc(text, func(r rune) bool {
++		switch r {
++		case ',', ';', '\n', '\r', '/':
++			return true
++		default:
++			return false
++		}
++	}) {
++		segment = strings.TrimFunc(segment, func(r rune) bool {
++			return unicode.IsSpace(r) || strings.ContainsRune(`.,!?"'()[]{}-`, r)
++		})
++		segment = strings.ToLower(strings.Join(strings.Fields(segment), " "))
++		if segment == "" {
++			continue
++		}
++
++		words := pollWordTokens(segment)
++		if len(words) > 5 || len([]rune(segment)) > 50 {
++			for _, word := range words {
++				terms = append(terms, word)
++			}
++			continue
++		}
++		terms = append(terms, segment)
++	}
++	return terms
++}
++
++func pollWordTokens(text string) []string {
 +	var words []string
 +	var b strings.Builder
 +	flush := func() {
@@ -1806,7 +1835,7 @@ index 00000000..b033aaca
 +			b.Reset()
 +		}
 +	}
-+	for _, r := range strings.ToLower(text) {
++	for _, r := range text {
 +		if unicode.IsLetter(r) || unicode.IsDigit(r) {
 +			b.WriteRune(r)
 +		} else {
@@ -1817,12 +1846,12 @@ index 00000000..b033aaca
 +	return words
 +}
 +
-+// pollTopWords keeps words seen at least twice, sorted count desc then text asc, capped at 50.
++// pollTopWords keeps words seen at least once, sorted count desc then text asc, capped at 50.
 +// No stopword filtering: the deck decides what is interesting.
 +func pollTopWords(counts map[string]uint64) []PollWordCount {
 +	var out []PollWordCount
 +	for text, count := range counts {
-+		if count >= 2 {
++		if count >= 1 {
 +			out = append(out, PollWordCount{Text: text, Count: count})
 +		}
 +	}
@@ -1842,7 +1871,7 @@ new file mode 100644
 index 00000000..056daa43
 --- /dev/null
 +++ b/server/internal/databases/poll_behavior_test.go
-@@ -0,0 +1,675 @@
+@@ -0,0 +1,691 @@
 +package databases
 +
 +import (
@@ -1851,6 +1880,7 @@ index 00000000..056daa43
 +	"fmt"
 +	"net/http"
 +	"net/http/httptest"
++	"reflect"
 +	"strings"
 +	"testing"
 +	"time"
@@ -2316,8 +2346,23 @@ index 00000000..056daa43
 +	})
 +}
 +
-+// Free-text words: case-folded, punctuation-split unicode tokens with count >= 2, sorted count
-+// desc then text asc; choice and title questions carry no words.
++func TestPollWordsPreservesMultiWordTerms(t *testing.T) {
++	if got, want := pollWords("\"KI lernen\", KI-lernen; (clean   code)! / café élégant\r\n"),
++		[]string{"ki lernen", "ki-lernen", "clean code", "café élégant"}; !reflect.DeepEqual(got, want) {
++		t.Fatalf("pollWords() = %#v, want %#v", got, want)
++	}
++	if got, want := pollWords("one two three four five six"),
++		[]string{"one", "two", "three", "four", "five", "six"}; !reflect.DeepEqual(got, want) {
++		t.Fatalf("long sentence terms = %#v, want %#v", got, want)
++	}
++	if got, want := pollWords(strings.Repeat("x", 51)+" short phrase"),
++		[]string{strings.Repeat("x", 51), "short", "phrase"}; !reflect.DeepEqual(got, want) {
++		t.Fatalf("overlong term fallback = %#v, want %#v", got, want)
++	}
++}
++
++// Free-text terms and fallback words (count >= 1) are sorted count desc then text asc; choice
++// and title questions carry no words.
 +func TestPollResultsWordsAggregateFreeText(t *testing.T) {
 +	testdb.EachBackend(t, func(t *testing.T, database *db.Database) {
 +		f := tbNewForm(t, database)
@@ -2333,9 +2378,9 @@ index 00000000..056daa43
 +				t.Fatal(err)
 +			}
 +		}
-+		submit("Harness broken cable once café")
-+		submit("harness! BROKEN? café")
-+		submit("harness cable cable")
++		submit("Harness, broken, cable, once, café, KI lernen")
++		submit("harness!; BROKEN?; café; KI-lernen")
++		submit("harness; cable; cable")
 +		results, err := f.store.PollResultsFor(tbCtx, f.workspace, f.database, view, f.owner)
 +		if err != nil {
 +			t.Fatal(err)
@@ -2347,7 +2392,7 @@ index 00000000..056daa43
 +		if notesResult.Responses != 3 {
 +			t.Fatalf("notes responses %d, want 3", notesResult.Responses)
 +		}
-+		want := []PollWordCount{{Text: "cable", Count: 3}, {Text: "harness", Count: 3}, {Text: "broken", Count: 2}, {Text: "café", Count: 2}}
++		want := []PollWordCount{{Text: "cable", Count: 3}, {Text: "harness", Count: 3}, {Text: "broken", Count: 2}, {Text: "café", Count: 2}, {Text: "ki lernen", Count: 1}, {Text: "ki-lernen", Count: 1}, {Text: "once", Count: 1}}
 +		if len(notesResult.Words) != len(want) {
 +			t.Fatalf("words %+v, want %+v", notesResult.Words, want)
 +		}
@@ -2366,8 +2411,8 @@ index 00000000..056daa43
 +		if err != nil {
 +			t.Fatal(err)
 +		}
-+		if strings.Contains(string(encoded), "once") {
-+			t.Fatalf("count-1 word leaked into tally: %s", encoded)
++		if strings.Contains(string(encoded), "Harness") {
++			t.Fatalf("raw answer leaked into tally: %s", encoded)
 +		}
 +	})
 +}

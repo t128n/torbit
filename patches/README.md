@@ -193,8 +193,10 @@ voter hash, not per sentinel actor (whose stock audit-counted limit would cap th
 30/hour); the stock closed-form check and the `MaxRows` cap still apply, all in the submit
 transaction. The presenter tally (`GET …/poll/results`) counts poll-submitted rows only —
 per-option counts for choice questions, response counts otherwise, and for free-text (`text`)
-questions a `words` list of aggregated `{text, count}` with count ≥ 2 (lowercase unicode
-letter/digit tokenization, sorted count desc then text asc, capped at 50, no stopword filtering)
+questions a `words` list of aggregated `{text, count}` with count ≥ 1 (lowercase terms preserve
+short phrases; comma, semicolon, newline, and slash separators split entries, while entries over
+five words or 50 characters fall back to individual words; results sort count desc then text asc,
+are capped at 50, and have no stopword filtering)
 — with no voter ids, row ids or raw answers beyond those words. Since torbit#54 the tally is
 additive: it also carries `state` (`open`/`closed`) and, while open only, `participant_url`
 built from the configured instance public origin (never `Host`/`Origin` headers), stable across

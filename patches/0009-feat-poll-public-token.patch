@@ -891,7 +891,7 @@ index 00000000..aa961647
 +		t.Fatalf("enable poll body %q (%v)", rec.Body.String(), err)
 +	}
 +	// Three public votes, no account.
-+	for _, notes := range []string{"Harness broken cable", "harness! BROKEN?", "harness cable cable"} {
++	for _, notes := range []string{"Harness broken cable unique", "harness! BROKEN?", "harness cable cable"} {
 +		body := fmt.Sprintf(`{"answers": {%q: "Jam", %q: %q, %q: "s1"}, "voter_key": %q}`,
 +			titleID.String(), notesID.String(), notes, stageID.String(), id.New().String())
 +		rec := call("POST", base+"/polls/"+viewID.String()+"/submit?t="+enabled.Token, body,
@@ -935,7 +935,7 @@ index 00000000..aa961647
 +			words = q.Words
 +		}
 +	}
-+	wantWords := []databases.PollWordCount{{Text: "cable", Count: 3}, {Text: "harness", Count: 3}, {Text: "broken", Count: 2}}
++	wantWords := []databases.PollWordCount{{Text: "cable", Count: 3}, {Text: "harness", Count: 3}, {Text: "broken", Count: 2}, {Text: "unique", Count: 1}}
 +	if len(words) != len(wantWords) {
 +		t.Fatalf("words %+v, want %+v", words, wantWords)
 +	}
@@ -1550,14 +1550,14 @@ index 00000000..b033aaca
 +}
 +
 +// PollWordCount is one aggregated word of a free-text tally (torbit#54): no raw answers, only
-+// words seen at least twice across the poll votes of the question.
++// words seen at least once across the poll votes of the question.
 +type PollWordCount struct {
 +	Text  string `json:"text"`
 +	Count uint64 `json:"count"`
 +}
 +
 +// PollQuestionResult is one question's tally: per-option counts for choice questions, aggregated
-+// word counts (count >= 2, at most 50) for free-text (TypeText) questions, otherwise only how
++// word counts (count >= 1, at most 50) for free-text (TypeText) questions, otherwise only how
 +// many poll votes answered it. Raw answer text is never listed beyond those aggregated words.
 +type PollQuestionResult struct {
 +	PropertyID id.ID             `json:"property_id"`
@@ -1817,12 +1817,12 @@ index 00000000..b033aaca
 +	return words
 +}
 +
-+// pollTopWords keeps words seen at least twice, sorted count desc then text asc, capped at 50.
++// pollTopWords keeps words seen at least once, sorted count desc then text asc, capped at 50.
 +// No stopword filtering: the deck decides what is interesting.
 +func pollTopWords(counts map[string]uint64) []PollWordCount {
 +	var out []PollWordCount
 +	for text, count := range counts {
-+		if count >= 2 {
++		if count >= 1 {
 +			out = append(out, PollWordCount{Text: text, Count: count})
 +		}
 +	}
@@ -2316,7 +2316,7 @@ index 00000000..056daa43
 +	})
 +}
 +
-+// Free-text words: case-folded, punctuation-split unicode tokens with count >= 2, sorted count
++// Free-text words: case-folded, punctuation-split unicode tokens with count >= 1, sorted count
 +// desc then text asc; choice and title questions carry no words.
 +func TestPollResultsWordsAggregateFreeText(t *testing.T) {
 +	testdb.EachBackend(t, func(t *testing.T, database *db.Database) {
@@ -2347,7 +2347,7 @@ index 00000000..056daa43
 +		if notesResult.Responses != 3 {
 +			t.Fatalf("notes responses %d, want 3", notesResult.Responses)
 +		}
-+		want := []PollWordCount{{Text: "cable", Count: 3}, {Text: "harness", Count: 3}, {Text: "broken", Count: 2}, {Text: "café", Count: 2}}
++		want := []PollWordCount{{Text: "cable", Count: 3}, {Text: "harness", Count: 3}, {Text: "broken", Count: 2}, {Text: "café", Count: 2}, {Text: "once", Count: 1}}
 +		if len(notesResult.Words) != len(want) {
 +			t.Fatalf("words %+v, want %+v", notesResult.Words, want)
 +		}
@@ -2366,8 +2366,8 @@ index 00000000..056daa43
 +		if err != nil {
 +			t.Fatal(err)
 +		}
-+		if strings.Contains(string(encoded), "once") {
-+			t.Fatalf("count-1 word leaked into tally: %s", encoded)
++		if strings.Contains(string(encoded), "Harness") {
++			t.Fatalf("raw answer leaked into tally: %s", encoded)
 +		}
 +	})
 +}

@@ -40,8 +40,8 @@
     "docs/guides/patches.md#maintain-the-patch-series",
     "docs/guides/upgrade.md",
     "docs/guides/upgrade.md#1-back-up-before-upgrading",
-    "docs/guides/upgrade.md#2-replace-the-binary",
-    "docs/guides/upgrade.md#3-upgrading-from-worbit",
+    "docs/guides/upgrade.md#2-run-the-new-installer",
+    "docs/guides/upgrade.md#3-upgrading-from-an-installps1-based-install-or-from-worbit",
     "docs/guides/upgrade.md#4-verify",
     "docs/guides/upgrade.md#5-rollback",
     "docs/guides/upgrade.md#upgrade-and-rollback",
@@ -117,12 +117,12 @@
     "docs/reference/scripts.md#bootstrapps1",
     "docs/reference/scripts.md#build-bridgeps1",
     "docs/reference/scripts.md#buildps1",
-    "docs/reference/scripts.md#installps1",
     "docs/reference/scripts.md#overlay-build-scripts",
     "docs/reference/scripts.md#packageps1",
     "docs/reference/scripts.md#powershell-scripts-reference",
-    "docs/reference/scripts.md#uninstallps1",
+    "docs/reference/scripts.md#silent-installs-s",
+    "docs/reference/scripts.md#uninstalling",
     "docs/reference/scripts.md#verifyps1",
-    "docs/reference/scripts.md#windows-deployment-scripts"
+    "docs/reference/scripts.md#windows-installer"
   ]
 }

@@ -45,7 +45,7 @@ Running `orbit.exe` in a console window stops when the user signs out. Wrapping 
 
 Stock **Orbit** does not compile for Windows. `torbit` also replaces its Unix-only file locks and process execution, builds Windows `file:` URIs for SQLite, retries backup restores that an antivirus scanner blocks, and finds the DNS servers of the Windows network adapters for mail checks.
 
-[`install.ps1`](../reference/scripts.md#installps1) automates service setup: it copies `orbit.exe` to `C:\Program Files\Torbit`, sets restrictive ACLs on `C:\ProgramData\Torbit`, records the **env file** path ([`ORBIT_ENV_FILE`](../reference/config.md#orbit_env_file)) in the service launch arguments, and generates an **app key** at `ORBIT_APP_KEY_FILE` if one does not exist.
+The [Windows installer](../reference/scripts.md#windows-installer) automates service setup: it copies `orbit.exe` to `C:\Program Files\Torbit`, sets restrictive ACLs on `C:\ProgramData\Torbit`, records the **env file** path ([`ORBIT_ENV_FILE`](../reference/config.md#orbit_env_file)) in the service launch arguments, and generates an **app key** at `ORBIT_APP_KEY_FILE` if one does not exist. Running it again over an existing install upgrades in place instead of reinstalling from scratch.
 
 <details>
 <summary>Aside: why the app key stays outside database backups</summary>

@@ -10,7 +10,7 @@ Hand-written reference for `torbit`-specific environment variables and [`upstrea
 ORBIT_ENV_FILE=C:\ProgramData\Torbit\config\torbit.env
 ```
 
-Path to the [env file](../learn/index.md#native-windows-service) loaded by every `orbit.exe` command; `--env-file <path>` does the same and wins over this variable. Values in the file replace process environment variables. Save the file as UTF-8, with or without a byte order mark; `orbit.exe` refuses a file that is not valid UTF-8, such as the ANSI output of `Set-Content` in Windows PowerShell 5.1 when it holds non-ASCII characters. [`install.ps1`](scripts.md#installps1) records the path as `--env-file` in the [native Windows Service](../learn/index.md#native-windows-service) launch arguments; set the variable in your shell before running `orbit.exe` CLI commands manually.
+Path to the [env file](../learn/index.md#native-windows-service) loaded by every `orbit.exe` command; `--env-file <path>` does the same and wins over this variable. Values in the file replace process environment variables. Save the file as UTF-8, with or without a byte order mark; `orbit.exe` refuses a file that is not valid UTF-8, such as the ANSI output of `Set-Content` in Windows PowerShell 5.1 when it holds non-ASCII characters. The [Windows installer](scripts.md#windows-installer) records the path as `--env-file` in the [native Windows Service](../learn/index.md#native-windows-service) launch arguments; set the variable in your shell before running `orbit.exe` CLI commands manually.
 
 ### `ORBIT_GITHUB_URL`
 
@@ -26,7 +26,7 @@ Base URL for GitHub Enterprise Server or GitHub Enterprise Cloud with data resid
 ORBIT_MAIL_BRIDGE_REGISTRY_PATH=C:\ProgramData\Torbit\config\bridge-registry.json
 ```
 
-Path to the JSON [device registry](../learn/index.md#outlook-bridge) for the [Outlook bridge](../learn/index.md#outlook-bridge). When unset, bridge enrollment and delivery routes return `404`. [`install.ps1`](scripts.md#installps1) creates the parent directory with write ACLs for the service account.
+Path to the JSON [device registry](../learn/index.md#outlook-bridge) for the [Outlook bridge](../learn/index.md#outlook-bridge). When unset, bridge enrollment and delivery routes return `404`. The [Windows installer](scripts.md#windows-installer) creates the parent directory with write ACLs for the service account.
 
 ### `ORBIT_LOG_FILE`
 

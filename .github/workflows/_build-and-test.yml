@@ -140,6 +140,20 @@ jobs:
             throw "torbit-bridge --list-scenes must exit 2 (no agent tooling)"
           }
 
+      - name: Ensure NSIS is installed
+        shell: pwsh
+        run: |
+          # windows-latest ships NSIS at this path; install it otherwise so
+          # scripts/package.ps1 and tests/packaging.tests.ps1 can run makensis.
+          $makensis = "C:\Program Files (x86)\NSIS\makensis.exe"
+          if (-not (Test-Path $makensis)) {
+            choco install nsis -y --no-progress
+          }
+          if (-not (Test-Path $makensis)) {
+            throw "makensis.exe not found at $makensis even after choco install nsis"
+          }
+          & $makensis -VERSION
+
       - name: Package
         shell: pwsh
         run: ./scripts/package.ps1
@@ -149,70 +163,98 @@ jobs:
         run: ./tests/packaging.tests.ps1
 
       # Run this step with Windows PowerShell 5.1, the shell on a stock Windows
-      # Server, so install.ps1 stays compatible there. The installer creates the
-      # app key too, which exercises the first-run path.
-      - name: Native service install/start/stop test
+      # Server, so the installer stays compatible there. Installs silently,
+      # runs it again (same version) to exercise the upgrade path, then
+      # uninstalls silently. The installer creates the app key too, which
+      # exercises the first-run path.
+      - name: Installer silent install, upgrade, and uninstall test
         shell: powershell
         run: |
-          $install = Join-Path $env:ProgramFiles "TorbitTest"
-          $data = Join-Path $env:ProgramData "TorbitTest"
-          New-Item -ItemType Directory -Force $data | Out-Null
-          $envFile = Join-Path $data "test.env"
+          $version = (Get-Content VERSION -Raw).Trim()
+          $setup = Join-Path (Resolve-Path artifacts) "torbit-setup-windows-x86_64-$version.exe"
+          if (-not (Test-Path $setup)) {
+            throw "$setup was not built by scripts/package.ps1"
+          }
+
+          # No spaces: NSIS's /D=<dir> must be the last argument and unquoted,
+          # so a quoted "Program Files" path would become part of the value.
+          $install = "C:\TorbitTest"
+          $data = Join-Path $env:ProgramData "Torbit"
+          $envFile = Join-Path $env:RUNNER_TEMP "torbit-test.env"
           @"
           ORBIT_ENV=development
           ORBIT_BIND=127.0.0.1
           ORBIT_PORT=18080
+          ORBIT_PUBLIC_ORIGIN=https://localhost:18080
+          ORBIT_TRUSTED_PROXIES=127.0.0.1/32
           ORBIT_DATABASE_PATH=$data\data\orbit.sqlite
           ORBIT_ATTACHMENTS_PATH=$data\data\attachments
           ORBIT_BACKUPS_PATH=$data\backups
-          ORBIT_APP_KEY_FILE=$data\app.key
           ORBIT_LOG_FILE=$data\logs\orbit.log
           "@ | Set-Content $envFile
 
-          ./windows/install.ps1 `
-            -Source ./.work/orbit/target/release/orbit.exe `
-            -InstallDir $install `
-            -DataDir $data `
-            -ServiceName TorbitTest `
-            -EnvFile $envFile
-
-          $appKey = Join-Path $data "app.key"
-          if (-not (Test-Path -LiteralPath $appKey)) {
-            throw "install.ps1 did not create $appKey"
-          }
-
-          $deadline = (Get-Date).AddSeconds(60)
-          do {
-            Start-Sleep -Seconds 2
-            try {
-              $response = Invoke-WebRequest http://127.0.0.1:18080/health/live -UseBasicParsing -TimeoutSec 5
-              if ($response.StatusCode -eq 200) { break }
-            } catch {
-              if ((Get-Date) -gt $deadline) {
-                Get-Content (Join-Path $data "logs/orbit.log") -Tail 200 -ErrorAction SilentlyContinue
-                throw
+          function Wait-TorbitTestHealthy {
+            $deadline = (Get-Date).AddSeconds(60)
+            do {
+              Start-Sleep -Seconds 2
+              try {
+                $response = Invoke-WebRequest http://127.0.0.1:18080/health/live -UseBasicParsing -TimeoutSec 5
+                if ($response.StatusCode -eq 200) { return }
+              } catch {
+                if ((Get-Date) -gt $deadline) {
+                  Get-Content (Join-Path $data "logs/orbit.log") -Tail 200 -ErrorAction SilentlyContinue
+                  throw
+                }
               }
-            }
-          } while ((Get-Date) -lt $deadline)
-
-          if ($response.StatusCode -ne 200) {
-            Get-Content (Join-Path $data "logs/orbit.log") -Tail 200 -ErrorAction SilentlyContinue
-            throw "health check did not return 200"
+            } while ((Get-Date) -lt $deadline)
           }
+
+          Write-Host "Installing $setup silently"
+          $p = Start-Process -FilePath $setup -ArgumentList @(
+            "/S", "/CONFIG=$envFile", "/SERVICENAME=TorbitTest", "/D=$install"
+          ) -PassThru -Wait
+          if ($p.ExitCode -ne 0) { throw "silent install exited $($p.ExitCode)" }
+
+          $appKey = Join-Path $data "config\app.key"
+          if (-not (Test-Path -LiteralPath $appKey)) {
+            throw "the installer did not create $appKey"
+          }
+          Wait-TorbitTestHealthy
+
+          Write-Host "Running the installer again (same version) to exercise the upgrade path"
+          $p = Start-Process -FilePath $setup -ArgumentList @(
+            "/S", "/SERVICENAME=TorbitTest", "/D=$install"
+          ) -PassThru -Wait
+          if ($p.ExitCode -ne 0) { throw "silent upgrade exited $($p.ExitCode)" }
+          if (-not (Test-Path (Join-Path $install "orbit.exe.previous"))) {
+            throw "the upgrade did not keep orbit.exe.previous"
+          }
+          Wait-TorbitTestHealthy
 
           Stop-Service TorbitTest
           (Get-Service TorbitTest).WaitForStatus("Stopped", [TimeSpan]::FromSeconds(30))
 
-      - name: Remove the test service
+      - name: Installer silent uninstall test
         if: always()
         shell: pwsh
         run: |
-          $install = Join-Path $env:ProgramFiles "TorbitTest"
-          $data = Join-Path $env:ProgramData "TorbitTest"
-          try {
-            ./windows/uninstall.ps1 -InstallDir $install -DataDir $data -ServiceName TorbitTest -RemoveFiles
-          } catch {
-            Write-Warning $_
+          $install = "C:\TorbitTest"
+          $uninstaller = Join-Path $install "uninstall.exe"
+          if (Test-Path $uninstaller) {
+            & $uninstaller /S /REMOVEDATA /_?=$install
+            Start-Sleep -Seconds 5
+          } else {
+            Write-Warning "$uninstaller not found; nothing to uninstall"
+          }
+          if (Get-Service TorbitTest -ErrorAction SilentlyContinue) {
+            throw "the TorbitTest service still exists after uninstall"
+          }
+          if (Test-Path $install) {
+            throw "$install still exists after uninstall"
+          }
+          $data = Join-Path $env:ProgramData "Torbit"
+          if (Test-Path $data) {
+            throw "$data still exists after an uninstall with /REMOVEDATA"
           }
 
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2

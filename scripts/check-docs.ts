@@ -226,7 +226,7 @@ const exportTokens = [...psScripts, ...requiredConfig];
 for (const file of nonRefFiles) {
   const rel = relative(ROOT, file);
   for (const { lineNum, text } of stripFences(contentMap.get(file)!)) {
-    // Strip markdown links so linked mentions like [`install.ps1`](../reference/scripts.md#installps1) pass.
+    // Strip markdown links so linked mentions like [`bootstrap.ps1`](../reference/scripts.md#bootstrapps1) pass.
     const unlinked = text.replace(/\[[^\]]+\]\([^)]+\)/g, "");
     for (const token of exportTokens) {
       const escaped = token.replace(/\./g, "\\.");

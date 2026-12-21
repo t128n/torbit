@@ -342,6 +342,28 @@ func TestSweepSkipsWhenAnotherSweepHoldsTheLock(t *testing.T) {
 	}
 }
 
+func TestSweepLockRefreshSurvivesLongerThanMaxAge(t *testing.T) {
+	dir := tempDir(t)
+	origMaxAge, origInterval := sweepLockMaxAge, sweepLockRefreshInterval
+	sweepLockMaxAge = 40 * time.Millisecond
+	sweepLockRefreshInterval = 5 * time.Millisecond
+	defer func() { sweepLockMaxAge, sweepLockRefreshInterval = origMaxAge, origInterval }()
+
+	lock, acquired, err := acquireSweepLock(dir)
+	if err != nil || !acquired {
+		t.Fatalf("first acquire: acquired=%v err=%v", acquired, err)
+	}
+	defer lock.release()
+
+	// Outlast sweepLockMaxAge several times over while the lock keeps itself
+	// fresh in the background.
+	time.Sleep(sweepLockMaxAge * 6)
+
+	if _, acquired2, err2 := acquireSweepLock(dir); err2 != nil || acquired2 {
+		t.Fatalf("a long sweep's lock must not be reclaimed while it is being refreshed: acquired=%v err=%v", acquired2, err2)
+	}
+}
+
 func TestSweepReclaimsAStaleLock(t *testing.T) {
 	dir := tempDir(t)
 	lockPath := filepath.Join(dir, "sweep.lock")

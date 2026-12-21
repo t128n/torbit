@@ -335,18 +335,46 @@ func readRecentLogs(limit int) []string {
 }
 
 // sweepLockMaxAge is how old sweep.lock can get before a new sweep treats it
-// as left behind by a crashed process rather than a live one.
-const sweepLockMaxAge = 10 * time.Minute
+// as left behind by a crashed process rather than a live one. A held lock
+// refreshes its own mtime well inside this window (see keepFresh), so it
+// only governs how quickly a crashed holder's lock is reclaimed. Tests
+// shrink it (and sweepLockRefreshInterval) to run quickly.
+var sweepLockMaxAge = 10 * time.Minute
+
+// sweepLockRefreshInterval is how often a held lock touches its own mtime.
+var sweepLockRefreshInterval = sweepLockMaxAge / 4
 
 // sweepLock is an acquired sweep.lock; release it to let another sweep run.
 type sweepLock struct {
 	path string
+	stop chan struct{}
+	done chan struct{}
+}
+
+// keepFresh touches sweep.lock's mtime periodically so a sweep running
+// longer than sweepLockMaxAge is not reclaimed by another process while this
+// one is still alive and working.
+func (l *sweepLock) keepFresh() {
+	defer close(l.done)
+	ticker := time.NewTicker(sweepLockRefreshInterval)
+	defer ticker.Stop()
+	for {
+		select {
+		case <-l.stop:
+			return
+		case <-ticker.C:
+			now := time.Now()
+			_ = os.Chtimes(l.path, now, now)
+		}
+	}
 }
 
 func (l *sweepLock) release() {
 	if l == nil {
 		return
 	}
+	close(l.stop)
+	<-l.done
 	_ = os.Remove(l.path)
 }
 
@@ -363,7 +391,9 @@ func acquireSweepLock(dir string) (lock *sweepLock, acquired bool, err error) {
 		if openErr == nil {
 			_, _ = fmt.Fprintf(f, "%d\n", os.Getpid())
 			_ = f.Close()
-			return &sweepLock{path: path}, true, nil
+			l := &sweepLock{path: path, stop: make(chan struct{}), done: make(chan struct{})}
+			go l.keepFresh()
+			return l, true, nil
 		}
 		if !os.IsExist(openErr) {
 			return nil, false, fmt.Errorf("create %s: %w", path, openErr)

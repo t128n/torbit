@@ -38,6 +38,14 @@ Invoke-Git $RepoPath config core.autocrlf false
 Write-Step "Fetching $($lock.Tag)"
 Invoke-Git $RepoPath fetch --force --tags origin
 
+$tagCommit = (& git -C $RepoPath rev-parse "$($lock.Tag)^{commit}" 2>$null).Trim()
+if ($LASTEXITCODE -ne 0 -or -not $tagCommit) {
+    throw "tag $($lock.Tag) was not found after fetching $($lock.Repository)"
+}
+if ($tagCommit -ne $lock.Commit) {
+    throw "tag $($lock.Tag) resolves to $tagCommit, but upstream.lock pins $($lock.Commit); update upstream.lock"
+}
+
 Write-Step "Checking out $($lock.Commit)"
 Invoke-Git $RepoPath checkout --detach --force $lock.Commit
 Invoke-Git $RepoPath reset --hard $lock.Commit

@@ -57,7 +57,7 @@ jobs:
           try {
             # Run Torbit's web unit tests directly; untouched upstream Orbit v0.6.0
             # has pre-existing failures in apps/web tests (e.g. wire.test.ts, BillingPage.test.tsx).
-            bun test src/app/forkNoticeState.test.ts
+            bun test src/app/forkNoticeState.test.ts src/features/docs/database/PollPresenter.test.tsx src/features/docs/database/pollApi.test.ts
             if ($LASTEXITCODE -ne 0) { throw "web patch tests failed" }
           } finally {
             Pop-Location

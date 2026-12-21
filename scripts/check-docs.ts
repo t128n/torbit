@@ -70,7 +70,9 @@ function stripFences(markdown: string): { lineNum: number; text: string }[] {
 const topDocs = [
   join(ROOT, "README.md"),
   join(ROOT, "GLOSSARY.md"),
-  join(ROOT, "packages", "torbit-bridge", "README.md"),
+  join(ROOT, "AGENTS.md"),
+  join(ROOT, "CHANGELOG.md"),
+  join(ROOT, "patches", "README.md"),
   join(ROOT, "windows", "README.md"),
 ].filter((p) => existsSync(p));
 
@@ -282,30 +284,47 @@ for (const file of docFiles) {
   }
 }
 currentUrls.sort();
+const currentSet = new Set(currentUrls);
 
-if (WRITE_URLS) {
-  writeFileSync(urlsPath, JSON.stringify({ urls: currentUrls }, null, 2) + "\n", "utf8");
-  console.log(`Wrote ${currentUrls.length} URLs to docs/urls.json`);
-} else {
-  if (!existsSync(urlsPath)) {
-    fail("docs/urls.json is missing (run: bun scripts/check-docs.ts --write-urls)");
-  } else {
-    const committed = JSON.parse(readFileSync(urlsPath, "utf8")) as { urls: string[] };
-    const redirects = existsSync(redirectsPath)
-      ? (JSON.parse(readFileSync(redirectsPath, "utf8")) as Record<string, string>)
-      : {};
-    const currentSet = new Set(currentUrls);
-    const committedSet = new Set(committed.urls);
-    for (const oldUrl of committed.urls) {
-      if (!currentSet.has(oldUrl) && !redirects[oldUrl]) {
-        fail(`URL '${oldUrl}' left docs/urls.json without a redirect in docs/redirects.json`);
-      }
+const redirects = existsSync(redirectsPath)
+  ? (JSON.parse(readFileSync(redirectsPath, "utf8")) as Record<string, string>)
+  : {};
+for (const [oldUrl, newUrl] of Object.entries(redirects)) {
+  if (!currentSet.has(newUrl)) {
+    fail(`docs/redirects.json: redirect target '${newUrl}' for '${oldUrl}' is not a current URL`);
+  }
+}
+
+// Run the redirect-coverage check (URLs removed since the last commit of
+// docs/urls.json must have a redirect) before --write-urls overwrites it,
+// so a missing redirect is never silently erased.
+let canWriteUrls = true;
+if (existsSync(urlsPath)) {
+  const committed = JSON.parse(readFileSync(urlsPath, "utf8")) as { urls: string[] };
+  for (const oldUrl of committed.urls) {
+    if (!currentSet.has(oldUrl) && !redirects[oldUrl]) {
+      fail(`URL '${oldUrl}' left docs/urls.json without a redirect in docs/redirects.json`);
+      canWriteUrls = false;
     }
+  }
+  if (!WRITE_URLS) {
+    const committedSet = new Set(committed.urls);
     for (const newUrl of currentUrls) {
       if (!committedSet.has(newUrl)) {
         fail(`New URL '${newUrl}' is not in docs/urls.json (run: bun scripts/check-docs.ts --write-urls)`);
       }
     }
+  }
+} else if (!WRITE_URLS) {
+  fail("docs/urls.json is missing (run: bun scripts/check-docs.ts --write-urls)");
+}
+
+if (WRITE_URLS) {
+  if (canWriteUrls) {
+    writeFileSync(urlsPath, JSON.stringify({ urls: currentUrls }, null, 2) + "\n", "utf8");
+    console.log(`Wrote ${currentUrls.length} URLs to docs/urls.json`);
+  } else {
+    console.error("Not writing docs/urls.json: add the missing redirects above first.");
   }
 }
 

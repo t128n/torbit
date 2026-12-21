@@ -30,7 +30,7 @@ try {
         }
         Write-Step "Checking $name"
         & git -C $repo apply --cached --whitespace=nowarn $patch
-        Assert-LastExitCode "git apply --check $name"
+        Assert-LastExitCode "git apply --cached $name"
     }
 } finally {
     if ($null -eq $previousIndex) {

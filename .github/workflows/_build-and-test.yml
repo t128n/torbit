@@ -143,8 +143,8 @@ jobs:
       - name: Ensure NSIS is installed
         shell: pwsh
         run: |
-          # windows-latest ships NSIS at this path; install it otherwise so
-          # scripts/package.ps1 and tests/packaging.tests.ps1 can run makensis.
+          # Install NSIS via choco if it is not already at the default location,
+          # so scripts/package.ps1 and tests/packaging.tests.ps1 can run makensis.
           $makensis = "C:\Program Files (x86)\NSIS\makensis.exe"
           if (-not (Test-Path $makensis)) {
             choco install nsis -y --no-progress

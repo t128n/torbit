@@ -32,14 +32,22 @@
 ; shipping silently.
 !pragma warning error "all"
 
+; Built as a 32-bit (x86) installer, like stock NSIS from nsis.sourceforge.io
+; (the official Windows build ships no 64-bit stubs; only unofficial forks do).
+; It still installs orbit.exe as a native 64-bit application: $PROGRAMFILES64,
+; SetRegView 64, and the explicit 64-bit-Windows check in .onInit below make
+; sure of that, and every path under %windir%\system32 goes through
+; $WINDIR\sysnative so the WOW64 file-system redirector doesn't quietly hand
+; this 32-bit process the 32-bit sc.exe/icacls.exe from SysWOW64 instead.
 Unicode true
-Target amd64-unicode
+Target x86-unicode
 
 !include "MUI2.nsh"
 !include "LogicLib.nsh"
 !include "FileFunc.nsh"
 !include "WordFunc.nsh"
 !include "StrFunc.nsh"
+!include "x64.nsh"
 
 ${StrLoc}
 ${StrRep}
@@ -468,14 +476,14 @@ FunctionEnd
 Function SetDirectoryAcl
   Pop $0
 
-  nsExec::ExecToLog '"$SYSDIR\icacls.exe" "$0" /inheritance:r /grant:r *S-1-5-18:(OI)(CI)F *S-1-5-32-544:(OI)(CI)F'
+  nsExec::ExecToLog '"$WINDIR\sysnative\icacls.exe" "$0" /inheritance:r /grant:r *S-1-5-18:(OI)(CI)F *S-1-5-32-544:(OI)(CI)F'
   Pop $1
   ${If} $1 <> 0
     DetailPrint "icacls failed on $0 (exit $1)"
     SetErrors
   ${EndIf}
   ${If} $Account != ""
-    nsExec::ExecToLog '"$SYSDIR\icacls.exe" "$0" /grant:r "$Account:(OI)(CI)F"'
+    nsExec::ExecToLog '"$WINDIR\sysnative\icacls.exe" "$0" /grant:r "$Account:(OI)(CI)F"'
     Pop $1
     ${If} $1 <> 0
       DetailPrint "icacls grant to $Account failed on $0 (exit $1)"
@@ -497,14 +505,14 @@ Function SetFileAclReadOnly
   ${Else}
     StrCpy $2 "R"
   ${EndIf}
-  nsExec::ExecToLog '"$SYSDIR\icacls.exe" "$0" /inheritance:r /grant:r *S-1-5-18:R "*S-1-5-32-544:$2"'
+  nsExec::ExecToLog '"$WINDIR\sysnative\icacls.exe" "$0" /inheritance:r /grant:r *S-1-5-18:R "*S-1-5-32-544:$2"'
   Pop $2
   ${If} $2 <> 0
     DetailPrint "icacls failed on $0 (exit $2)"
     SetErrors
   ${EndIf}
   ${If} $Account != ""
-    nsExec::ExecToLog '"$SYSDIR\icacls.exe" "$0" /grant:r "$Account:R"'
+    nsExec::ExecToLog '"$WINDIR\sysnative\icacls.exe" "$0" /grant:r "$Account:R"'
     Pop $2
     ${If} $2 <> 0
       DetailPrint "icacls grant to $Account failed on $0 (exit $2)"
@@ -618,6 +626,17 @@ FunctionEnd
 
 Function .onInit
   SetShellVarContext all
+
+  ${IfNot} ${RunningX64}
+    MessageBox MB_ICONSTOP "Torbit requires 64-bit Windows."
+    SetErrorLevel 1
+    Quit
+  ${EndIf}
+  ; Without this, HKLM reads/writes below would silently go through the
+  ; WOW6432Node view instead of the real 64-bit registry, since this
+  ; installer runs as a 32-bit process.
+  SetRegView 64
+
   StrCpy $ServiceName "${ORBIT_SERVICE_NAME_DEFAULT}"
   StrCpy $DataDir "$APPDATA\Torbit"
   StrCpy $IsUpgrade "0"
@@ -879,7 +898,7 @@ FunctionEnd
 ; Input: service name. Output: "1" if sc.exe reports the service exists.
 Function ServiceExists
   Pop $0
-  nsExec::ExecToStack '"$SYSDIR\sc.exe" query "$0"'
+  nsExec::ExecToStack '"$WINDIR\sysnative\sc.exe" query "$0"'
   Pop $1
   Pop $1
   ${If} $1 = 0
@@ -896,13 +915,13 @@ Function StopAndRemoveService
   Pop $0
   ${If} $0 == "1"
     DetailPrint "Stopping the $ServiceName service"
-    nsExec::ExecToLog '"$SYSDIR\sc.exe" stop "$ServiceName"'
+    nsExec::ExecToLog '"$WINDIR\sysnative\sc.exe" stop "$ServiceName"'
     Pop $0
     ${If} ${FileExists} "$INSTDIR\orbit.exe"
       nsExec::ExecToLog '"$INSTDIR\orbit.exe" service uninstall --name "$ServiceName"'
       Pop $0
     ${Else}
-      nsExec::ExecToLog '"$SYSDIR\sc.exe" delete "$ServiceName"'
+      nsExec::ExecToLog '"$WINDIR\sysnative\sc.exe" delete "$ServiceName"'
       Pop $0
     ${EndIf}
   ${EndIf}
@@ -954,7 +973,7 @@ Function InstallAndStartService
   ${EndIf}
 
   ${If} $OptNoStart != "1"
-    nsExec::ExecToLog '"$SYSDIR\sc.exe" start "$ServiceName"'
+    nsExec::ExecToLog '"$WINDIR\sysnative\sc.exe" start "$ServiceName"'
     Pop $0
     ${If} $0 <> 0
       DetailPrint "starting $ServiceName failed (exit $0)"
@@ -1217,7 +1236,7 @@ Section "Install" SecInstall
       nsExec::ExecToLog '"$INSTDIR\orbit.exe" service install --name "$ServiceName" --env-file "$ConfigPath"'
       Pop $1
       ${If} $OptNoStart != "1"
-        nsExec::ExecToLog '"$SYSDIR\sc.exe" start "$ServiceName"'
+        nsExec::ExecToLog '"$WINDIR\sysnative\sc.exe" start "$ServiceName"'
         Pop $1
       ${EndIf}
     ${EndIf}
@@ -1341,18 +1360,18 @@ Function un.PageConfirmLeave
 FunctionEnd
 
 Section "Uninstall"
-  nsExec::ExecToStack '"$SYSDIR\sc.exe" query "$ServiceName"'
+  nsExec::ExecToStack '"$WINDIR\sysnative\sc.exe" query "$ServiceName"'
   Pop $0
   Pop $0
   ${If} $0 = 0
     DetailPrint "Stopping the $ServiceName service"
-    nsExec::ExecToLog '"$SYSDIR\sc.exe" stop "$ServiceName"'
+    nsExec::ExecToLog '"$WINDIR\sysnative\sc.exe" stop "$ServiceName"'
     Pop $0
     ${If} ${FileExists} "$INSTDIR\orbit.exe"
       nsExec::ExecToLog '"$INSTDIR\orbit.exe" service uninstall --name "$ServiceName"'
       Pop $0
     ${Else}
-      nsExec::ExecToLog '"$SYSDIR\sc.exe" delete "$ServiceName"'
+      nsExec::ExecToLog '"$WINDIR\sysnative\sc.exe" delete "$ServiceName"'
       Pop $0
     ${EndIf}
   ${EndIf}

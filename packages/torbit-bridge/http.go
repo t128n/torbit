@@ -11,6 +11,11 @@ import (
 	"time"
 )
 
+// maxDownloadBytes bounds the upgrade asset and checksum downloads so a
+// misbehaving or malicious server can't make the bridge buffer an unbounded
+// response in memory.
+const maxDownloadBytes = 200 << 20
+
 // reply is one HTTP answer the bridge cares about.
 type reply struct {
 	status int
@@ -49,7 +54,7 @@ func (h *httpClient) downloadBytes(rawURL string) ([]byte, error) {
 	if res.StatusCode < 200 || res.StatusCode > 299 {
 		return nil, fmt.Errorf("download %s returned HTTP %d", rawURL, res.StatusCode)
 	}
-	body, err := io.ReadAll(res.Body)
+	body, err := io.ReadAll(io.LimitReader(res.Body, maxDownloadBytes))
 	if err != nil {
 		return nil, fmt.Errorf("read response from %s: %w", rawURL, err)
 	}
@@ -78,10 +83,9 @@ func (h *httpClient) request(method, rawURL string, headers map[string]string, c
 	}
 	defer res.Body.Close()
 	out := reply{status: res.StatusCode, date: parseHTTPDate(res.Header.Get("Date"))}
-	data, err := io.ReadAll(io.LimitReader(res.Body, 1<<20))
-	if err == nil {
-		out.body = string(data)
-	}
+	data, readErr := io.ReadAll(io.LimitReader(res.Body, 1<<20))
+	out.body = string(data)
+	out.err = readErr
 	return out
 }
 

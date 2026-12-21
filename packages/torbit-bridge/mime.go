@@ -25,17 +25,16 @@ type itemRef struct {
 }
 
 type item struct {
-	entryID          string
-	receivedTime     time.Time
-	size             int64
-	subject          string
-	senderName       string
-	senderEmail      string
-	to               string
-	transportHeaders string
-	body             string
-	htmlBody         string
-	attachments      []attachment
+	entryID      string
+	receivedTime time.Time
+	size         int64
+	subject      string
+	senderName   string
+	senderEmail  string
+	to           string
+	body         string
+	htmlBody     string
+	attachments  []attachment
 }
 
 func plainASCII(s string) bool {
@@ -173,16 +172,6 @@ func attachmentEntity(a attachment, asInline bool) entity {
 	return entity{headers: strings.Join(lines, crlf), body: base64Lines(a.bytes)}
 }
 
-func hasHeader(lines []string, name string) bool {
-	prefix := strings.ToLower(name) + ":"
-	for _, l := range lines {
-		if strings.HasPrefix(strings.ToLower(l), prefix) {
-			return true
-		}
-	}
-	return false
-}
-
 // toMIME builds an RFC 5322 message for an Outlook item.
 func toMIME(it item) []byte {
 	var lines []string
@@ -193,29 +182,23 @@ func toMIME(it item) []byte {
 	}
 	seedHash := sha256Hex([]byte(seed))
 
-	if !hasHeader(lines, "Date") {
-		lines = append(lines, "Date: "+it.receivedTime.Format(time.RFC1123Z))
+	lines = append(lines, "Date: "+it.receivedTime.Format(time.RFC1123Z))
+	lines = append(lines, fmt.Sprintf("Message-ID: <%s@torbit-bridge.invalid>", seedHash[:32]))
+	lines = append(lines, "Subject: "+headerText(it.subject))
+
+	addr := stripControlChars(it.senderEmail)
+	if addr == "" {
+		addr = "unknown@torbit-bridge.invalid"
 	}
-	if !hasHeader(lines, "Message-ID") {
-		lines = append(lines, fmt.Sprintf("Message-ID: <%s@torbit-bridge.invalid>", seedHash[:32]))
+	from := addr
+	if it.senderName != "" {
+		name := strings.ReplaceAll(it.senderName, "\\", "")
+		name = strings.ReplaceAll(name, "\"", "")
+		from = headerText("\""+name+"\"") + " <" + addr + ">"
 	}
-	if !hasHeader(lines, "Subject") {
-		lines = append(lines, "Subject: "+headerText(it.subject))
-	}
-	if !hasHeader(lines, "From") {
-		addr := stripControlChars(it.senderEmail)
-		if addr == "" {
-			addr = "unknown@torbit-bridge.invalid"
-		}
-		from := addr
-		if it.senderName != "" {
-			name := strings.ReplaceAll(it.senderName, "\\", "")
-			name = strings.ReplaceAll(name, "\"", "")
-			from = headerText("\""+name+"\"") + " <" + addr + ">"
-		}
-		lines = append(lines, "From: "+from)
-	}
-	if !hasHeader(lines, "To") && it.to != "" {
+	lines = append(lines, "From: "+from)
+
+	if it.to != "" {
 		lines = append(lines, "To: "+headerText(it.to))
 	}
 	lines = append(lines, "MIME-Version: 1.0")

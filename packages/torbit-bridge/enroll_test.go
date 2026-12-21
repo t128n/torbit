@@ -86,6 +86,31 @@ func TestEnrollSendsExpectedRequestAndWritesConfig(t *testing.T) {
 	}
 }
 
+func TestEnrollEscapesWorkspaceIDInPath(t *testing.T) {
+	tempDir(t)
+	var gotPath string
+	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		gotPath = r.URL.EscapedPath()
+		w.WriteHeader(http.StatusCreated)
+		_, _ = w.Write([]byte(`{"id":"dev-1","address":"inbox@orbit.example.com","name":"Work PC"}`))
+	}))
+	defer server.Close()
+
+	h, _ := newHTTPClient()
+	h.client = server.Client()
+	ks, err := openFileKeyStore()
+	if err != nil {
+		t.Fatal(err)
+	}
+	creds := credential{kind: credentialSession, value: "sess"}
+	if _, err := enroll(h, ks, server.URL, "ws/42 x", stringPtr("Work PC"), creds, false); err != nil {
+		t.Fatal(err)
+	}
+	if gotPath != "/api/v1/workspaces/ws%2F42%20x/mail/bridge/devices" {
+		t.Fatalf("workspace id must be path-escaped: %s", gotPath)
+	}
+}
+
 func TestEnrollFailuresMapStatus(t *testing.T) {
 	cases := map[int]string{
 		401: "did not accept the credential",

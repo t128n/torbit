@@ -382,21 +382,20 @@ type rawAttachment struct {
 }
 
 type rawDetail struct {
-	EntryID          string          `json:"entry_id"`
-	ReceivedTime     string          `json:"received_time"`
-	ReceivedAt       string          `json:"received_at"`
-	SizeBytes        int64           `json:"size_bytes"`
-	Subject          string          `json:"subject"`
-	SenderName       string          `json:"sender_name"`
-	Sender           string          `json:"sender"`
-	SenderAddress    string          `json:"sender_address"`
-	SenderSMTP       string          `json:"sender_smtp"`
-	To               json.RawMessage `json:"to"`
-	Body             string          `json:"body"`
-	BodyHTML         string          `json:"body_html"`
-	HTML             string          `json:"html"`
-	TransportHeaders string          `json:"transport_headers"`
-	Attachments      []rawAttachment `json:"attachments"`
+	EntryID       string          `json:"entry_id"`
+	ReceivedTime  string          `json:"received_time"`
+	ReceivedAt    string          `json:"received_at"`
+	SizeBytes     int64           `json:"size_bytes"`
+	Subject       string          `json:"subject"`
+	SenderName    string          `json:"sender_name"`
+	Sender        string          `json:"sender"`
+	SenderAddress string          `json:"sender_address"`
+	SenderSMTP    string          `json:"sender_smtp"`
+	To            json.RawMessage `json:"to"`
+	Body          string          `json:"body"`
+	BodyHTML      string          `json:"body_html"`
+	HTML          string          `json:"html"`
+	Attachments   []rawAttachment `json:"attachments"`
 }
 
 // outlookAdapter is the mail side the sweep engine needs. mcpOutlookAdapter
@@ -613,17 +612,16 @@ func parseDetail(val any, entryID string) (*item, *readError) {
 		id = entryID
 	}
 	return &item{
-		entryID:          id,
-		receivedTime:     received,
-		size:             d.SizeBytes,
-		subject:          d.Subject,
-		senderName:       senderName,
-		senderEmail:      senderEmail,
-		to:               to,
-		transportHeaders: d.TransportHeaders,
-		body:             d.Body,
-		htmlBody:         htmlBody,
-		attachments:      atts,
+		entryID:      id,
+		receivedTime: received,
+		size:         d.SizeBytes,
+		subject:      d.Subject,
+		senderName:   senderName,
+		senderEmail:  senderEmail,
+		to:           to,
+		body:         d.Body,
+		htmlBody:     htmlBody,
+		attachments:  atts,
 	}, nil
 }
 

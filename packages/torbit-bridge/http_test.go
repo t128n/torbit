@@ -124,6 +124,21 @@ func TestAssertServerURL(t *testing.T) {
 	}
 }
 
+func TestRequestSurfacesABodyReadError(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Length", "100")
+		w.WriteHeader(200)
+		_, _ = w.Write([]byte("short")) // less than Content-Length, so the body read fails.
+	}))
+	defer server.Close()
+
+	h, _ := newHTTPClient()
+	rep := h.request(http.MethodGet, server.URL, map[string]string{}, "", nil)
+	if rep.err == nil {
+		t.Fatal("a truncated body must surface a read error, not be silently ignored")
+	}
+}
+
 func TestParseHTTPDate(t *testing.T) {
 	if parseHTTPDate("Fri, 04 Dec 2026 12:00:00 GMT") == nil {
 		t.Fatal("HTTP date must parse")

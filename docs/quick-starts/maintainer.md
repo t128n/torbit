@@ -31,4 +31,4 @@ Set-Location torbit
 ./scripts/package.ps1
 ```
 
-[`build.ps1`](../reference/scripts.md#buildps1) builds the web UI and `orbit.exe` (Go, without CGO), [`build-bridge.ps1`](../reference/scripts.md#build-bridgeps1) compiles `torbit-bridge.exe`, and [`package.ps1`](../reference/scripts.md#packageps1) writes `artifacts/torbit-windows-x86_64-<version>.zip` and `artifacts/SHA256SUMS`.
+[`build.ps1`](../reference/scripts.md#buildps1) builds the web UI and `orbit.exe` (Go, without CGO), [`build-bridge.ps1`](../reference/scripts.md#build-bridgeps1) compiles `torbit-bridge.exe`, and [`package.ps1`](../reference/scripts.md#packageps1) writes `artifacts/torbit-windows-x86_64-<version>.zip`, `artifacts/torbit-bridge-windows-x86_64-<version>.exe`, and `artifacts/SHA256SUMS`.

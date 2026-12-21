@@ -26,7 +26,7 @@ Start with the [documentation index](docs/README.md) and [GLOSSARY.md](GLOSSARY.
 
 ## Releases
 
-Tags are `torbit-v<upstream>+<overlay>`, for example `torbit-v0.6.0+1`. `VERSION` must match the tag without the `torbit-v` prefix.
+Tags are `torbit-v<upstream>+<overlay>`, for example `torbit-v0.6.0+1`. `VERSION` must match the tag without the `torbit-v` prefix. Releases before the rename to `torbit` (`0.3.0+1`–`0.4.1+2`) carry legacy `worbit-v*` tags.
 
 Each release contains:
 

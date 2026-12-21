@@ -28,6 +28,8 @@ if (-not $orbitVersion) {
     throw "could not read version from $webPackageJson"
 }
 
+# "target/release/" is the legacy Rust (Cargo) build output path, kept so
+# downstream scripts and docs don't have to change for the Go build.
 $binary = Join-Path $repo "target/release/orbit.exe"
 $binaryDir = Split-Path -Parent $binary
 

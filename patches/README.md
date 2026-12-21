@@ -182,6 +182,12 @@ plaintext token beside it, plus the enabled flag, live in the unmanaged `torbit_
 table, created at startup; a table created by the released 0009 gains the plaintext column
 idempotently at startup (SQLite and Postgres), and a legacy enabled poll rotates its token once,
 persisting hash + plaintext, on its first presenter tally retrieval (the old link then 404s).
+Storing `token_plain` beside `token_hash` is a deliberate decision, not an oversight (see
+[decisions.md](../docs/agents/wiki/decisions.md)): it is what lets the presenter tally always
+rebuild the participant link without asking the presenter to re-enable the poll. It means anyone
+with database read access (an admin, a backup, a leaked dump) can read a live poll's token
+directly, same as any other capability-link token stored for lookup; there is no additional
+hashing-at-rest for this value.
 Votes are rows created by a lazily seeded sentinel
 service user per workspace (suspended, random unusable password hash, `member` role — it cannot
 sign in, and `access.Require` does not check suspension, so `open()` accepts it); the internal

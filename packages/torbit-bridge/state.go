@@ -148,7 +148,7 @@ func parseTime(raw *string) *time.Time {
 
 func readConfigFrom(dir string) (*Config, error) {
 	path := filepath.Join(dir, "config.json")
-	raw, err := os.ReadFile(path)
+	raw, err := readFileShared(path)
 	if err != nil {
 		if os.IsNotExist(err) {
 			return nil, nil
@@ -178,7 +178,7 @@ func writeFileAtomic(path string, data []byte, perm os.FileMode) error {
 	if err := os.WriteFile(tmp, data, perm); err != nil {
 		return fmt.Errorf("write %s: %w", path, err)
 	}
-	if err := os.Rename(tmp, path); err != nil {
+	if err := renameReplacing(tmp, path); err != nil {
 		_ = os.Remove(tmp)
 		return fmt.Errorf("write %s: %w", path, err)
 	}
@@ -207,7 +207,7 @@ func writeConfig(cfg *Config) error {
 
 func readStateFrom(dir string) (State, error) {
 	path := filepath.Join(dir, "state.json")
-	raw, err := os.ReadFile(path)
+	raw, err := readFileShared(path)
 	if err != nil {
 		if os.IsNotExist(err) {
 			return newState(), nil

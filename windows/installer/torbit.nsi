@@ -54,7 +54,13 @@ ${StrRep}
 ${StrTrimNewLines}
 
 Name "Torbit"
-OutFile "torbit-setup-windows-x86_64-${VERSION}.exe"
+; makensis resolves a relative OutFile against this script's directory, not the caller's
+; working directory, so callers pass an absolute /DOUTFILE.
+!ifdef OUTFILE
+  OutFile "${OUTFILE}"
+!else
+  OutFile "torbit-setup-windows-x86_64-${VERSION}.exe"
+!endif
 InstallDir "$PROGRAMFILES64\Torbit"
 InstallDirRegKey HKLM "Software\Torbit" "InstallDir"
 RequestExecutionLevel admin

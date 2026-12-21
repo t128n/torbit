@@ -99,7 +99,7 @@ $installerName = "torbit-setup-windows-x86_64-$Version.exe"
 $installerExe = Join-Path $OutputDir $installerName
 Push-Location $OutputDir
 try {
-    & $makensisPath "/DVERSION=$Version" "/DORBIT_EXE=$binary" $installerScript
+    & $makensisPath "/DVERSION=$Version" "/DORBIT_EXE=$binary" "/DOUTFILE=$installerExe" $installerScript
     Assert-LastExitCode "makensis"
 } finally {
     Pop-Location

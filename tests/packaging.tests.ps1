@@ -46,8 +46,10 @@ if ($PSVersionTable.Platform -eq 'Unix' -or $env:OS -ne 'Windows_NT') {
                 Set-Content $fakeExe 'fake' -Encoding ascii
                 Push-Location $tmp
                 try {
-                    & $makensis.Source "/DVERSION=0.0.0-test" "/DORBIT_EXE=$fakeExe" (Join-Path $root 'windows/installer/torbit.nsi')
+                    $outFile = Join-Path $tmp 'torbit-nsis-test.exe'
+                    & $makensis.Source "/DVERSION=0.0.0-test" "/DORBIT_EXE=$fakeExe" "/DOUTFILE=$outFile" (Join-Path $root 'windows/installer/torbit.nsi')
                     Assert-True ($LASTEXITCODE -eq 0) "makensis exited $LASTEXITCODE"
+                    Assert-True (Test-Path $outFile) "makensis did not write $outFile"
                 } finally { Pop-Location }
             } finally { Remove-Item -Recurse -Force $tmp -ErrorAction SilentlyContinue }
         }

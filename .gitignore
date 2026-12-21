@@ -6,3 +6,6 @@ dist/
 *.env
 !*.env.example
 packages/torbit-bridge/torbit-bridge
+
+# Local makensis output
+windows/installer/*.exe

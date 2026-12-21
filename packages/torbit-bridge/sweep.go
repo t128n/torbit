@@ -30,6 +30,11 @@ type engine struct {
 	adapter     outlookAdapter
 	concurrency int
 	retryDelays []int
+	// adapterProvider, when set, resolves the adapter each delivery attempt
+	// uses. Production callers wire it to an mcpSession so a client that died
+	// since the last attempt is reconnected before a retry instead of reused.
+	// Tests leave it nil and every attempt uses adapter as-is.
+	adapterProvider func() (outlookAdapter, *mcpError)
 }
 
 func newEngine(h *httpClient, cfg *Config, signer *p256Signer, adapter outlookAdapter) *engine {
@@ -280,10 +285,25 @@ func (e *engine) deliverItems(st *State, pending []itemRef, log *sweepLog) deliv
 	return out
 }
 
+// attemptAdapter returns the adapter the next delivery attempt should use,
+// re-resolving it through adapterProvider when set so a retry after the MCP
+// process died gets a fresh, reconnected client instead of the dead one.
+func (e *engine) attemptAdapter() (outlookAdapter, *mcpError) {
+	if e.adapterProvider == nil {
+		return e.adapter, nil
+	}
+	return e.adapterProvider()
+}
+
 func (e *engine) runSweepJob(job sweepJob, events chan<- sweepEvent, stop <-chan struct{}, log *sweepLog) {
 	it := job.item
 	for attempt := 1; attempt <= maxAttempts; attempt++ {
-		r, err := sendItemWithLog(e.http, e.cfg, e.signer, it, e.adapter, log.printf)
+		adapter, adapterErr := e.attemptAdapter()
+		if adapterErr != nil {
+			events <- sweepEvent{kind: sweepDone, index: job.index, err: fmt.Errorf("%s", adapterErr.message)}
+			return
+		}
+		r, err := sendItemWithLog(e.http, e.cfg, e.signer, it, adapter, log.printf)
 		if err != nil {
 			events <- sweepEvent{kind: sweepDone, index: job.index, err: err}
 			return

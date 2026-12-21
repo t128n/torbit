@@ -127,7 +127,7 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw "torbit-bridge version failed" }
           & ./packages/torbit-bridge/dist/torbit-bridge.exe help | Out-Null
           if ($LASTEXITCODE -ne 0) { throw "torbit-bridge help failed" }
-          # The Go build has no Rune agent tooling, so `--list-scenes` must be refused fast
+          # The Go build has no agent tooling, so `--list-scenes` must be refused fast
           # instead of opening the UI and hanging on a headless runner (issue #49). Bounded,
           # so a regression fails this step instead of running it to the 30 minute limit.
           $probe = Start-Process -FilePath ./packages/torbit-bridge/dist/torbit-bridge.exe `

@@ -41,6 +41,22 @@ jobs:
         shell: pwsh
         run: ./scripts/apply.ps1
 
+      - name: Verify the bridge test vectors have not drifted
+        shell: pwsh
+        run: |
+          # patch 0005 copies tests/bridge-vectors.json into the patched tree; patches/README.md
+          # requires the two to stay byte-identical.
+          $repoCopy = "tests/bridge-vectors.json"
+          $patchedCopy = ".work/orbit/server/internal/mailbridge/testdata/bridge-vectors.json"
+          if (-not (Test-Path -LiteralPath $patchedCopy)) {
+            throw "$patchedCopy is missing after applying the patch series"
+          }
+          $repoHash = (Get-FileHash -LiteralPath $repoCopy -Algorithm SHA256).Hash
+          $patchedHash = (Get-FileHash -LiteralPath $patchedCopy -Algorithm SHA256).Hash
+          if ($repoHash -ne $patchedHash) {
+            throw "$patchedCopy differs from $repoCopy; keep them identical (see patches/README.md)"
+          }
+
       - uses: actions/setup-go@v5
         with:
           go-version: '1.27.3'

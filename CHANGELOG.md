@@ -1,18 +1,31 @@
 # Changelog
 
+> **Note:** `0.4.1+7` was never used — a patch-numbering collision with a parallel branch bumped `0.4.1+6` straight to `0.4.1+8` (`69afdc5`). `0.4.1+8` and `0.4.1+10` shipped straight to `main` without a git tag. Releases before the rename to `torbit` (`0.3.0+1`–`0.4.1+2`) carry legacy `worbit-v*` tags; see [Upgrade and rollback](docs/guides/upgrade.md).
+
+## 0.6.0+6
+
+- Include single-occurrence words in poll tallies: lower the `words` threshold from count ≥ 2 to count ≥ 1 so small cohorts don't get an empty word cloud; raw answers stay excluded (patch 0009, issue #62, PR #63).
+
+## 0.6.0+5
+
+- Reuse one `msoutlook-mcp` client in the desktop UI for health probes and sweeps instead of spawning it per call; it reconnects when the process dies or a call fails and resets on unenroll (PR #57).
+- Bound sweep delivery concurrency to 4 workers and batch `state.json`/`bridge.log` writes per sweep instead of per item; serialize `mcpClient.call` because the stdio JSON-RPC stream is single-flight (PR #59).
+- Start `torbit-bridge` hidden in the tray (`Hidden` + `SkipTaskbar`, no Dock icon on macOS) and show it only from the tray or a second launch; redesign the native UI with a sidebar, status hero, and grouped diagnostics (PR #60).
+
+## 0.6.0+4
+
+- Add a persistent presenter participant link, a Bearer-token + scoped-CORS tally route, and aggregated `words` tallies for free-text poll questions (patch 0009 amendment, issue #54, PR #55).
+
 ## 0.6.0+3
 
 - Add patch `0009`: public token poll mode for form views (issue #52). A teamspace database form can be opened as a capability-link poll — no account needed, votes stored under a sentinel "Poll respondent (no account)" user, one vote per voter (client UUIDv7, hashed server-side), 30 votes/hour per voter, presenter tally shows counts only. Undocumented routes, no OpenAPI or migration changes.
 
-## Unreleased
+## 0.6.0+2
 
 - Rebuild `torbit-bridge` in Go with [mygo](https://github.com/egoist/mygo) native UI and tray, replacing Rust + Rune. Every command, the sweep engine, `msoutlook-mcp` stdio client, enrollment, `torbit-bridge-v1` signing, install/auto-start, upgrades and diagnostics are ported. `config.json`, `state.json`, keys and their locations stay compatible, so enrolled PCs upgrade in place.
 - Drop Rust from the bridge: remove `Cargo.toml`, `Cargo.lock`, `src/` and `rust-toolchain.toml`; `.mise.toml` pins Go `1.27.3`. Bridge CI runs `go vet`/`go test`/`go build` on macOS and Windows and still requires `--list-scenes` to exit 2.
 - `scripts/build-bridge.ps1` cross-compiles the bridge with Go (`CGO_ENABLED=0`, `-trimpath`) and stamps `main.Version` from `VERSION` without the overlay suffix.
-- Cut `torbit-bridge` build time: 540 → 511 locked dependencies and a 3.1 GB → 2.3 GB dev target dir, via `debug = "line-tables-only"` for the dev/test profiles and a trimmed Rune feature set (no SVG/AVIF/Ogg/Hunspell, which the bridge never renders).
-- Run the Windows bridge tests with `cargo test --release` so CI compiles the Rune/wgpu tree once instead of once per profile, and pass `--locked` in `build-bridge.ps1`.
-- Stop `torbit-bridge --list-scenes` and Rune's other agent-tooling flags from opening the desktop UI in a release build: `main` refuses them with exit 2, `--features tooling` keeps them available, and both Windows workflows probe the release binary under a 30 s bound. This is the hang that stalled Windows CI for 47 minutes (issue #49).
-- Pin Rust `1.98.1` for the whole repo in `rust-toolchain.toml` (and `.mise.toml` for mise) instead of relying on the developer's default toolchain.
+- Stop `torbit-bridge --list-scenes` and other agent-tooling flags from opening the desktop UI in a release build: `main` refuses them with exit 2. This is the hang that stalled Windows CI for 47 minutes (issue #49).
 
 ## 0.6.0+1
 
@@ -137,6 +150,20 @@
 - Releases carry `torbit-bridge-windows-x86_64-<version>.exe` and its checksum in
   `SHA256SUMS`; `scripts/build-bridge.ps1` builds it, and CI tests and smoke-tests it on Windows.
 
+## 0.4.1+4
+
+- Rewrite the Outlook bridge in Go as `torbit-bridge.exe`, replacing `bridge.ps1`/
+  `TorbitBridge.psm1`, with a native Windows Service worker and `setup`, `doctor`,
+  `install`, `uninstall`, `upgrade`, `enroll`, `revoke`, `status`, `run`, `backfill`,
+  `start`, `stop`, `logs` and `version` commands. Config, state, CNG key names and
+  the wire format are unchanged. (Superseded by the TypeScript/Bun rewrite in
+  `0.4.1+5`.)
+- Rename the bridge wire format from `worbit-bridge-v1` to `torbit-bridge-v1` and
+  `X-Torbit-*` headers; old bridges and the new server reject each other, but
+  enrollment is unaffected.
+- Remove the remaining `worbit` names from the bridge: drop the `WORBIT_BRIDGE_HOME`/
+  `Worbit\Bridge` fallbacks and the legacy "Worbit Bridge" task cleanup.
+
 ## 0.4.1+3
 
 - Rename the project from worbit to torbit ("Torben's Orbit"). Release artifacts are
@@ -178,6 +205,22 @@
   operations docs) and update the proxy test for the new `issuer` field.
 - Keep Windows path separators in the write-lock call-site tag, so the upstream
   `write_lock` unit test passes on Windows (patch 0001).
+
+## 0.3.0+6
+
+- Version bump only; no functional change (`37367b5`).
+
+## 0.3.0+5
+
+- Add the manual GitHub App registration endpoint
+  (`POST /api/v1/workspaces/{workspace_id}/github/manual-registration`) for
+  GitHub Enterprise and personal-account setups where the manifest flow is
+  unavailable.
+
+## 0.3.0+4
+
+- Add outbound system proxy support (`#2`). Dropped at the `v0.5.1` rebase
+  once Go's default transport read the proxy variables itself; see `0.6.0+1`.
 
 ## 0.3.0+3
 

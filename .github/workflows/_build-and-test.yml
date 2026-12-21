@@ -89,9 +89,9 @@ jobs:
             # tests fail intermittently and TestGoldenTlsHandshakes (openssl s_client) hangs
             # on non-Linux hosts.
             $module = 'github.com/coollabsio/orbit/server/internal'
-            # The import tests hit SQLITE_BUSY on this runner while other packages ran beside
-            # them (run 48011260291), so they run on their own.
-            $serial = @("$module/notion", "$module/orbitimport")
+            # These hit SQLITE_BUSY or timing failures on this runner while other packages ran
+            # beside them (runs 48011260291, 50908862190, 50920578284), so they run on their own.
+            $serial = @("$module/notion", "$module/orbitimport", "$module/obsidian", "$module/mailstore")
             $excluded = @("$module/mail/smtp") + $serial
             $packages = @(go list ./server/... | Where-Object { $excluded -notcontains $_ })
             if ($LASTEXITCODE -ne 0 -or $packages.Count -eq 0) { throw "go list failed" }

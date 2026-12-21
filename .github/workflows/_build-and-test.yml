@@ -95,8 +95,20 @@ jobs:
             $excluded = @("$module/mail/smtp") + $serial
             $packages = @(go list ./server/... | Where-Object { $excluded -notcontains $_ })
             if ($LASTEXITCODE -ne 0 -or $packages.Count -eq 0) { throw "go list failed" }
-            go test @packages
-            if ($LASTEXITCODE -ne 0) { throw "go test failed" }
+            # Upstream SQLite-backed tests fail intermittently (SQLITE_BUSY, timeouts) when many
+            # packages run at once on this runner; a different package each time (runs
+            # 50908862190, 50920578284, 50924116421). Rerun only the failed packages once, on
+            # their own; a package that fails again still fails the gate.
+            go test @packages | Tee-Object -Variable testOutput
+            if ($LASTEXITCODE -ne 0) {
+              $failed = @($testOutput | ForEach-Object { "$_" } |
+                Where-Object { $_ -match '^FAIL\s+(\S+)\s' } |
+                ForEach-Object { ($_ -split '\s+')[1] } | Sort-Object -Unique)
+              if ($failed.Count -eq 0) { throw "go test failed without a failing package (build error?)" }
+              Write-Host "Rerunning failed packages on their own: $($failed -join ', ')"
+              go test -p 1 -count=1 @failed
+              if ($LASTEXITCODE -ne 0) { throw "go test failed on rerun" }
+            }
             go test -p 1 @serial
             if ($LASTEXITCODE -ne 0) { throw "serial go test failed" }
           } finally {

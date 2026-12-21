@@ -4,6 +4,8 @@ import (
 	"io"
 	"net/http"
 	"net/http/httptest"
+	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -315,6 +317,60 @@ func TestSweepAbortsWithoutSkippingOnNonRevoked401(t *testing.T) {
 	}
 	if len(state.Pending) != 0 {
 		t.Fatalf("pending must be untouched by an aborted sweep: %+v", state.Pending)
+	}
+}
+
+func TestSweepSkipsWhenAnotherSweepHoldsTheLock(t *testing.T) {
+	dir := tempDir(t)
+	if err := os.WriteFile(filepath.Join(dir, "sweep.lock"), []byte("999999\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	_, signer, _ := testSigner(t)
+	h, _ := newHTTPClient()
+	adapter := newFakeAdapter(fakeItems("item-0"))
+	eng := newEngine(h, &Config{Server: "https://example.invalid", DeviceID: "dev-1"}, signer, adapter)
+
+	res, err := eng.sweep(time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC), true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.seen != 0 || res.delivered != 0 {
+		t.Fatalf("a locked sweep must be skipped, not run: %+v", res)
+	}
+	if adapter.readCount("item-0") != 0 {
+		t.Fatal("a locked sweep must not touch mail")
+	}
+}
+
+func TestSweepReclaimsAStaleLock(t *testing.T) {
+	dir := tempDir(t)
+	lockPath := filepath.Join(dir, "sweep.lock")
+	if err := os.WriteFile(lockPath, []byte("1\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	old := time.Now().Add(-2 * sweepLockMaxAge)
+	if err := os.Chtimes(lockPath, old, old); err != nil {
+		t.Fatal(err)
+	}
+	_, signer, _ := testSigner(t)
+	h, _ := newHTTPClient()
+	adapter := newFakeAdapter(fakeItems("item-0"))
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.ReadAll(r.Body)
+		w.WriteHeader(200)
+	}))
+	defer server.Close()
+	eng := newEngine(h, &Config{Server: server.URL, DeviceID: "dev-1"}, signer, adapter)
+
+	res, err := eng.sweep(time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC), true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if res.seen != 1 || res.delivered != 1 {
+		t.Fatalf("a stale lock must be reclaimed and the sweep must run: %+v", res)
+	}
+	if _, statErr := os.Stat(lockPath); !os.IsNotExist(statErr) {
+		t.Fatal("the lock must be released after the sweep")
 	}
 }
 

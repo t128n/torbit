@@ -170,6 +170,21 @@ func readConfig() (*Config, error) {
 	return readConfigFrom(dir)
 }
 
+// writeFileAtomic writes to a temp file next to path and renames it into
+// place, so a reader never observes a truncated or partially written file and
+// a crash mid-write leaves the previous content intact.
+func writeFileAtomic(path string, data []byte, perm os.FileMode) error {
+	tmp := fmt.Sprintf("%s.%d.tmp", path, os.Getpid())
+	if err := os.WriteFile(tmp, data, perm); err != nil {
+		return fmt.Errorf("write %s: %w", path, err)
+	}
+	if err := os.Rename(tmp, path); err != nil {
+		_ = os.Remove(tmp)
+		return fmt.Errorf("write %s: %w", path, err)
+	}
+	return nil
+}
+
 func writeConfigTo(dir string, cfg *Config) error {
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return fmt.Errorf("create %s: %w", dir, err)
@@ -179,10 +194,7 @@ func writeConfigTo(dir string, cfg *Config) error {
 	if err != nil {
 		return fmt.Errorf("serialize config: %w", err)
 	}
-	if err := os.WriteFile(path, data, 0o644); err != nil {
-		return fmt.Errorf("write %s: %w", path, err)
-	}
-	return nil
+	return writeFileAtomic(path, data, 0o644)
 }
 
 func writeConfig(cfg *Config) error {
@@ -241,10 +253,7 @@ func writeStateTo(dir string, st *State) error {
 	if err != nil {
 		return fmt.Errorf("serialize state: %w", err)
 	}
-	if err := os.WriteFile(path, data, 0o644); err != nil {
-		return fmt.Errorf("write %s: %w", path, err)
-	}
-	return nil
+	return writeFileAtomic(path, data, 0o644)
 }
 
 func updateStateIn(dir string, mutate func(*State)) error {
@@ -323,6 +332,52 @@ func readRecentLogs(limit int) []string {
 	out := make([]string, len(lines)-start)
 	copy(out, lines[start:])
 	return out
+}
+
+// sweepLockMaxAge is how old sweep.lock can get before a new sweep treats it
+// as left behind by a crashed process rather than a live one.
+const sweepLockMaxAge = 10 * time.Minute
+
+// sweepLock is an acquired sweep.lock; release it to let another sweep run.
+type sweepLock struct {
+	path string
+}
+
+func (l *sweepLock) release() {
+	if l == nil {
+		return
+	}
+	_ = os.Remove(l.path)
+}
+
+// acquireSweepLock makes the tray, `run`, and any second tray or run take
+// turns sweeping the same data directory: it never blocks, returning
+// acquired=false when another live process already holds the lock so the
+// caller can skip this sweep instead of waiting for it. A lock older than
+// sweepLockMaxAge is reclaimed as left behind by a process that crashed
+// mid-sweep.
+func acquireSweepLock(dir string) (lock *sweepLock, acquired bool, err error) {
+	path := filepath.Join(dir, "sweep.lock")
+	for attempt := 0; attempt < 2; attempt++ {
+		f, openErr := os.OpenFile(path, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o644)
+		if openErr == nil {
+			_, _ = fmt.Fprintf(f, "%d\n", os.Getpid())
+			_ = f.Close()
+			return &sweepLock{path: path}, true, nil
+		}
+		if !os.IsExist(openErr) {
+			return nil, false, fmt.Errorf("create %s: %w", path, openErr)
+		}
+		info, statErr := os.Stat(path)
+		if statErr != nil {
+			continue // the lock disappeared between OpenFile and Stat; retry once.
+		}
+		if time.Since(info.ModTime()) < sweepLockMaxAge {
+			return nil, false, nil
+		}
+		_ = os.Remove(path)
+	}
+	return nil, false, nil
 }
 
 func stringPtr(s string) *string { return &s }

@@ -108,6 +108,20 @@ func (e *engine) retryDelay(attempt int) time.Duration {
 }
 
 func (e *engine) sweep(since time.Time, trackPending bool) (sweepResult, error) {
+	dir, err := dataDir()
+	if err != nil {
+		return sweepResult{}, err
+	}
+	lock, acquired, err := acquireSweepLock(dir)
+	if err != nil {
+		return sweepResult{}, err
+	}
+	if !acquired {
+		logf("sweep skipped: another sweep is already running")
+		return sweepResult{}, nil
+	}
+	defer lock.release()
+
 	st, err := readState()
 	if err != nil {
 		return sweepResult{}, err

@@ -64,7 +64,7 @@ Verifies that the entire [patch series](../learn/index.md#the-unvendored-overlay
 Applies (or reverses) the [patch series](../learn/index.md#the-unvendored-overlay) in `.work/orbit`.
 
 - `-RepoPath`: Orbit checkout directory (default `.work/orbit`).
-- `-Reverse`: Reverse the series in reverse order.
+- `-Reverse`: Unapply the series, last patch first.
 - `-SkipVerify`: Skip running [`verify.ps1`](#verifyps1) first.
 
 ### `build.ps1`

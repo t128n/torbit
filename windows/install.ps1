@@ -9,10 +9,18 @@ param(
     [string]$EnvFile,
     [string]$Account,
     [string]$Password,
+    [System.Management.Automation.PSCredential]$Credential,
     [switch]$NoStart
 )
 
 $ErrorActionPreference = "Stop"
+
+if (-not $Credential -and $Account -and $Password) {
+    $Credential = [System.Management.Automation.PSCredential]::new($Account, (ConvertTo-SecureString $Password -AsPlainText -Force))
+}
+if ($Credential -and -not $Account) {
+    $Account = $Credential.UserName
+}
 
 function Assert-Administrator {
     $identity = [Security.Principal.WindowsIdentity]::GetCurrent()
@@ -250,12 +258,21 @@ Write-Host "Registering the $ServiceName service"
 Assert-ExitCode "orbit service install"
 
 if ($Account) {
-    if ($Password) {
-        & sc.exe config $ServiceName obj= "$Account" password= "$Password" | Out-Null
-    } else {
-        & sc.exe config $ServiceName obj= "$Account" | Out-Null
+    Write-Host "Setting the $ServiceName service logon account to $Account"
+    # Go through CIM instead of `sc.exe config ... password= "$Password"`: a plain-text
+    # password on a command line is visible to any process enumerating argv on the box.
+    $service = Get-CimInstance -ClassName Win32_Service -Filter "Name='$ServiceName'"
+    if (-not $service) {
+        throw "service $ServiceName not found for CIM account configuration"
     }
-    Assert-ExitCode "sc.exe config $ServiceName"
+    $changeArgs = @{ StartName = $Account }
+    if ($Credential) {
+        $changeArgs.StartPassword = $Credential.GetNetworkCredential().Password
+    }
+    $result = Invoke-CimMethod -InputObject $service -MethodName Change -Arguments $changeArgs
+    if ($result.ReturnValue -ne 0) {
+        throw "Win32_Service.Change for $ServiceName failed with return code $($result.ReturnValue)"
+    }
 }
 
 if (-not $NoStart) {

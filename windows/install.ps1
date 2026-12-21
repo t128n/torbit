@@ -9,10 +9,18 @@ param(
     [string]$EnvFile,
     [string]$Account,
     [string]$Password,
+    [System.Management.Automation.PSCredential]$Credential,
     [switch]$NoStart
 )
 
 $ErrorActionPreference = "Stop"
+
+if (-not $Credential -and $Account -and $Password) {
+    $Credential = [System.Management.Automation.PSCredential]::new($Account, (ConvertTo-SecureString $Password -AsPlainText -Force))
+}
+if ($Credential -and -not $Account) {
+    $Account = $Credential.UserName
+}
 
 function Assert-Administrator {
     $identity = [Security.Principal.WindowsIdentity]::GetCurrent()
@@ -42,8 +50,14 @@ function Set-DirectoryAcl {
 }
 
 function Set-FileAclReadOnly {
-    param([string]$Path)
-    & icacls.exe $Path /inheritance:r /grant:r "*S-1-5-18:R" "*S-1-5-32-544:R" | Out-Null
+    param(
+        [string]$Path,
+        # Administrators need to overwrite this file on reinstall (e.g. a new -EnvFile);
+        # the service account itself only ever reads it.
+        [switch]$AdminFullControl
+    )
+    $adminRights = if ($AdminFullControl) { "F" } else { "R" }
+    & icacls.exe $Path /inheritance:r /grant:r "*S-1-5-18:R" "*S-1-5-32-544:${adminRights}" | Out-Null
     Assert-ExitCode "icacls $Path"
     if ($Account) {
         & icacls.exe $Path /grant:r "${Account}:R" | Out-Null
@@ -90,10 +104,10 @@ function Get-EnvFileValue {
 
 Assert-Administrator
 
-$Source = (Resolve-Path $Source).Path
 if (-not (Test-Path $Source)) {
     throw "orbit.exe not found at $Source"
 }
+$Source = (Resolve-Path $Source).Path
 
 New-Item -ItemType Directory -Force $InstallDir, $DataDir | Out-Null
 foreach ($dir in @("data", "backups", "logs", "config")) {
@@ -177,7 +191,7 @@ if ($null -eq $AppKeyValue) {
     }
 }
 
-Set-FileAclReadOnly $ConfigPath
+Set-FileAclReadOnly $ConfigPath -AdminFullControl
 
 # Optional bridge device registry. The feature is on only when the env file sets
 # ORBIT_MAIL_BRIDGE_REGISTRY_PATH. The service writes the file (a temporary file
@@ -244,12 +258,21 @@ Write-Host "Registering the $ServiceName service"
 Assert-ExitCode "orbit service install"
 
 if ($Account) {
-    if ($Password) {
-        & sc.exe config $ServiceName obj= "$Account" password= "$Password" | Out-Null
-    } else {
-        & sc.exe config $ServiceName obj= "$Account" | Out-Null
+    Write-Host "Setting the $ServiceName service logon account to $Account"
+    # Go through CIM instead of `sc.exe config ... password= "$Password"`: a plain-text
+    # password on a command line is visible to any process enumerating argv on the box.
+    $service = Get-CimInstance -ClassName Win32_Service -Filter "Name='$ServiceName'"
+    if (-not $service) {
+        throw "service $ServiceName not found for CIM account configuration"
     }
-    Assert-ExitCode "sc.exe config $ServiceName"
+    $changeArgs = @{ StartName = $Account }
+    if ($Credential) {
+        $changeArgs.StartPassword = $Credential.GetNetworkCredential().Password
+    }
+    $result = Invoke-CimMethod -InputObject $service -MethodName Change -Arguments $changeArgs
+    if ($result.ReturnValue -ne 0) {
+        throw "Win32_Service.Change for $ServiceName failed with return code $($result.ReturnValue)"
+    }
 }
 
 if (-not $NoStart) {

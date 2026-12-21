@@ -5,17 +5,13 @@ on:
     tags: ["torbit-v*"]
 
 permissions:
-  contents: write
+  contents: read
 
 jobs:
-  release:
+  check-tag:
     runs-on: windows-latest
     steps:
-      - uses: actions/checkout@v4
-
-      - name: Keep patch files LF
-        shell: pwsh
-        run: git config --global core.autocrlf false
+      - uses: actions/checkout@eef61447b9ff4aafe5dcd4e0bbf5d482be7e7871 # v4.2.1
 
       - name: Check the tag against VERSION
         shell: pwsh
@@ -26,105 +22,22 @@ jobs:
             throw "tag '$env:GITHUB_REF_NAME' does not match VERSION; expected '$expected'"
           }
 
-      - uses: oven-sh/setup-bun@v2
+  build:
+    needs: check-tag
+    uses: ./.github/workflows/_build-and-test.yml
+
+  publish:
+    needs: build
+    runs-on: windows-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@eef61447b9ff4aafe5dcd4e0bbf5d482be7e7871 # v4.2.1
+
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
         with:
-          bun-version: 1.4.4
-
-      - name: Bootstrap upstream
-        shell: pwsh
-        run: ./scripts/bootstrap.ps1
-
-      - name: Verify patch series
-        shell: pwsh
-        run: ./scripts/verify.ps1
-
-      - name: Apply patch series
-        shell: pwsh
-        run: ./scripts/apply.ps1
-
-      - uses: actions/setup-go@v5
-        with:
-          go-version: '1.27.3'
-          cache-dependency-path: .work/orbit/go.sum
-
-      - name: Build
-        shell: pwsh
-        run: ./scripts/build.ps1
-
-      - name: Test the web patches
-        shell: pwsh
-        run: |
-          Push-Location .work/orbit/apps/web
-          try {
-            # Run Torbit's web unit tests directly; untouched upstream Orbit v0.6.0
-            # has pre-existing failures in apps/web tests (e.g. wire.test.ts, BillingPage.test.tsx).
-            bun test src/app/forkNoticeState.test.ts
-            if ($LASTEXITCODE -ne 0) { throw "web patch tests failed" }
-          } finally {
-            Pop-Location
-          }
-
-      - name: Test the Go server
-        shell: pwsh
-        run: |
-          Push-Location .work/orbit
-          $env:CGO_ENABLED = "0"
-          try {
-            # Exclude upstream server/internal/mail/smtp: without any torbit patch its session
-            # tests fail intermittently and TestGoldenTlsHandshakes (openssl s_client) hangs
-            # on non-Linux hosts.
-            $module = 'github.com/coollabsio/orbit/server/internal'
-            # The import tests hit SQLITE_BUSY on this runner while other packages ran beside
-            # them (run 48011260291), so they run on their own.
-            $serial = @("$module/notion", "$module/orbitimport")
-            $excluded = @("$module/mail/smtp") + $serial
-            $packages = @(go list ./server/... | Where-Object { $excluded -notcontains $_ })
-            if ($LASTEXITCODE -ne 0 -or $packages.Count -eq 0) { throw "go list failed" }
-            go test @packages
-            if ($LASTEXITCODE -ne 0) { throw "go test failed" }
-            go test -p 1 @serial
-            if ($LASTEXITCODE -ne 0) { throw "serial go test failed" }
-          } finally {
-            Remove-Item Env:CGO_ENABLED -ErrorAction SilentlyContinue
-            Pop-Location
-          }
-
-      - name: Smoke test the binary
-        shell: pwsh
-        run: ./tests/smoke.ps1
-
-      - uses: actions/setup-go@v5
-        with:
-          go-version: '1.27.3'
-          cache-dependency-path: packages/torbit-bridge/go.sum
-
-      - name: Test and build the Outlook bridge
-        shell: pwsh
-        timeout-minutes: 30
-        run: |
-          Push-Location packages/torbit-bridge
-          try {
-            go test ./...
-            if ($LASTEXITCODE -ne 0) { throw "bridge tests failed" }
-          } finally { Pop-Location }
-          ./scripts/build-bridge.ps1
-          & ./packages/torbit-bridge/dist/torbit-bridge.exe version
-          if ($LASTEXITCODE -ne 0) { throw "torbit-bridge version failed" }
-          # The Go build has no Rune agent tooling: `--list-scenes` must be refused fast, not
-          # open the UI and hang (issue #49).
-          $probe = Start-Process -FilePath ./packages/torbit-bridge/dist/torbit-bridge.exe `
-            -ArgumentList '--list-scenes' -NoNewWindow -PassThru
-          if (-not $probe.WaitForExit(30000)) {
-            $probe.Kill()
-            throw "torbit-bridge --list-scenes hung on a release build"
-          }
-          if ($probe.ExitCode -ne 2) {
-            throw "torbit-bridge --list-scenes must exit 2 (no agent tooling)"
-          }
-
-      - name: Package
-        shell: pwsh
-        run: ./scripts/package.ps1
+          name: torbit-windows
+          path: artifacts
 
       - name: Publish the release
         shell: pwsh

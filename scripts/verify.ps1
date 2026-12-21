@@ -24,13 +24,13 @@ try {
     # Check the series cumulatively against HEAD, without touching the working tree.
     Invoke-Git $repo read-tree HEAD
     foreach ($name in $patches) {
-        $patch = Join-Path $script:TorbitRoot "patches" $name
+        $patch = Join-Path (Join-Path $script:TorbitRoot "patches") $name
         if (-not (Test-Path $patch)) {
             throw "patches/series lists $name, but the file does not exist"
         }
         Write-Step "Checking $name"
         & git -C $repo apply --cached --whitespace=nowarn $patch
-        Assert-LastExitCode "git apply --check $name"
+        Assert-LastExitCode "git apply --cached $name"
     }
 } finally {
     if ($null -eq $previousIndex) {

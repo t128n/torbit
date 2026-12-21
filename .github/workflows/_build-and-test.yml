@@ -1,0 +1,225 @@
+name: build and test
+
+on:
+  workflow_call:
+
+permissions:
+  contents: read
+
+jobs:
+  docs:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@eef61447b9ff4aafe5dcd4e0bbf5d482be7e7871 # v4.2.1
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+        with:
+          bun-version: 1.4.4
+      - run: bun scripts/check-docs.ts
+
+  windows:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@eef61447b9ff4aafe5dcd4e0bbf5d482be7e7871 # v4.2.1
+
+      - name: Keep patch files LF
+        shell: pwsh
+        run: git config --global core.autocrlf false
+
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2.2.0
+        with:
+          bun-version: 1.4.4
+
+      - name: Bootstrap upstream
+        shell: pwsh
+        run: ./scripts/bootstrap.ps1
+
+      - name: Verify patch series
+        shell: pwsh
+        run: ./scripts/verify.ps1
+
+      - name: Apply patch series
+        shell: pwsh
+        run: ./scripts/apply.ps1
+
+      - name: Verify the bridge test vectors have not drifted
+        shell: pwsh
+        run: |
+          # patch 0005 copies tests/bridge-vectors.json into the patched tree; patches/README.md
+          # requires the two to stay byte-identical.
+          $repoCopy = "tests/bridge-vectors.json"
+          $patchedCopy = ".work/orbit/server/internal/mailbridge/testdata/bridge-vectors.json"
+          if (-not (Test-Path -LiteralPath $patchedCopy)) {
+            throw "$patchedCopy is missing after applying the patch series"
+          }
+          $repoHash = (Get-FileHash -LiteralPath $repoCopy -Algorithm SHA256).Hash
+          $patchedHash = (Get-FileHash -LiteralPath $patchedCopy -Algorithm SHA256).Hash
+          if ($repoHash -ne $patchedHash) {
+            throw "$patchedCopy differs from $repoCopy; keep them identical (see patches/README.md)"
+          }
+
+      - uses: actions/setup-go@d35c59abb061a4a6fb18e82ac0862c26744d6ab5 # v5.5.0
+        with:
+          go-version: '1.27.3'
+          cache-dependency-path: .work/orbit/go.sum
+
+      - name: Build
+        shell: pwsh
+        run: ./scripts/build.ps1
+
+      - name: Test the web patches
+        shell: pwsh
+        run: |
+          Push-Location .work/orbit/apps/web
+          try {
+            # Run Torbit's web unit tests directly; untouched upstream Orbit v0.6.0
+            # has pre-existing failures in apps/web tests (e.g. wire.test.ts, BillingPage.test.tsx).
+            bun test src/app/forkNoticeState.test.ts src/features/docs/database/PollPresenter.test.tsx src/features/docs/database/pollApi.test.ts
+            if ($LASTEXITCODE -ne 0) { throw "web patch tests failed" }
+          } finally {
+            Pop-Location
+          }
+
+      - name: Test the Go server
+        shell: pwsh
+        run: |
+          Push-Location .work/orbit
+          $env:CGO_ENABLED = "0"
+          try {
+            # Exclude upstream server/internal/mail/smtp: without any torbit patch its session
+            # tests fail intermittently and TestGoldenTlsHandshakes (openssl s_client) hangs
+            # on non-Linux hosts.
+            $module = 'github.com/coollabsio/orbit/server/internal'
+            # The import tests hit SQLITE_BUSY on this runner while other packages ran beside
+            # them (run 48011260291), so they run on their own.
+            $serial = @("$module/notion", "$module/orbitimport")
+            $excluded = @("$module/mail/smtp") + $serial
+            $packages = @(go list ./server/... | Where-Object { $excluded -notcontains $_ })
+            if ($LASTEXITCODE -ne 0 -or $packages.Count -eq 0) { throw "go list failed" }
+            go test @packages
+            if ($LASTEXITCODE -ne 0) { throw "go test failed" }
+            go test -p 1 @serial
+            if ($LASTEXITCODE -ne 0) { throw "serial go test failed" }
+          } finally {
+            Remove-Item Env:CGO_ENABLED -ErrorAction SilentlyContinue
+            Pop-Location
+          }
+
+      - name: Smoke test the binary
+        shell: pwsh
+        run: ./tests/smoke.ps1
+
+      - uses: actions/setup-go@d35c59abb061a4a6fb18e82ac0862c26744d6ab5 # v5.5.0
+        with:
+          go-version: '1.27.3'
+          cache-dependency-path: packages/torbit-bridge/go.sum
+
+      - name: Build and test the Outlook bridge
+        shell: pwsh
+        timeout-minutes: 30
+        run: |
+          Push-Location packages/torbit-bridge
+          try {
+            go test ./...
+            if ($LASTEXITCODE -ne 0) { throw "bridge tests failed" }
+          } finally { Pop-Location }
+          ./scripts/build-bridge.ps1
+          & ./packages/torbit-bridge/dist/torbit-bridge.exe version
+          if ($LASTEXITCODE -ne 0) { throw "torbit-bridge version failed" }
+          & ./packages/torbit-bridge/dist/torbit-bridge.exe help | Out-Null
+          if ($LASTEXITCODE -ne 0) { throw "torbit-bridge help failed" }
+          # The Go build has no agent tooling, so `--list-scenes` must be refused fast
+          # instead of opening the UI and hanging on a headless runner (issue #49). Bounded,
+          # so a regression fails this step instead of running it to the 30 minute limit.
+          $probe = Start-Process -FilePath ./packages/torbit-bridge/dist/torbit-bridge.exe `
+            -ArgumentList '--list-scenes' -NoNewWindow -PassThru
+          if (-not $probe.WaitForExit(30000)) {
+            $probe.Kill()
+            throw "torbit-bridge --list-scenes hung on a release build"
+          }
+          if ($probe.ExitCode -ne 2) {
+            throw "torbit-bridge --list-scenes must exit 2 (no agent tooling)"
+          }
+
+      - name: Package
+        shell: pwsh
+        run: ./scripts/package.ps1
+
+      - name: Packaging tests
+        shell: pwsh
+        run: ./tests/packaging.tests.ps1
+
+      # Run this step with Windows PowerShell 5.1, the shell on a stock Windows
+      # Server, so install.ps1 stays compatible there. The installer creates the
+      # app key too, which exercises the first-run path.
+      - name: Native service install/start/stop test
+        shell: powershell
+        run: |
+          $install = Join-Path $env:ProgramFiles "TorbitTest"
+          $data = Join-Path $env:ProgramData "TorbitTest"
+          New-Item -ItemType Directory -Force $data | Out-Null
+          $envFile = Join-Path $data "test.env"
+          @"
+          ORBIT_ENV=development
+          ORBIT_BIND=127.0.0.1
+          ORBIT_PORT=18080
+          ORBIT_DATABASE_PATH=$data\data\orbit.sqlite
+          ORBIT_ATTACHMENTS_PATH=$data\data\attachments
+          ORBIT_BACKUPS_PATH=$data\backups
+          ORBIT_APP_KEY_FILE=$data\app.key
+          ORBIT_LOG_FILE=$data\logs\orbit.log
+          "@ | Set-Content $envFile
+
+          ./windows/install.ps1 `
+            -Source ./.work/orbit/target/release/orbit.exe `
+            -InstallDir $install `
+            -DataDir $data `
+            -ServiceName TorbitTest `
+            -EnvFile $envFile
+
+          $appKey = Join-Path $data "app.key"
+          if (-not (Test-Path -LiteralPath $appKey)) {
+            throw "install.ps1 did not create $appKey"
+          }
+
+          $deadline = (Get-Date).AddSeconds(60)
+          do {
+            Start-Sleep -Seconds 2
+            try {
+              $response = Invoke-WebRequest http://127.0.0.1:18080/health/live -UseBasicParsing -TimeoutSec 5
+              if ($response.StatusCode -eq 200) { break }
+            } catch {
+              if ((Get-Date) -gt $deadline) {
+                Get-Content (Join-Path $data "logs/orbit.log") -Tail 200 -ErrorAction SilentlyContinue
+                throw
+              }
+            }
+          } while ((Get-Date) -lt $deadline)
+
+          if ($response.StatusCode -ne 200) {
+            Get-Content (Join-Path $data "logs/orbit.log") -Tail 200 -ErrorAction SilentlyContinue
+            throw "health check did not return 200"
+          }
+
+          Stop-Service TorbitTest
+          (Get-Service TorbitTest).WaitForStatus("Stopped", [TimeSpan]::FromSeconds(30))
+
+      - name: Remove the test service
+        if: always()
+        shell: pwsh
+        run: |
+          $install = Join-Path $env:ProgramFiles "TorbitTest"
+          $data = Join-Path $env:ProgramData "TorbitTest"
+          try {
+            ./windows/uninstall.ps1 -InstallDir $install -DataDir $data -ServiceName TorbitTest -RemoveFiles
+          } catch {
+            Write-Warning $_
+          }
+
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: torbit-windows
+          path: |
+            artifacts/*.zip
+            artifacts/*.exe
+            artifacts/SHA256SUMS
+          if-no-files-found: error

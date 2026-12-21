@@ -12,7 +12,7 @@ jobs:
   latest-upstream:
     runs-on: windows-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@eef61447b9ff4aafe5dcd4e0bbf5d482be7e7871 # v4.2.1
 
       - name: Keep patch files LF
         shell: pwsh
@@ -31,8 +31,10 @@ jobs:
 
       - name: Check out the latest upstream release
         shell: pwsh
+        env:
+          TAG: ${{ steps.upstream.outputs.tag }}
         run: |
-          git clone --depth 1 --branch "${{ steps.upstream.outputs.tag }}" `
+          git clone --depth 1 --branch "$env:TAG" `
             https://github.com/coollabsio/orbit.git .work/latest
 
       - name: Check the series against the latest release

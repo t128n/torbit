@@ -132,6 +132,11 @@ const (
 	outcomeDelivered Outcome = iota
 	outcomeRetry
 	outcomePermanent
+	// outcomeAbort is a 401 that is not device_revoked: a bad signature or a
+	// timestamp outside the window, which clock skew between this machine and
+	// Orbit can cause for every item. It must not permanently skip mail, so
+	// sendItemWithLog turns it into an error that aborts the whole sweep.
+	outcomeAbort
 )
 
 func (o Outcome) String() string {
@@ -140,6 +145,8 @@ func (o Outcome) String() string {
 		return "Delivered"
 	case outcomeRetry:
 		return "Retry"
+	case outcomeAbort:
+		return "Abort"
 	default:
 		return "Permanent"
 	}
@@ -169,7 +176,9 @@ func sendMessage(h *httpClient, cfg *Config, signer *p256Signer, mime []byte) se
 		return result(outcomeRetry, rep.status, "Orbit or the network is not available; try again later.")
 	case rep.status == 401 && strings.Contains(rep.body, "device_revoked"):
 		return result(outcomePermanent, rep.status, "This device was revoked in Orbit. Run: torbit-bridge setup --force")
-	case rep.status == 401 || rep.status == 404:
+	case rep.status == 401:
+		return result(outcomeAbort, rep.status, "Orbit rejected the signature or timestamp (401); check for clock skew between this machine and Orbit.")
+	case rep.status == 404:
 		return result(outcomePermanent, rep.status, "Orbit rejected this device. It may be revoked; enroll again.")
 	case rep.status == 413:
 		return result(outcomePermanent, rep.status, "Message is too large for Orbit.")
@@ -206,6 +215,10 @@ func sendItemWithLog(h *httpClient, cfg *Config, signer *p256Signer, ref itemRef
 	}
 	mime := toMIME(*item)
 	r := sendMessage(h, cfg, signer, mime)
+	if r.outcome == outcomeAbort {
+		log("item %s -> sweep aborted (%s)", ref.entryID, r.reason)
+		return sendResult{}, fmt.Errorf("%s", r.reason)
+	}
 	log("item %s -> %s (%d)", ref.entryID, r.outcome, r.status)
 	return r, nil
 }

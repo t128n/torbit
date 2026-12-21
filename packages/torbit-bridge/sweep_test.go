@@ -284,6 +284,40 @@ func TestSweepContinuesAfterTransientRetrySucceeds(t *testing.T) {
 	}
 }
 
+func TestSweepAbortsWithoutSkippingOnNonRevoked401(t *testing.T) {
+	tempDir(t)
+	_, signer, _ := testSigner(t)
+	h, _ := newHTTPClient()
+	ids := []string{"item-0", "item-1"}
+	adapter := newFakeAdapter(fakeItems(ids...))
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.ReadAll(r.Body)
+		w.WriteHeader(401)
+		_, _ = w.Write([]byte(`{"error":"bad_signature"}`))
+	}))
+	defer server.Close()
+
+	eng := newEngine(h, &Config{Server: server.URL, DeviceID: "dev-1"}, signer, adapter)
+	_, err := eng.sweep(time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC), true)
+	if err == nil {
+		t.Fatal("expected the sweep to abort with an error")
+	}
+	if !strings.Contains(err.Error(), "clock skew") {
+		t.Fatalf("error should mention clock skew: %v", err)
+	}
+
+	state, serr := readState()
+	if serr != nil {
+		t.Fatal(serr)
+	}
+	if len(state.Items) != 0 {
+		t.Fatalf("no item must be recorded as permanently skipped: %+v", state.Items)
+	}
+	if len(state.Pending) != 0 {
+		t.Fatalf("pending must be untouched by an aborted sweep: %+v", state.Pending)
+	}
+}
+
 func TestBackfillRecordsDeliveriesWithoutChangingSweepPosition(t *testing.T) {
 	dir := tempDir(t)
 	_, signer, _ := testSigner(t)

@@ -70,7 +70,7 @@ func TestSendMessageStatusMapping(t *testing.T) {
 		{429, "", outcomeRetry},
 		{408, "", outcomeRetry},
 		{401, `{"error":"device_revoked"}`, outcomePermanent},
-		{401, "nope", outcomePermanent},
+		{401, "nope", outcomeAbort},
 		{404, "", outcomePermanent},
 		{413, "", outcomePermanent},
 		{400, "", outcomePermanent},

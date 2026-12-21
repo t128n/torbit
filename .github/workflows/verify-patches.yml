@@ -31,8 +31,10 @@ jobs:
 
       - name: Check out the latest upstream release
         shell: pwsh
+        env:
+          TAG: ${{ steps.upstream.outputs.tag }}
         run: |
-          git clone --depth 1 --branch "${{ steps.upstream.outputs.tag }}" `
+          git clone --depth 1 --branch "$env:TAG" `
             https://github.com/coollabsio/orbit.git .work/latest
 
       - name: Check the series against the latest release

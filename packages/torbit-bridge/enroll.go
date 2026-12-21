@@ -81,7 +81,7 @@ func enroll(h *httpClient, keys *fileKeyStore, server, workspaceID string, name 
 		_ = keys.delete(keyName)
 		return nil, err
 	}
-	rep := h.request(http.MethodPost, serverClean+"/api/v1/workspaces/"+workspaceID+"/mail/bridge/devices", cred.headers(serverClean), "application/json", payload)
+	rep := h.request(http.MethodPost, serverClean+"/api/v1/workspaces/"+url.PathEscape(workspaceID)+"/mail/bridge/devices", cred.headers(serverClean), "application/json", payload)
 	if rep.status != 201 {
 		_ = keys.delete(keyName)
 		switch rep.status {

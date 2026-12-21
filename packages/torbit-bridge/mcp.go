@@ -7,7 +7,6 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
-	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -22,6 +21,12 @@ const (
 type mcpError struct {
 	message   string
 	retryable bool
+	// toolError marks an error a tool call returned about the specific item
+	// it was asked for (e.g. msoutlook-mcp could not find or open it), as
+	// opposed to a transport, protocol, or auth failure that likely affects
+	// every item. Only classifyToolError sets it, and never for auth errors,
+	// which must still abort the sweep like other auth/transport failures.
+	toolError bool
 }
 
 func (e *mcpError) Error() string { return e.message }
@@ -80,42 +85,8 @@ func resolveMCPCommand() (string, []string) {
 	return cmd, args
 }
 
-func compareVersions(a, b string) int {
-	parse := func(s string) []uint64 {
-		parts := strings.Split(s, ".")
-		out := make([]uint64, len(parts))
-		for i, p := range parts {
-			p = strings.TrimLeft(p, "v")
-			n, _ := strconv.ParseUint(p, 10, 64)
-			out[i] = n
-		}
-		return out
-	}
-	va, vb := parse(a), parse(b)
-	n := len(va)
-	if len(vb) > n {
-		n = len(vb)
-	}
-	for i := 0; i < n; i++ {
-		var x, y uint64
-		if i < len(va) {
-			x = va[i]
-		}
-		if i < len(vb) {
-			y = vb[i]
-		}
-		if x < y {
-			return -1
-		}
-		if x > y {
-			return 1
-		}
-	}
-	return 0
-}
-
 func meetsFloor(version string) bool {
-	return version != "" && compareVersions(version, mcpMinVersion) >= 0
+	return version != "" && compareSemver(version, mcpMinVersion) >= 0
 }
 
 type mcpLine struct {
@@ -383,7 +354,7 @@ func classifyToolError(data any) *mcpError {
 	case "RATE_LIMITED", "NETWORK_ERROR", "TIMEOUT", "SERVICE_UNAVAILABLE", "OUTLOOK_UNAVAILABLE":
 		retryable = true
 	}
-	return &mcpError{message: msg, retryable: retryable}
+	return &mcpError{message: msg, retryable: retryable, toolError: true}
 }
 
 type rawSummary struct {
@@ -411,21 +382,20 @@ type rawAttachment struct {
 }
 
 type rawDetail struct {
-	EntryID          string          `json:"entry_id"`
-	ReceivedTime     string          `json:"received_time"`
-	ReceivedAt       string          `json:"received_at"`
-	SizeBytes        int64           `json:"size_bytes"`
-	Subject          string          `json:"subject"`
-	SenderName       string          `json:"sender_name"`
-	Sender           string          `json:"sender"`
-	SenderAddress    string          `json:"sender_address"`
-	SenderSMTP       string          `json:"sender_smtp"`
-	To               json.RawMessage `json:"to"`
-	Body             string          `json:"body"`
-	BodyHTML         string          `json:"body_html"`
-	HTML             string          `json:"html"`
-	TransportHeaders string          `json:"transport_headers"`
-	Attachments      []rawAttachment `json:"attachments"`
+	EntryID       string          `json:"entry_id"`
+	ReceivedTime  string          `json:"received_time"`
+	ReceivedAt    string          `json:"received_at"`
+	SizeBytes     int64           `json:"size_bytes"`
+	Subject       string          `json:"subject"`
+	SenderName    string          `json:"sender_name"`
+	Sender        string          `json:"sender"`
+	SenderAddress string          `json:"sender_address"`
+	SenderSMTP    string          `json:"sender_smtp"`
+	To            json.RawMessage `json:"to"`
+	Body          string          `json:"body"`
+	BodyHTML      string          `json:"body_html"`
+	HTML          string          `json:"html"`
+	Attachments   []rawAttachment `json:"attachments"`
 }
 
 // outlookAdapter is the mail side the sweep engine needs. mcpOutlookAdapter
@@ -496,10 +466,17 @@ func (a *mcpOutlookAdapter) read(entryID string) (*item, *readError) {
 		"attachments":    "base64",
 	})
 	if err != nil {
-		if err.retryable {
+		switch {
+		case err.retryable:
 			return nil, &readError{kind: readRetryable, message: err.message}
+		case err.toolError:
+			// An error about this specific item (not found, can't open it,
+			// and so on): skip only this item, rather than wedging the
+			// cursor for every item behind it.
+			return nil, &readError{kind: readUnusable, status: 422, message: err.message}
+		default:
+			return nil, &readError{kind: readFatal, message: err.message}
 		}
-		return nil, &readError{kind: readFatal, message: err.message}
 	}
 	return parseDetail(val, entryID)
 }
@@ -528,6 +505,10 @@ func parseListPage(val any, since time.Time) ([]itemRef, bool, string, *mcpError
 		}
 		parsed, err := time.Parse(time.RFC3339, ts)
 		if err != nil {
+			parsed, err = time.Parse(time.RFC3339Nano, ts)
+		}
+		if err != nil {
+			logf("list_mail item %s has an unparseable received time %q; skipping it", r.EntryID, ts)
 			continue
 		}
 		received := parsed.UTC()
@@ -586,7 +567,14 @@ func parseDetail(val any, entryID string) (*item, *readError) {
 
 	atts := make([]attachment, 0, len(d.Attachments))
 	for _, a := range d.Attachments {
-		bytes, _ := base64.StdEncoding.DecodeString(a.DataBase64)
+		bytes, decErr := base64.StdEncoding.DecodeString(a.DataBase64)
+		if decErr != nil {
+			return nil, &readError{
+				kind:    readUnusable,
+				status:  422,
+				message: fmt.Sprintf("msoutlook-mcp returned an undecodable attachment (%v)", decErr),
+			}
+		}
 		name := a.Name
 		if name == "" {
 			name = a.Filename
@@ -624,17 +612,16 @@ func parseDetail(val any, entryID string) (*item, *readError) {
 		id = entryID
 	}
 	return &item{
-		entryID:          id,
-		receivedTime:     received,
-		size:             d.SizeBytes,
-		subject:          d.Subject,
-		senderName:       senderName,
-		senderEmail:      senderEmail,
-		to:               to,
-		transportHeaders: d.TransportHeaders,
-		body:             d.Body,
-		htmlBody:         htmlBody,
-		attachments:      atts,
+		entryID:      id,
+		receivedTime: received,
+		size:         d.SizeBytes,
+		subject:      d.Subject,
+		senderName:   senderName,
+		senderEmail:  senderEmail,
+		to:           to,
+		body:         d.Body,
+		htmlBody:     htmlBody,
+		attachments:  atts,
 	}, nil
 }
 

@@ -25,17 +25,16 @@ type itemRef struct {
 }
 
 type item struct {
-	entryID          string
-	receivedTime     time.Time
-	size             int64
-	subject          string
-	senderName       string
-	senderEmail      string
-	to               string
-	transportHeaders string
-	body             string
-	htmlBody         string
-	attachments      []attachment
+	entryID      string
+	receivedTime time.Time
+	size         int64
+	subject      string
+	senderName   string
+	senderEmail  string
+	to           string
+	body         string
+	htmlBody     string
+	attachments  []attachment
 }
 
 func plainASCII(s string) bool {
@@ -120,13 +119,37 @@ func textEntity(subtype, text string) entity {
 	}
 }
 
+// stripControlChars removes ASCII control characters, including CR and LF, so
+// a value from the mail item can't inject extra MIME headers when it is
+// inserted raw into a header line.
+func stripControlChars(s string) string {
+	if plainASCII(s) {
+		return s
+	}
+	var b strings.Builder
+	for i := 0; i < len(s); i++ {
+		if c := s[i]; c >= 0x20 && c != 0x7f {
+			b.WriteByte(c)
+		}
+	}
+	return b.String()
+}
+
 func validMIMEType(s string) bool {
 	slash := strings.IndexByte(s, '/')
 	if slash < 0 {
 		return false
 	}
 	a, b := s[:slash], s[slash+1:]
-	return a != "" && b != "" && !strings.Contains(b, "/")
+	if a == "" || b == "" || strings.Contains(b, "/") {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		if c := s[i]; c < 0x20 || c == 0x7f {
+			return false
+		}
+	}
+	return true
 }
 
 func attachmentEntity(a attachment, asInline bool) entity {
@@ -143,21 +166,10 @@ func attachmentEntity(a attachment, asInline bool) entity {
 		fmt.Sprintf("Content-Disposition: %s; %s", map[bool]string{true: "inline", false: "attachment"}[asInline], headerParam("filename", name)),
 		"Content-Transfer-Encoding: base64",
 	}
-	if a.contentID != "" {
-		cid := strings.Trim(a.contentID, "<>")
+	if cid := stripControlChars(strings.Trim(a.contentID, "<>")); cid != "" {
 		lines = append(lines, fmt.Sprintf("Content-ID: <%s>", cid))
 	}
 	return entity{headers: strings.Join(lines, crlf), body: base64Lines(a.bytes)}
-}
-
-func hasHeader(lines []string, name string) bool {
-	prefix := strings.ToLower(name) + ":"
-	for _, l := range lines {
-		if strings.HasPrefix(strings.ToLower(l), prefix) {
-			return true
-		}
-	}
-	return false
 }
 
 // toMIME builds an RFC 5322 message for an Outlook item.
@@ -170,29 +182,23 @@ func toMIME(it item) []byte {
 	}
 	seedHash := sha256Hex([]byte(seed))
 
-	if !hasHeader(lines, "Date") {
-		lines = append(lines, "Date: "+it.receivedTime.Format(time.RFC1123Z))
+	lines = append(lines, "Date: "+it.receivedTime.Format(time.RFC1123Z))
+	lines = append(lines, fmt.Sprintf("Message-ID: <%s@torbit-bridge.invalid>", seedHash[:32]))
+	lines = append(lines, "Subject: "+headerText(it.subject))
+
+	addr := stripControlChars(it.senderEmail)
+	if addr == "" {
+		addr = "unknown@torbit-bridge.invalid"
 	}
-	if !hasHeader(lines, "Message-ID") {
-		lines = append(lines, fmt.Sprintf("Message-ID: <%s@torbit-bridge.invalid>", seedHash[:32]))
+	from := addr
+	if it.senderName != "" {
+		name := strings.ReplaceAll(it.senderName, "\\", "")
+		name = strings.ReplaceAll(name, "\"", "")
+		from = headerText("\""+name+"\"") + " <" + addr + ">"
 	}
-	if !hasHeader(lines, "Subject") {
-		lines = append(lines, "Subject: "+headerText(it.subject))
-	}
-	if !hasHeader(lines, "From") {
-		addr := it.senderEmail
-		if addr == "" {
-			addr = "unknown@torbit-bridge.invalid"
-		}
-		from := addr
-		if it.senderName != "" {
-			name := strings.ReplaceAll(it.senderName, "\\", "")
-			name = strings.ReplaceAll(name, "\"", "")
-			from = headerText("\""+name+"\"") + " <" + addr + ">"
-		}
-		lines = append(lines, "From: "+from)
-	}
-	if !hasHeader(lines, "To") && it.to != "" {
+	lines = append(lines, "From: "+from)
+
+	if it.to != "" {
 		lines = append(lines, "To: "+headerText(it.to))
 	}
 	lines = append(lines, "MIME-Version: 1.0")

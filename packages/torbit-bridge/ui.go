@@ -398,6 +398,7 @@ func (st *uiState) syncNow(h *httpClient) (string, bool) {
 		return "", false
 	}
 	eng := newEngine(h, cfg, signer, adapter)
+	eng.adapterProvider = func() (outlookAdapter, *mcpError) { return st.mcp.adapter() }
 	res, sweepErr := eng.runOnce()
 	if sweepErr != nil || !adapter.client.alive() {
 		st.mcp.drop(adapter.client)

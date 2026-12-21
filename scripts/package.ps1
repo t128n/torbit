@@ -28,6 +28,8 @@ if (Test-Path $stage) { Remove-Item -Recurse -Force $stage }
 if (Test-Path $zip) { Remove-Item -Force $zip }
 New-Item -ItemType Directory -Force $stage | Out-Null
 
+# "target/release/" is the legacy Rust (Cargo) build output path; build.ps1
+# still writes orbit.exe there for the Go build.
 $binary = Join-Path $repo "target/release/orbit.exe"
 if (-not (Test-Path $binary)) {
     throw "missing $binary; run scripts/build.ps1 first"

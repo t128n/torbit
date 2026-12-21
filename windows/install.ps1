@@ -42,8 +42,14 @@ function Set-DirectoryAcl {
 }
 
 function Set-FileAclReadOnly {
-    param([string]$Path)
-    & icacls.exe $Path /inheritance:r /grant:r "*S-1-5-18:R" "*S-1-5-32-544:R" | Out-Null
+    param(
+        [string]$Path,
+        # Administrators need to overwrite this file on reinstall (e.g. a new -EnvFile);
+        # the service account itself only ever reads it.
+        [switch]$AdminFullControl
+    )
+    $adminRights = if ($AdminFullControl) { "F" } else { "R" }
+    & icacls.exe $Path /inheritance:r /grant:r "*S-1-5-18:R" "*S-1-5-32-544:${adminRights}" | Out-Null
     Assert-ExitCode "icacls $Path"
     if ($Account) {
         & icacls.exe $Path /grant:r "${Account}:R" | Out-Null
@@ -177,7 +183,7 @@ if ($null -eq $AppKeyValue) {
     }
 }
 
-Set-FileAclReadOnly $ConfigPath
+Set-FileAclReadOnly $ConfigPath -AdminFullControl
 
 # Optional bridge device registry. The feature is on only when the env file sets
 # ORBIT_MAIL_BRIDGE_REGISTRY_PATH. The service writes the file (a temporary file

@@ -90,10 +90,10 @@ function Get-EnvFileValue {
 
 Assert-Administrator
 
-$Source = (Resolve-Path $Source).Path
 if (-not (Test-Path $Source)) {
     throw "orbit.exe not found at $Source"
 }
+$Source = (Resolve-Path $Source).Path
 
 New-Item -ItemType Directory -Force $InstallDir, $DataDir | Out-Null
 foreach ($dir in @("data", "backups", "logs", "config")) {

@@ -41,7 +41,8 @@ Invoke-Git $RepoPath fetch --force --tags origin
 Write-Step "Checking out $($lock.Commit)"
 Invoke-Git $RepoPath checkout --detach --force $lock.Commit
 Invoke-Git $RepoPath reset --hard $lock.Commit
-# Keep ignored build caches (target/, node_modules/, apps/web/dist/) across runs;
+# Keep ignored build caches (target/ -- the legacy Rust build output path, now
+# also used by the Go build -- plus node_modules/, apps/web/dist/) across runs;
 # remove only untracked source files such as a previously applied patch.
 Invoke-Git $RepoPath clean -fd
 

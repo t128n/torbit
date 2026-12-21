@@ -72,6 +72,61 @@ func TestInlineAttachmentsBecomeRelated(t *testing.T) {
 	}
 }
 
+func TestValidMIMETypeRejectsControlChars(t *testing.T) {
+	if !validMIMEType("text/plain") {
+		t.Fatal("a normal MIME type must be valid")
+	}
+	if validMIMEType("text/plain\r\nX-Evil: 1") {
+		t.Fatal("a MIME type with CRLF must be rejected")
+	}
+}
+
+func TestFromAddressStripsInjectedHeaders(t *testing.T) {
+	it := sampleItem()
+	it.senderEmail = "attacker@example.com\r\nBcc: victim@example.com"
+	mime := string(toMIME(it))
+	if strings.Contains(mime, "\r\nBcc:") {
+		t.Fatalf("sender address must not inject headers:\n%s", mime)
+	}
+	if !strings.Contains(mime, "attacker@example.comBcc: victim@example.com") {
+		t.Fatalf("sanitized address must keep the rest of the value:\n%s", mime)
+	}
+}
+
+func TestInlineAttachmentContentIDStripsControlChars(t *testing.T) {
+	it := sampleItem()
+	it.attachments = []attachment{{
+		fileName:  "logo.png",
+		mimeType:  "image/png",
+		contentID: "<logo1\r\nX-Evil: 1>",
+		isInline:  true,
+		bytes:     []byte("png"),
+	}}
+	mime := string(toMIME(it))
+	if strings.Contains(mime, "\r\nX-Evil:") {
+		t.Fatalf("content id must not inject headers:\n%s", mime)
+	}
+	if !strings.Contains(mime, "Content-ID: <logo1X-Evil: 1>") {
+		t.Fatalf("sanitized content id must keep the rest of the value:\n%s", mime)
+	}
+}
+
+func TestAttachmentWithControlCharsInMIMETypeFallsBackSafely(t *testing.T) {
+	it := sampleItem()
+	it.attachments = []attachment{{
+		fileName: "evil.txt",
+		mimeType: "text/plain\r\nX-Evil: 1",
+		bytes:    []byte("data"),
+	}}
+	mime := string(toMIME(it))
+	if strings.Contains(mime, "\r\nX-Evil:") {
+		t.Fatalf("an invalid MIME type must not inject headers:\n%s", mime)
+	}
+	if !strings.Contains(mime, "Content-Type: application/octet-stream") {
+		t.Fatalf("expected the fallback MIME type:\n%s", mime)
+	}
+}
+
 func TestBase64LinesWrapAt76(t *testing.T) {
 	body := strings.Repeat("a", 100)
 	out := base64Lines([]byte(body))

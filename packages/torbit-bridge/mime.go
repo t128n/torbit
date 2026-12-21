@@ -120,13 +120,37 @@ func textEntity(subtype, text string) entity {
 	}
 }
 
+// stripControlChars removes ASCII control characters, including CR and LF, so
+// a value from the mail item can't inject extra MIME headers when it is
+// inserted raw into a header line.
+func stripControlChars(s string) string {
+	if plainASCII(s) {
+		return s
+	}
+	var b strings.Builder
+	for i := 0; i < len(s); i++ {
+		if c := s[i]; c >= 0x20 && c != 0x7f {
+			b.WriteByte(c)
+		}
+	}
+	return b.String()
+}
+
 func validMIMEType(s string) bool {
 	slash := strings.IndexByte(s, '/')
 	if slash < 0 {
 		return false
 	}
 	a, b := s[:slash], s[slash+1:]
-	return a != "" && b != "" && !strings.Contains(b, "/")
+	if a == "" || b == "" || strings.Contains(b, "/") {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		if c := s[i]; c < 0x20 || c == 0x7f {
+			return false
+		}
+	}
+	return true
 }
 
 func attachmentEntity(a attachment, asInline bool) entity {
@@ -143,8 +167,7 @@ func attachmentEntity(a attachment, asInline bool) entity {
 		fmt.Sprintf("Content-Disposition: %s; %s", map[bool]string{true: "inline", false: "attachment"}[asInline], headerParam("filename", name)),
 		"Content-Transfer-Encoding: base64",
 	}
-	if a.contentID != "" {
-		cid := strings.Trim(a.contentID, "<>")
+	if cid := stripControlChars(strings.Trim(a.contentID, "<>")); cid != "" {
 		lines = append(lines, fmt.Sprintf("Content-ID: <%s>", cid))
 	}
 	return entity{headers: strings.Join(lines, crlf), body: base64Lines(a.bytes)}
@@ -180,7 +203,7 @@ func toMIME(it item) []byte {
 		lines = append(lines, "Subject: "+headerText(it.subject))
 	}
 	if !hasHeader(lines, "From") {
-		addr := it.senderEmail
+		addr := stripControlChars(it.senderEmail)
 		if addr == "" {
 			addr = "unknown@torbit-bridge.invalid"
 		}

@@ -70,7 +70,7 @@ func TestSendMessageStatusMapping(t *testing.T) {
 		{429, "", outcomeRetry},
 		{408, "", outcomeRetry},
 		{401, `{"error":"device_revoked"}`, outcomePermanent},
-		{401, "nope", outcomePermanent},
+		{401, "nope", outcomeAbort},
 		{404, "", outcomePermanent},
 		{413, "", outcomePermanent},
 		{400, "", outcomePermanent},
@@ -121,6 +121,21 @@ func TestAssertServerURL(t *testing.T) {
 		if err := assertServerURL(s); err == nil {
 			t.Fatalf("%s must fail", s)
 		}
+	}
+}
+
+func TestRequestSurfacesABodyReadError(t *testing.T) {
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Length", "100")
+		w.WriteHeader(200)
+		_, _ = w.Write([]byte("short")) // less than Content-Length, so the body read fails.
+	}))
+	defer server.Close()
+
+	h, _ := newHTTPClient()
+	rep := h.request(http.MethodGet, server.URL, map[string]string{}, "", nil)
+	if rep.err == nil {
+		t.Fatal("a truncated body must surface a read error, not be silently ignored")
 	}
 }
 

@@ -3,11 +3,55 @@ package main
 import (
 	"crypto/sha256"
 	"encoding/hex"
+	"io"
+	"net/http"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
 )
+
+type roundTripFunc func(*http.Request) (*http.Response, error)
+
+func (f roundTripFunc) RoundTrip(r *http.Request) (*http.Response, error) { return f(r) }
+
+func TestRunUpgradeRefusesToDowngradeWithoutExplicitVersion(t *testing.T) {
+	old := Version
+	Version = "9.9.9"
+	t.Cleanup(func() { Version = old })
+
+	h, err := newHTTPClient()
+	if err != nil {
+		t.Fatal(err)
+	}
+	requests := 0
+	h.client.Transport = roundTripFunc(func(req *http.Request) (*http.Response, error) {
+		requests++
+		body := `{"tag_name":"torbit-v1.0.0","html_url":"https://example.com","assets":[]}`
+		return &http.Response{
+			StatusCode: 200,
+			Body:       io.NopCloser(strings.NewReader(body)),
+			Header:     make(http.Header),
+		}, nil
+	})
+
+	out, err := runUpgrade(h, upgradeOptions{})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if out.kind != upgradeAlreadyOnVersion || out.version != "9.9.9" {
+		t.Fatalf("expected a refusal to downgrade, got %+v", out)
+	}
+	if requests != 1 {
+		t.Fatalf("must not fetch checksums or the asset when refusing: %d requests", requests)
+	}
+
+	explicit := "1.0.0"
+	out, err = runUpgrade(h, upgradeOptions{version: &explicit})
+	if err == nil || out.kind == upgradeAlreadyOnVersion {
+		t.Fatalf("an explicit older --version must still be attempted, got %+v %v", out, err)
+	}
+}
 
 func TestCompareSemverOrdersVersionsAndPrereleases(t *testing.T) {
 	cases := []struct {
@@ -20,6 +64,11 @@ func TestCompareSemverOrdersVersionsAndPrereleases(t *testing.T) {
 		{"v0.5.1", "0.5.2", -1},
 		{"0.5.2-rc.1", "0.5.2", -1},
 		{"0.5.2-rc.2", "0.5.2-rc.1", 1},
+		{"0.6.0+6", "0.6.0+5", 1},
+		{"0.6.0+5", "0.6.0+6", -1},
+		{"0.6.0+6", "0.6.0+6", 0},
+		{"0.6.0+6", "0.6.0", 1},
+		{"0.6.0", "0.6.0+6", -1},
 	}
 	for _, c := range cases {
 		if got := compareSemver(c.a, c.b); got != c.want {

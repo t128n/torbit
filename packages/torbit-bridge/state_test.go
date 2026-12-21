@@ -1,8 +1,12 @@
 package main
 
 import (
+	"encoding/json"
+	"fmt"
 	"os"
 	"path/filepath"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -112,6 +116,58 @@ func TestStateFileMatchesRustShape(t *testing.T) {
 	want := "{\n  \"version\": 1,\n  \"items\": {\n    \"a\": {\n      \"outcome\": \"skipped\",\n      \"status\": 401,\n      \"at\": \"2026-12-04T14:15:00Z\",\n      \"received\": \"2026-12-04T14:10:00Z\"\n    }\n  },\n  \"pending\": []\n}"
 	if string(raw) != want {
 		t.Fatalf("state.json shape changed:\n%s", raw)
+	}
+}
+
+func TestWriteStateIsAtomicUnderConcurrentReads(t *testing.T) {
+	dir := tempDir(t)
+	st := newState()
+	for i := 0; i < 500; i++ {
+		st.Items[fmt.Sprintf("item-%d", i)] = ItemRecord{Outcome: OutcomeDelivered, Status: 200, At: "2026-12-04T10:00:00Z"}
+	}
+	if err := writeStateTo(dir, &st); err != nil {
+		t.Fatal(err)
+	}
+
+	stop := make(chan struct{})
+	var torn atomic.Bool
+	var wg sync.WaitGroup
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		path := filepath.Join(dir, "state.json")
+		for {
+			select {
+			case <-stop:
+				return
+			default:
+			}
+			raw, err := os.ReadFile(path)
+			if err != nil {
+				continue
+			}
+			var parsed State
+			if jsonErr := json.Unmarshal(raw, &parsed); jsonErr != nil {
+				torn.Store(true)
+				return
+			}
+		}
+	}()
+
+	for i := 0; i < 200; i++ {
+		if err := writeStateTo(dir, &st); err != nil {
+			t.Fatal(err)
+		}
+	}
+	close(stop)
+	wg.Wait()
+	if torn.Load() {
+		t.Fatal("concurrent reader observed a torn (partially written) state.json")
+	}
+
+	matches, _ := filepath.Glob(filepath.Join(dir, "state.json.*.tmp"))
+	if len(matches) != 0 {
+		t.Fatalf("temp files left behind: %v", matches)
 	}
 }
 

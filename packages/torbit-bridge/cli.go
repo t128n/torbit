@@ -303,15 +303,23 @@ func runAsyncCLI(h *httpClient, cmd string, args []string) int {
 			fmt.Fprintf(os.Stderr, "torbit-bridge: %v\n", err)
 			return 1
 		}
-		adapter, mcpErr := connectMCP(120 * time.Second)
-		if mcpErr != nil {
-			fmt.Fprintf(os.Stderr, "torbit-bridge: %s\n", mcpErr.message)
-			return 1
+		sess := newMCPSession(120 * time.Second)
+		defer sess.shutdown()
+		runSweep := func() (sweepResult, error) {
+			adapter, mcpErr := sess.adapter()
+			if mcpErr != nil {
+				return sweepResult{}, fmt.Errorf("%s", mcpErr.message)
+			}
+			eng := newEngine(h, cfg, signer, adapter)
+			eng.adapterProvider = func() (outlookAdapter, *mcpError) { return sess.adapter() }
+			res, err := eng.runOnce()
+			if err != nil || !adapter.client.alive() {
+				sess.drop(adapter.client)
+			}
+			return res, err
 		}
-		eng := newEngine(h, cfg, signer, adapter)
 		if once {
-			r, err := eng.runOnce()
-			eng.close()
+			r, err := runSweep()
 			if err != nil {
 				fmt.Fprintf(os.Stderr, "torbit-bridge: %v\n", err)
 				return 1
@@ -323,7 +331,7 @@ func runAsyncCLI(h *httpClient, cmd string, args []string) int {
 		signal.Notify(signals, os.Interrupt, syscall.SIGTERM)
 		defer signal.Stop(signals)
 		for {
-			r, err := eng.runOnce()
+			r, err := runSweep()
 			if err != nil {
 				logf("sweep failed: %v", err)
 			} else {
@@ -332,7 +340,6 @@ func runAsyncCLI(h *httpClient, cmd string, args []string) int {
 			select {
 			case <-time.After(time.Duration(interval) * time.Second):
 			case <-signals:
-				eng.close()
 				return 0
 			}
 		}

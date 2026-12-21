@@ -2,9 +2,10 @@ package main
 
 import "runtime"
 
-// Version is the bridge version without the overlay suffix, as `torbit-bridge
-// version` and the enrollment key name report it. Release builds may override it
-// with -ldflags "-X main.Version=...".
+// Version is the bridge version this binary was built from, including the
+// build metadata suffix (e.g. "0.6.0+6"), as `torbit-bridge version` reports
+// it and compareSemver compares when checking for updates. Release builds
+// override it with -ldflags "-X main.Version=...".
 var Version = "0.6.0"
 
 // platformName returns the OS and architecture names the Rust bridge printed, so

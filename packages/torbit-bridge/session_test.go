@@ -1,6 +1,9 @@
 package main
 
 import (
+	"io"
+	"net/http"
+	"net/http/httptest"
 	"os"
 	"path/filepath"
 	"strings"
@@ -97,6 +100,56 @@ func TestMCPSessionReusesProcessAndReconnects(t *testing.T) {
 	}
 	if got := spawnCount(counter); got != 3 {
 		t.Fatalf("shutdown must not spawn: %d spawns", got)
+	}
+}
+
+func TestEngineReconnectsDeadMCPClientBetweenAttempts(t *testing.T) {
+	counter := setupFakeMCP(t)
+	dir := t.TempDir()
+	t.Setenv("TORBIT_BRIDGE_HOME", dir)
+	_, signer, _ := testSigner(t)
+	h, _ := newHTTPClient()
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		_, _ = io.ReadAll(r.Body)
+		w.WriteHeader(200)
+	}))
+	defer server.Close()
+
+	sess := newMCPSession(5 * time.Second)
+	defer sess.shutdown()
+	adapter, mcpErr := sess.adapter()
+	if mcpErr != nil {
+		t.Fatal(mcpErr)
+	}
+	// A round trip forces the fake process past its startup and counter
+	// write before it is killed below.
+	if _, lerr := adapter.list(time.Now().Add(-time.Hour)); lerr != nil {
+		t.Fatal(lerr)
+	}
+	if got := spawnCount(counter); got != 1 {
+		t.Fatalf("expected exactly one initial spawn: %d", got)
+	}
+	if err := adapter.client.cmd.Process.Kill(); err != nil {
+		t.Fatal(err)
+	}
+	if !waitDead(adapter.client) {
+		t.Fatal("client did not notice the dead process")
+	}
+
+	eng := newEngine(h, &Config{Server: server.URL, DeviceID: "dev-1"}, signer, adapter)
+	eng.adapterProvider = func() (outlookAdapter, *mcpError) { return sess.adapter() }
+	eng.retryDelays = []int{0}
+
+	st := newState()
+	out := eng.deliverItems(&st, []itemRef{{entryID: "msg-1", receivedTime: time.Now()}}, &sweepLog{})
+	if out.fatalErr != nil {
+		t.Fatalf("unexpected fatal error: %v", out.fatalErr)
+	}
+	if out.delivered != 1 || len(out.unresolved) != 0 {
+		t.Fatalf("expected the dead client to be reconnected and the item delivered: %+v", out)
+	}
+	if got := spawnCount(counter); got != 2 {
+		t.Fatalf("expected exactly one reconnect spawn: %d", got)
 	}
 }
 

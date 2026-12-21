@@ -6,23 +6,18 @@ import (
 	"encoding/json"
 	"fmt"
 	"os"
+	"strings"
 	"sync"
 	"testing"
 	"time"
 )
 
-func TestCompareVersionsAndFloor(t *testing.T) {
-	if compareVersions("0.3.0", "0.3.0") != 0 {
-		t.Fatal("equal")
-	}
-	if compareVersions("v0.3.1", "0.3.0") <= 0 {
-		t.Fatal("v0.3.1 > 0.3.0")
-	}
-	if compareVersions("0.2.9", "0.3.0") >= 0 {
-		t.Fatal("0.2.9 < 0.3.0")
-	}
-	if !meetsFloor("0.3.0") || !meetsFloor("0.4.0") || meetsFloor("0.2.9") || meetsFloor("") {
+func TestMeetsFloorUsesSemverComparison(t *testing.T) {
+	if !meetsFloor("0.3.0") || !meetsFloor("0.4.0") || !meetsFloor("v0.3.1") {
 		t.Fatal("floor check")
+	}
+	if meetsFloor("0.2.9") || meetsFloor("") {
+		t.Fatal("below floor must fail")
 	}
 }
 
@@ -78,13 +73,22 @@ func TestClassifyToolError(t *testing.T) {
 	if auth.retryable || auth.message != "Login needed. Run \"msoutlook login\" to sign in to Outlook." {
 		t.Fatalf("auth: %+v", auth)
 	}
+	if auth.toolError {
+		t.Fatal("an auth error must stay transport/fatal, not per-item")
+	}
 	rate := classifyToolError(map[string]any{"error": "RATE_LIMITED", "message": "Slow down"})
 	if !rate.retryable {
 		t.Fatal("rate limit must retry")
 	}
+	if !rate.toolError {
+		t.Fatal("a tool error must be marked per-item")
+	}
 	generic := classifyToolError(map[string]any{"error": "BAD_REQUEST", "message": "Invalid"})
 	if generic.retryable {
 		t.Fatal("bad request must not retry")
+	}
+	if !generic.toolError {
+		t.Fatal("a generic tool error must be marked per-item")
 	}
 }
 
@@ -109,6 +113,58 @@ func TestParseListPageFiltersBySinceAndPaginates(t *testing.T) {
 	}
 	if !truncated || next != "cur-2" {
 		t.Fatalf("pagination: %v %q", truncated, next)
+	}
+}
+
+func TestParseListPageLogsAndSkipsUnparseableReceivedTime(t *testing.T) {
+	tempDir(t)
+	since := time.Date(2026, 12, 4, 10, 0, 0, 0, time.UTC)
+	var val any
+	_ = json.Unmarshal([]byte(`{
+		"items": [
+			{"entry_id": "ok", "received_time": "2026-12-04T11:00:00Z"},
+			{"entry_id": "bad", "received_time": "not-a-time"}
+		]
+	}`), &val)
+	items, _, _, err := parseListPage(val, since)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(items) != 1 || items[0].entryID != "ok" {
+		t.Fatalf("items: %+v", items)
+	}
+	logs := readRecentLogs(5)
+	if len(logs) == 0 || !strings.Contains(logs[len(logs)-1], "bad") {
+		t.Fatalf("expected a log entry naming the unparseable item: %v", logs)
+	}
+}
+
+func TestAdapterReadClassifiesPerItemToolErrorsAsUnusableNotFatal(t *testing.T) {
+	t.Setenv("TORBIT_TEST_MCP_HELPER", "1")
+	client, spawnErr := spawnMCP(os.Args[0], []string{"-test.run=^TestHelperMCPProcess$"}, 10*time.Second)
+	if spawnErr != nil {
+		t.Fatal(spawnErr.message)
+	}
+	defer client.close()
+	adapter := &mcpOutlookAdapter{client: client}
+
+	if _, rerr := adapter.read("missing-item"); rerr == nil || rerr.kind != readUnusable {
+		t.Fatalf("a per-item tool error must not be fatal: %+v", rerr)
+	}
+	if _, rerr := adapter.read("auth-expired-item"); rerr == nil || rerr.kind != readFatal {
+		t.Fatalf("auth errors must stay fatal: %+v", rerr)
+	}
+	if _, rerr := adapter.read("msg-1"); rerr != nil {
+		t.Fatalf("an ordinary item must still read fine: %+v", rerr)
+	}
+}
+
+func TestParseDetailReturnsUnusableOnUndecodableAttachment(t *testing.T) {
+	var val any
+	_ = json.Unmarshal([]byte(`{"entry_id":"msg-3","attachments":[{"name":"bad.bin","data_base64":"not valid base64!!"}]}`), &val)
+	_, rerr := parseDetail(val, "msg-3")
+	if rerr == nil || rerr.kind != readUnusable {
+		t.Fatalf("undecodable attachment must be unusable, not silently empty: %+v", rerr)
 	}
 }
 
@@ -188,6 +244,7 @@ func TestHelperMCPProcess(t *testing.T) {
 			args, _ := params["arguments"].(map[string]any)
 			time.Sleep(2 * time.Millisecond)
 			var payload any = map[string]any{"tool": name, "args": args}
+			isErr := false
 			switch name {
 			case "health_check":
 				payload = map[string]any{"version": "0.3.1", "session_present": true, "token_valid": true}
@@ -196,9 +253,18 @@ func TestHelperMCPProcess(t *testing.T) {
 			case "list_mail":
 				payload = map[string]any{"items": []any{}, "truncated": false, "next_cursor": ""}
 			case "read_mail":
-				payload = map[string]any{"entry_id": "msg-1", "received_time": "2026-12-04T12:00:00Z", "subject": "Hi", "body": "x"}
+				switch entryID, _ := args["entry_id"].(string); entryID {
+				case "missing-item":
+					isErr = true
+					payload = map[string]any{"error": "ITEM_NOT_FOUND", "message": "item missing"}
+				case "auth-expired-item":
+					isErr = true
+					payload = map[string]any{"error": "AUTH_EXPIRED", "message": "sign in again"}
+				default:
+					payload = map[string]any{"entry_id": "msg-1", "received_time": "2026-12-04T12:00:00Z", "subject": "Hi", "body": "x"}
+				}
 			}
-			result = map[string]any{"structuredContent": payload}
+			result = map[string]any{"structuredContent": payload, "isError": isErr}
 		}
 		resp, _ := json.Marshal(map[string]any{"jsonrpc": "2.0", "id": req["id"], "result": result})
 		if _, err := writer.WriteString(string(resp) + "\n"); err != nil {

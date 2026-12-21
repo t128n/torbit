@@ -135,28 +135,41 @@ func stripTagPrefix(s string) string {
 	return s
 }
 
-func compareSemver(a, b string) int {
-	split := func(s string) ([]uint64, *string) {
-		clean := stripTagPrefix(s)
-		if i := strings.IndexByte(clean, '+'); i >= 0 {
-			clean = clean[:i]
-		}
-		var pre *string
-		if i := strings.IndexByte(clean, '-'); i >= 0 {
-			p := clean[i+1:]
-			pre = &p
-			clean = clean[:i]
-		}
-		parts := strings.Split(clean, ".")
-		nums := make([]uint64, len(parts))
-		for i, p := range parts {
-			n, _ := strconv.ParseUint(p, 10, 64)
-			nums[i] = n
-		}
-		return nums, pre
+// splitSemver separates a version into its dotted numeric core, an optional
+// prerelease tag, and the build metadata number after "+" (e.g. the release
+// build number in "0.6.0+6"), which compareSemver compares numerically.
+func splitSemver(s string) (nums []uint64, pre *string, build uint64) {
+	clean := stripTagPrefix(s)
+	if i := strings.IndexByte(clean, '+'); i >= 0 {
+		build, _ = strconv.ParseUint(clean[i+1:], 10, 64)
+		clean = clean[:i]
 	}
-	va, pa := split(a)
-	vb, pb := split(b)
+	if i := strings.IndexByte(clean, '-'); i >= 0 {
+		p := clean[i+1:]
+		pre = &p
+		clean = clean[:i]
+	}
+	parts := strings.Split(clean, ".")
+	nums = make([]uint64, len(parts))
+	for i, p := range parts {
+		n, _ := strconv.ParseUint(p, 10, 64)
+		nums[i] = n
+	}
+	return nums, pre, build
+}
+
+func compareUints(a, b uint64) int {
+	switch {
+	case a < b:
+		return -1
+	case a > b:
+		return 1
+	default:
+		return 0
+	}
+}
+
+func compareNumericCores(va, vb []uint64) int {
 	n := len(va)
 	if len(vb) > n {
 		n = len(vb)
@@ -169,26 +182,33 @@ func compareSemver(a, b string) int {
 		if i < len(vb) {
 			y = vb[i]
 		}
-		if x < y {
-			return -1
+		if c := compareUints(x, y); c != 0 {
+			return c
 		}
-		if x > y {
-			return 1
-		}
+	}
+	return 0
+}
+
+func compareSemver(a, b string) int {
+	va, pa, ba := splitSemver(a)
+	vb, pb, bb := splitSemver(b)
+	if c := compareNumericCores(va, vb); c != 0 {
+		return c
 	}
 	switch {
 	case pa == nil && pb == nil:
-		return 0
+		// No prerelease on either side; the build number below decides it.
 	case pa == nil:
 		return 1
 	case pb == nil:
 		return -1
-	case *pa < *pb:
-		return -1
-	case *pa > *pb:
+	case *pa != *pb:
+		if *pa < *pb {
+			return -1
+		}
 		return 1
 	}
-	return 0
+	return compareUints(ba, bb)
 }
 
 func releaseAPIURL(repo string, version *string) (string, error) {
@@ -372,12 +392,13 @@ func runUpgrade(h *httpClient, opts upgradeOptions) (upgradeOutcome, error) {
 	if opts.check {
 		return upgradeOutcome{kind: upgradeChecked, check: check}, nil
 	}
+	// Without an explicit --version, never install a release older than what
+	// is already running: that would silently downgrade on clock/tag oddities.
+	if check.kind == checkUpToDate || (check.kind == checkOlderTarget && opts.version == nil) {
+		return upgradeOutcome{kind: upgradeAlreadyOnVersion, version: check.current}, nil
+	}
 	if runtime.GOOS != "windows" {
 		return upgradeOutcome{}, fmt.Errorf("self-upgrade is only supported on Windows standalone .exe builds; use --check to inspect releases")
-	}
-
-	if check.kind == checkUpToDate {
-		return upgradeOutcome{kind: upgradeAlreadyOnVersion, version: check.current}, nil
 	}
 	release := check.release
 	if release.assetURL == "" {

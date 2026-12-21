@@ -11,18 +11,12 @@ import (
 	"time"
 )
 
-func TestCompareVersionsAndFloor(t *testing.T) {
-	if compareVersions("0.3.0", "0.3.0") != 0 {
-		t.Fatal("equal")
-	}
-	if compareVersions("v0.3.1", "0.3.0") <= 0 {
-		t.Fatal("v0.3.1 > 0.3.0")
-	}
-	if compareVersions("0.2.9", "0.3.0") >= 0 {
-		t.Fatal("0.2.9 < 0.3.0")
-	}
-	if !meetsFloor("0.3.0") || !meetsFloor("0.4.0") || meetsFloor("0.2.9") || meetsFloor("") {
+func TestMeetsFloorUsesSemverComparison(t *testing.T) {
+	if !meetsFloor("0.3.0") || !meetsFloor("0.4.0") || !meetsFloor("v0.3.1") {
 		t.Fatal("floor check")
+	}
+	if meetsFloor("0.2.9") || meetsFloor("") {
+		t.Fatal("below floor must fail")
 	}
 }
 

@@ -10,19 +10,19 @@ if (-not (Get-Command go -ErrorAction SilentlyContinue)) { throw "go is not on P
 if (-not $Version) { $Version = (Get-Content (Join-Path $script:TorbitRoot "VERSION") -Raw).Trim() }
 if ($Version -notmatch '^[0-9A-Za-z.+-]+$') { throw "invalid version '$Version'" }
 
-# The binary reports the release version without the overlay suffix, as the Rust bridge did.
-$bridgeVersion = ($Version -split '\+')[0]
 $bridge = Join-Path $script:TorbitRoot "packages/torbit-bridge"
 $distDir = Join-Path $bridge "dist"
 $out = Join-Path $distDir "torbit-bridge.exe"
 
-Write-Step "Building torbit-bridge.exe $bridgeVersion"
+# The binary reports the full VERSION, including the build suffix (e.g.
+# 0.6.0+6), so the upgrade check can compare build numbers of the same release.
+Write-Step "Building torbit-bridge.exe $Version"
 Push-Location $bridge
 try {
     $env:CGO_ENABLED = "0"
     $env:GOOS = "windows"
     $env:GOARCH = "amd64"
-    & go build -trimpath -ldflags "-s -w -X main.Version=$bridgeVersion" -o $out .
+    & go build -trimpath -ldflags "-s -w -X main.Version=$Version" -o $out .
     Assert-LastExitCode "go build"
 } finally {
     Remove-Item Env:CGO_ENABLED, Env:GOOS, Env:GOARCH -ErrorAction SilentlyContinue

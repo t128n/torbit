@@ -7,7 +7,6 @@ import (
 	"fmt"
 	"os"
 	"os/exec"
-	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -80,42 +79,8 @@ func resolveMCPCommand() (string, []string) {
 	return cmd, args
 }
 
-func compareVersions(a, b string) int {
-	parse := func(s string) []uint64 {
-		parts := strings.Split(s, ".")
-		out := make([]uint64, len(parts))
-		for i, p := range parts {
-			p = strings.TrimLeft(p, "v")
-			n, _ := strconv.ParseUint(p, 10, 64)
-			out[i] = n
-		}
-		return out
-	}
-	va, vb := parse(a), parse(b)
-	n := len(va)
-	if len(vb) > n {
-		n = len(vb)
-	}
-	for i := 0; i < n; i++ {
-		var x, y uint64
-		if i < len(va) {
-			x = va[i]
-		}
-		if i < len(vb) {
-			y = vb[i]
-		}
-		if x < y {
-			return -1
-		}
-		if x > y {
-			return 1
-		}
-	}
-	return 0
-}
-
 func meetsFloor(version string) bool {
-	return version != "" && compareVersions(version, mcpMinVersion) >= 0
+	return version != "" && compareSemver(version, mcpMinVersion) >= 0
 }
 
 type mcpLine struct {

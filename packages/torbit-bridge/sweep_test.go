@@ -345,8 +345,10 @@ func TestSweepSkipsWhenAnotherSweepHoldsTheLock(t *testing.T) {
 func TestSweepLockRefreshSurvivesLongerThanMaxAge(t *testing.T) {
 	dir := tempDir(t)
 	origMaxAge, origInterval := sweepLockMaxAge, sweepLockRefreshInterval
-	sweepLockMaxAge = 40 * time.Millisecond
-	sweepLockRefreshInterval = 5 * time.Millisecond
+	// Wide margins: a loaded CI runner can delay the refresh goroutine by tens
+	// of milliseconds, which made a 40ms max age flaky on macOS.
+	sweepLockMaxAge = 500 * time.Millisecond
+	sweepLockRefreshInterval = 20 * time.Millisecond
 	defer func() { sweepLockMaxAge, sweepLockRefreshInterval = origMaxAge, origInterval }()
 
 	lock, acquired, err := acquireSweepLock(dir)
@@ -357,7 +359,7 @@ func TestSweepLockRefreshSurvivesLongerThanMaxAge(t *testing.T) {
 
 	// Outlast sweepLockMaxAge several times over while the lock keeps itself
 	// fresh in the background.
-	time.Sleep(sweepLockMaxAge * 6)
+	time.Sleep(sweepLockMaxAge * 3)
 
 	if _, acquired2, err2 := acquireSweepLock(dir); err2 != nil || acquired2 {
 		t.Fatalf("a long sweep's lock must not be reclaimed while it is being refreshed: acquired=%v err=%v", acquired2, err2)

@@ -31,9 +31,9 @@ Test-Case 'the NSIS installer source exists and covers the registry path and str
 if ($PSVersionTable.Platform -eq 'Unix' -or $env:OS -ne 'Windows_NT') {
     Write-Host 'SKIP makensis compile check (not on Windows)'
 } else {
-    $makensis = Get-Command makensis.exe -ErrorAction SilentlyContinue
+    $makensis = (Get-Command makensis.exe -ErrorAction SilentlyContinue).Source
     if (-not $makensis -and (Test-Path "${env:ProgramFiles(x86)}\NSIS\makensis.exe")) {
-        $makensis = Get-Item "${env:ProgramFiles(x86)}\NSIS\makensis.exe"
+        $makensis = "${env:ProgramFiles(x86)}\NSIS\makensis.exe"
     }
     if (-not $makensis) {
         Write-Host 'SKIP makensis compile check (makensis.exe not found)'
@@ -47,7 +47,7 @@ if ($PSVersionTable.Platform -eq 'Unix' -or $env:OS -ne 'Windows_NT') {
                 Push-Location $tmp
                 try {
                     $outFile = Join-Path $tmp 'torbit-nsis-test.exe'
-                    & $makensis.Source "/DVERSION=0.0.0-test" "/DORBIT_EXE=$fakeExe" "/DOUTFILE=$outFile" (Join-Path $root 'windows/installer/torbit.nsi')
+                    & $makensis "/DVERSION=0.0.0-test" "/DORBIT_EXE=$fakeExe" "/DOUTFILE=$outFile" (Join-Path $root 'windows/installer/torbit.nsi')
                     Assert-True ($LASTEXITCODE -eq 0) "makensis exited $LASTEXITCODE"
                     Assert-True (Test-Path $outFile) "makensis did not write $outFile"
                 } finally { Pop-Location }

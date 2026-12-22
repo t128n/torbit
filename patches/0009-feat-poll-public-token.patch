@@ -1,5 +1,5 @@
-From 13a1e108b1a12f8deed5b8a05c298bbcc34df95f Mon Sep 17 00:00:00 2001
-From: t <t@local>
+From 4f3a677257287b7aeae31cef87719f5bdb068268 Mon Sep 17 00:00:00 2001
+From: Torben Haack <t128n@ipv4.8shield.net>
 Date: Sun, 13 Dec 2026 20:14:50 +0100
 Subject: [PATCH] feat(databases): public token poll mode for form views
 
@@ -13,16 +13,16 @@ torbit#54: the tally also returns state (open/closed) and, while open, a partici
  .../features/docs/database/DatabaseForm.tsx   |  53 +-
  .../src/features/docs/database/PollPage.tsx   | 101 +++
  .../docs/database/PollPresenter.test.tsx      |  53 ++
- .../features/docs/database/PollPresenter.tsx  |  92 +++
- .../features/docs/database/pollApi.test.ts    |  92 +++
+ .../features/docs/database/PollPresenter.tsx  |  92 ++
+ .../features/docs/database/pollApi.test.ts    |  92 ++
  .../web/src/features/docs/database/pollApi.ts | 177 ++++
  server/internal/app/app.go                    |   4 +
  server/internal/app/mount_databases.go        |   2 +
- server/internal/app/poll_test.go              | 224 ++++++
+ server/internal/app/poll_test.go              | 224 +++++
  server/internal/databases/databases.go        |  13 +-
  server/internal/databases/forms.go            |  26 +-
  server/internal/databases/poll.go             | 784 ++++++++++++++++++
- .../internal/databases/poll_behavior_test.go  | 691 ++++++++++++++++++
+ .../internal/databases/poll_behavior_test.go  | 691 +++++++++++++++
  server/internal/databases/routes.go           |  13 +-
  server/internal/databases/routes_poll.go      | 215 +++++
  server/internal/databases/rows.go             |  22 +-
@@ -765,7 +765,7 @@ index 8c910a64..50401f5f 100644
  		return m.Job(maintenanceKind(searchTextFill), func(ctx context.Context, _ jobs.JobContext) error {
 diff --git a/server/internal/app/poll_test.go b/server/internal/app/poll_test.go
 new file mode 100644
-index 00000000..aa961647
+index 00000000..86e46f59
 --- /dev/null
 +++ b/server/internal/app/poll_test.go
 @@ -0,0 +1,224 @@
@@ -1078,7 +1078,7 @@ index d30bc7a9..f9fb1ce2 100644
  	for _, answer := range submission.Answers {
 diff --git a/server/internal/databases/poll.go b/server/internal/databases/poll.go
 new file mode 100644
-index 00000000..b033aaca
+index 00000000..acace35f
 --- /dev/null
 +++ b/server/internal/databases/poll.go
 @@ -0,0 +1,784 @@
@@ -1868,7 +1868,7 @@ index 00000000..b033aaca
 +}
 diff --git a/server/internal/databases/poll_behavior_test.go b/server/internal/databases/poll_behavior_test.go
 new file mode 100644
-index 00000000..056daa43
+index 00000000..26f6853d
 --- /dev/null
 +++ b/server/internal/databases/poll_behavior_test.go
 @@ -0,0 +1,691 @@
@@ -2876,5 +2876,5 @@ index bb926d44..4ecb32d8 100644
  		if err := r.Scan(&pageID, &propertyID, &text); err != nil {
  			return err
 -- 
-2.54.0 (Apple Git-157)
+2.47.3
 

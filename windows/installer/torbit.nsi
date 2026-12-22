@@ -1398,8 +1398,18 @@ Section "Uninstall"
 
   RMDir /r "$INSTDIR"
 
+  ; Record what the uninstaller decided; a silent run has no other trace.
+  FileOpen $9 "$TEMP\torbit-setup.log" a
+  FileSeek $9 0 END
+  FileWrite $9 "Uninstall: INSTDIR=$INSTDIR DataDir=$DataDir RemoveData=$OptRemoveData args=[$CmdLineRaw]$\r$\n"
+  FileClose $9
+
   ${If} $OptRemoveData == "1"
+    ClearErrors
     RMDir /r "$DataDir"
+    ${If} ${Errors}
+      !insertmacro TorbitMessage MB_ICONEXCLAMATION "Could not remove all of $DataDir; delete what is left by hand."
+    ${EndIf}
     DetailPrint "Removed $DataDir"
   ${Else}
     DetailPrint "Kept $DataDir (database, attachments, backups, config, logs)"

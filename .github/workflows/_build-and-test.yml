@@ -297,6 +297,7 @@ jobs:
             throw "$install still has files after uninstall"
           }
           if (Test-Path $data) {
+            Get-Content (Join-Path $env:TEMP "torbit-setup.log") -ErrorAction SilentlyContinue
             Get-ChildItem -Recurse -Force $data | ForEach-Object FullName
             throw "$data still exists after an uninstall with /REMOVEDATA"
           }

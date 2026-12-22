@@ -39,6 +39,34 @@ jobs:
           name: torbit-windows
           path: artifacts
 
+      - uses: actions/setup-go@d35c59abb061a4a6fb18e82ac0862c26744d6ab5 # v5.5.0
+        with:
+          go-version: '1.27.3'
+          cache: false
+
+      - name: Sign SHA256SUMS
+        shell: pwsh
+        env:
+          # Read only into the Go process's environment below; never written
+          # to disk, logged, or passed as a command-line argument. scripts/sign
+          # fails the step if this is empty, which fails the release.
+          TORBIT_RELEASE_SIGNING_KEY: ${{ secrets.TORBIT_RELEASE_SIGNING_KEY }}
+        run: |
+          Push-Location scripts/sign
+          try {
+            go build -o $env:RUNNER_TEMP\torbit-sign.exe .
+            if ($LASTEXITCODE -ne 0) { throw "building scripts/sign failed" }
+          } finally { Pop-Location }
+
+          $signer = Join-Path $env:RUNNER_TEMP "torbit-sign.exe"
+          & $signer sign -in artifacts\SHA256SUMS -out artifacts\SHA256SUMS.sig
+          if ($LASTEXITCODE -ne 0) { throw "signing SHA256SUMS failed" }
+
+          # Self-check with the committed public key, the same way a human
+          # would with OpenSSL (see docs/reference/release-signing.md).
+          & $signer verify -pub torbit-release.pub.pem -in artifacts\SHA256SUMS -sig artifacts\SHA256SUMS.sig
+          if ($LASTEXITCODE -ne 0) { throw "signature self-verification against torbit-release.pub.pem failed" }
+
       - name: Publish the release
         shell: pwsh
         env:
@@ -47,7 +75,7 @@ jobs:
           $tag = $env:GITHUB_REF_NAME
           $version = (Get-Content VERSION -Raw).Trim()
           $assets = @(Get-ChildItem ./artifacts -File |
-            Where-Object { $_.Extension -eq ".zip" -or $_.Extension -eq ".exe" -or $_.Name -eq "SHA256SUMS" } |
+            Where-Object { $_.Extension -eq ".zip" -or $_.Extension -eq ".exe" -or $_.Name -eq "SHA256SUMS" -or $_.Name -eq "SHA256SUMS.sig" } |
             ForEach-Object FullName)
           gh release view $tag 2>$null | Out-Null
           if ($LASTEXITCODE -eq 0) {

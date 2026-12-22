@@ -6,8 +6,13 @@
   "docs/deploy-windows.md": "docs/guides/deploy-windows.md",
   "docs/github-enterprise.md": "docs/guides/github-enterprise.md",
   "docs/manual-github-app-import.md": "docs/guides/github-enterprise.md#3-manual-github-app-import-when-manifest-flow-is-blocked",
+  "docs/guides/upgrade.md#2-replace-the-binary": "docs/guides/upgrade.md#2-run-the-new-installer",
+  "docs/guides/upgrade.md#3-upgrading-from-worbit": "docs/guides/upgrade.md#3-upgrading-from-an-installps1-based-install-or-from-worbit",
   "docs/patches.md": "docs/guides/patches.md",
   "docs/reference/bridge-cli.md#start": "docs/reference/bridge-cli.md",
   "docs/reference/bridge-cli.md#stop": "docs/reference/bridge-cli.md",
+  "docs/reference/scripts.md#installps1": "docs/reference/scripts.md#windows-installer",
+  "docs/reference/scripts.md#uninstallps1": "docs/reference/scripts.md#uninstalling",
+  "docs/reference/scripts.md#windows-deployment-scripts": "docs/reference/scripts.md#windows-installer",
   "docs/upgrade.md": "docs/guides/upgrade.md"
 }

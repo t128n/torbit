@@ -26,13 +26,13 @@ See [env file](../learn/index.md#native-windows-service) for how `orbit.exe` loa
 
 ## 3. Run the installer
 
-Open an elevated PowerShell prompt and run [`install.ps1`](../reference/scripts.md#installps1):
+Download `torbit-setup-windows-x86_64-<version>.exe` from the releases page and run it. It self-elevates via UAC; walk through the wizard and pick `.\torbit.env` as the configuration file, or run it silently from an elevated prompt with the [Windows installer](../reference/scripts.md#windows-installer):
 
 ```powershell
-.\install.ps1 -EnvFile .\torbit.env
+.\torbit-setup-windows-x86_64-0.6.0+6.exe /S /CONFIG=.\torbit.env
 ```
 
-[`install.ps1`](../reference/scripts.md#installps1) copies `orbit.exe` to `C:\Program Files\Torbit`, generates an [app key](../learn/index.md#native-windows-service) if missing, restricts ACLs, and starts the `Orbit` service.
+The installer copies `orbit.exe` to `C:\Program Files\Torbit`, generates an [app key](../learn/index.md#native-windows-service) if missing, restricts ACLs, and starts the `Orbit` service.
 
 ## 4. Verify the service
 

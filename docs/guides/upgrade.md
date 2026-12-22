@@ -17,18 +17,21 @@ $env:ORBIT_ENV_FILE = "C:\ProgramData\Torbit\config\torbit.env"
 
 Keep a copy of the current `orbit.exe` and back up `C:\ProgramData\Torbit\config\app.key` outside the database backup.
 
-## 2. Replace the binary
+## 2. Run the new installer
+
+Download the new release's `torbit-setup-windows-x86_64-<version>.exe` and run it. The [Windows installer](../reference/scripts.md#windows-installer) detects the existing install from the registry (or, for a `worbit`-era install, from its default folders) and shows an "Upgrade" summary page instead of the configuration wizard. It keeps the install directory, data directory, config, app key, service name, and service account as-is, stops the service, saves the current `orbit.exe` as `orbit.exe.previous` next to it, installs the new binary, runs `orbit.exe config check`, reinstalls the service, and starts it again:
 
 ```powershell
-Copy-Item .\orbit.exe "C:\Program Files\Torbit\orbit.exe" -Force
-Start-Service Orbit
+.\torbit-setup-windows-x86_64-0.6.0+6.exe
 ```
 
-If the install path or service flags changed, run [`install.ps1`](../reference/scripts.md#installps1) instead:
+Run it silently from an elevated prompt instead (no switches are required; everything is read from the existing install):
 
 ```powershell
-.\install.ps1 -EnvFile C:\ProgramData\Torbit\config\torbit.env
+.\torbit-setup-windows-x86_64-0.6.0+6.exe /S
 ```
+
+It refuses to install an older version than what is currently installed, both interactively (a checkbox you must tick) and silently (exits non-zero unless `/ALLOWDOWNGRADE` is passed). If `orbit.exe config check` or starting the service fails after replacing the binary, the installer restores `orbit.exe.previous` automatically, restarts the service, and reports failure (see [Rollback](#5-rollback)).
 
 ### Upgrading from Orbit `v0.5.1` (Rust) to `v0.6.0` (Go)
 
@@ -75,13 +78,15 @@ Invoke-RestMethod -Method Delete -Uri "$devices/your_old_device_id" `
   -Headers @{ Authorization = "Bearer your_api_token"; Origin = $server }
 ```
 
-## 3. Upgrading from `worbit`
+## 3. Upgrading from an `install.ps1`-based install, or from `worbit`
 
-When upgrading from `worbit` (prior to `0.4.1+3`):
+Releases before `0.6.0+7` installed with `windows\install.ps1` and `windows\uninstall.ps1` instead of a standalone installer. Run the new `torbit-setup-windows-x86_64-<version>.exe` the same way as any other upgrade (see [step 2](#2-run-the-new-installer)): it detects an `install.ps1`-based install by its default folders (there is no registry entry yet) and upgrades it in place, including a pre-rebrand `worbit` install (prior to `0.4.1+3`):
 
-- [`install.ps1`](../reference/scripts.md#installps1) and [`uninstall.ps1`](../reference/scripts.md#uninstallps1) keep existing `C:\Program Files\Worbit` and `C:\ProgramData\Worbit` paths.
+- It keeps existing `C:\Program Files\Worbit` and `C:\ProgramData\Worbit` paths, migrating `worbit.env` to `torbit.env` if needed.
 - `orbit.exe` renames `worbit_github_host_binding` to `torbit_github_host_binding` on first start, preserving the [host binding](../learn/index.md#github-enterprise-host-binding).
 - Upgrade the server and every PC's bridge together so both use [`torbit-bridge-v1`](../reference/bridge-signing.md). The current bridge doesn't read a `Worbit` bridge folder, so install it as in the [bridge quick start](../quick-starts/bridge.md) and enroll the PC.
+
+After this first run, the installer records the install in the registry, and `uninstall.exe` in the install directory replaces `windows\uninstall.ps1` (see [Uninstalling](../reference/scripts.md#uninstalling)).
 
 ## 4. Verify
 
@@ -93,11 +98,13 @@ Get-Content C:\ProgramData\Torbit\logs\orbit.log -Tail 100
 
 ## 5. Rollback
 
-An older binary cannot read a database migrated by a newer one. Restore the pre-upgrade backup with the saved executable:
+An older binary cannot read a database migrated by a newer one. The installer already restores `orbit.exe.previous` automatically when `orbit.exe config check` or starting the service fails right after an upgrade; for a manual rollback (for example, the service starts but the database migration itself causes problems later), restore the pre-upgrade backup with the saved executable:
 
 ```powershell
 Stop-Service Orbit
-Copy-Item .\orbit.exe.bak "C:\Program Files\Torbit\orbit.exe" -Force
+Copy-Item "C:\Program Files\Torbit\orbit.exe.previous" "C:\Program Files\Torbit\orbit.exe" -Force
 & "C:\Program Files\Torbit\orbit.exe" backup restore <id>
 Start-Service Orbit
 ```
+
+`orbit.exe.previous` is overwritten by the next upgrade, so also keep the [backed-up binary](#1-back-up-before-upgrading) if you need to roll back further than one version.

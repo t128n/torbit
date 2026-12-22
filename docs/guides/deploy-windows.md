@@ -54,14 +54,14 @@ Invoke-WebRequest http://127.0.0.1:8080/health/live -UseBasicParsing
 
 ## 3. Install the Windows Service
 
-Run [`install.ps1`](../reference/scripts.md#installps1) from an elevated PowerShell prompt:
+Prepare the env file, then run the [Windows installer](../reference/scripts.md#windows-installer) (`torbit-setup-windows-x86_64-<version>.exe`, downloaded separately from the releases page):
 
 ```powershell
 Expand-Archive .\torbit-windows-x86_64-0.6.0+1.zip C:\Temp\torbit
 Set-Location C:\Temp\torbit
 Copy-Item .\torbit.env.example .\torbit.env
 notepad .\torbit.env
-.\install.ps1 -EnvFile .\torbit.env
+.\torbit-setup-windows-x86_64-0.6.0+1.exe /S /CONFIG=.\torbit.env
 ```
 
 Back up `C:\ProgramData\Torbit\config\app.key` immediately; see [Native Windows Service](../learn/index.md#native-windows-service).

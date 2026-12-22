@@ -119,7 +119,8 @@ func TestParseReleaseJSON(t *testing.T) {
 		"html_url": "https://github.com/t128n/torbit/releases/tag/torbit-v0.5.2",
 		"assets": [
 			{"name": "torbit-bridge-windows-x86_64-0.5.2.exe", "browser_download_url": "https://example.com/exe"},
-			{"name": "SHA256SUMS", "browser_download_url": "https://example.com/sums"}
+			{"name": "SHA256SUMS", "browser_download_url": "https://example.com/sums"},
+			{"name": "SHA256SUMS.sig", "browser_download_url": "https://example.com/sig"}
 		]
 	}`)
 	if err != nil {
@@ -127,7 +128,8 @@ func TestParseReleaseJSON(t *testing.T) {
 	}
 	if info.version != "0.5.2" || info.tagName != "torbit-v0.5.2" ||
 		info.assetName != "torbit-bridge-windows-x86_64-0.5.2.exe" ||
-		info.assetURL != "https://example.com/exe" || info.checksumsURL != "https://example.com/sums" {
+		info.assetURL != "https://example.com/exe" || info.checksumsURL != "https://example.com/sums" ||
+		info.sigURL != "https://example.com/sig" {
 		t.Fatalf("release: %+v", info)
 	}
 }

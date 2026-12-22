@@ -27,6 +27,7 @@ type releaseInfo struct {
 	assetName    string
 	assetURL     string
 	checksumsURL string
+	sigURL       string
 	htmlURL      string
 }
 
@@ -248,6 +249,8 @@ func parseReleaseJSON(body string) (releaseInfo, error) {
 			info.assetURL = a.BrowserDownloadURL
 		case "SHA256SUMS":
 			info.checksumsURL = a.BrowserDownloadURL
+		case "SHA256SUMS.sig":
+			info.sigURL = a.BrowserDownloadURL
 		}
 	}
 	return info, nil
@@ -335,6 +338,16 @@ func replaceExeAt(target string, data []byte) error {
 	return nil
 }
 
+// requireSignedRelease rejects a release that has no SHA256SUMS.sig asset.
+// Releases before 0.6.0+7 predate release signing and have no signature to
+// check; those must be verified and installed by hand.
+func requireSignedRelease(release releaseInfo) error {
+	if release.sigURL == "" {
+		return fmt.Errorf("release %s does not contain SHA256SUMS.sig; releases before 0.6.0+7 are unsigned and must be installed manually", release.tagName)
+	}
+	return nil
+}
+
 func fetchRelease(h *httpClient, repo *string, version *string) (releaseInfo, error) {
 	repoName := defaultRepo
 	if repo != nil {
@@ -407,8 +420,20 @@ func runUpgrade(h *httpClient, opts upgradeOptions) (upgradeOutcome, error) {
 	if release.checksumsURL == "" {
 		return upgradeOutcome{}, fmt.Errorf("release %s does not contain SHA256SUMS", release.tagName)
 	}
+	if err := requireSignedRelease(release); err != nil {
+		return upgradeOutcome{}, err
+	}
 	sums, err := h.downloadBytes(release.checksumsURL)
 	if err != nil {
+		return upgradeOutcome{}, err
+	}
+	sig, err := h.downloadBytes(release.sigURL)
+	if err != nil {
+		return upgradeOutcome{}, err
+	}
+	// Verify the publisher's signature over SHA256SUMS before trusting any
+	// hash it contains; only then is it safe to parse and use.
+	if err := verifyReleaseSignature(sums, sig); err != nil {
 		return upgradeOutcome{}, err
 	}
 	expected, err := parseSHA256Sums(string(sums), release.assetName)

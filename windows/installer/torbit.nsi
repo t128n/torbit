@@ -62,6 +62,47 @@ Target x86-unicode
   MessageBox ${FLAGS} `${TEXT}` /SD IDOK
 !macroend
 
+; Waits up to 60s for service NAME to reach STATE: "STOPPED", or "GONE" for
+; no longer registered. sc.exe stop/delete only request the change and return
+; at once, so replacing orbit.exe or re-registering right after them races the
+; service. Clobbers $R0-$R4. Inline (no Call) so the uninstaller can use it.
+!macro TorbitWaitService NAME STATE
+  !define _TWS_ID ${__LINE__}
+  StrCpy $R0 0
+  _tws_loop_${_TWS_ID}:
+    nsExec::ExecToStack '"$WINDIR\sysnative\sc.exe" query "${NAME}"'
+    Pop $R1
+    Pop $R2
+    ${If} $R1 <> 0
+      Goto _tws_done_${_TWS_ID}
+    ${EndIf}
+    ${If} "${STATE}" == "STOPPED"
+      ; Find "STOPPED" in the sc.exe output.
+      StrLen $R3 $R2
+      StrCpy $R4 0
+      _tws_scan_${_TWS_ID}:
+        ${If} $R4 >= $R3
+          Goto _tws_wait_${_TWS_ID}
+        ${EndIf}
+        StrCpy $R1 $R2 7 $R4
+        ${If} $R1 == "STOPPED"
+          Goto _tws_done_${_TWS_ID}
+        ${EndIf}
+        IntOp $R4 $R4 + 1
+        Goto _tws_scan_${_TWS_ID}
+    ${EndIf}
+    _tws_wait_${_TWS_ID}:
+    IntOp $R0 $R0 + 1
+    ${If} $R0 >= 120
+      DetailPrint "Timed out waiting for ${NAME} to reach ${STATE}"
+      Goto _tws_done_${_TWS_ID}
+    ${EndIf}
+    Sleep 500
+    Goto _tws_loop_${_TWS_ID}
+  _tws_done_${_TWS_ID}:
+  !undef _TWS_ID
+!macroend
+
 
 ${StrLoc}
 ${StrRep}
@@ -922,8 +963,8 @@ FunctionEnd
 Function ServiceExists
   Pop $0
   nsExec::ExecToStack '"$WINDIR\sysnative\sc.exe" query "$0"'
-  Pop $1
-  Pop $1
+  Pop $1 ; exit code
+  Pop $2 ; output
   ${If} $1 = 0
     Push "1"
   ${Else}
@@ -940,6 +981,7 @@ Function StopAndRemoveService
     DetailPrint "Stopping the $ServiceName service"
     nsExec::ExecToLog '"$WINDIR\sysnative\sc.exe" stop "$ServiceName"'
     Pop $0
+    !insertmacro TorbitWaitService "$ServiceName" "STOPPED"
     ${If} ${FileExists} "$INSTDIR\orbit.exe"
       nsExec::ExecToLog '"$INSTDIR\orbit.exe" service uninstall --name "$ServiceName"'
       Pop $0
@@ -947,6 +989,7 @@ Function StopAndRemoveService
       nsExec::ExecToLog '"$WINDIR\sysnative\sc.exe" delete "$ServiceName"'
       Pop $0
     ${EndIf}
+    !insertmacro TorbitWaitService "$ServiceName" "GONE"
   ${EndIf}
 FunctionEnd
 
@@ -1386,12 +1429,13 @@ FunctionEnd
 
 Section "Uninstall"
   nsExec::ExecToStack '"$WINDIR\sysnative\sc.exe" query "$ServiceName"'
-  Pop $0
-  Pop $0
+  Pop $0 ; exit code
+  Pop $1 ; output
   ${If} $0 = 0
     DetailPrint "Stopping the $ServiceName service"
     nsExec::ExecToLog '"$WINDIR\sysnative\sc.exe" stop "$ServiceName"'
     Pop $0
+    !insertmacro TorbitWaitService "$ServiceName" "STOPPED"
     ${If} ${FileExists} "$INSTDIR\orbit.exe"
       nsExec::ExecToLog '"$INSTDIR\orbit.exe" service uninstall --name "$ServiceName"'
       Pop $0
@@ -1399,6 +1443,7 @@ Section "Uninstall"
       nsExec::ExecToLog '"$WINDIR\sysnative\sc.exe" delete "$ServiceName"'
       Pop $0
     ${EndIf}
+    !insertmacro TorbitWaitService "$ServiceName" "GONE"
   ${EndIf}
 
   RMDir /r "$INSTDIR"

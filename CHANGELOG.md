@@ -2,6 +2,24 @@
 
 > **Note:** `0.4.1+7` was never used — a patch-numbering collision with a parallel branch bumped `0.4.1+6` straight to `0.4.1+8` (`69afdc5`). `0.4.1+8` and `0.4.1+10` shipped straight to `main` without a git tag. Releases before the rename to `torbit` (`0.3.0+1`–`0.4.1+2`) carry legacy `worbit-v*` tags; see [Upgrade and rollback](docs/guides/upgrade.md).
 
+## 0.6.0+7
+
+**Windows installer.** `torbit-setup-windows-x86_64-<version>.exe` (NSIS) replaces `windows/install.ps1` and `uninstall.ps1` for fresh installs, upgrades, and uninstall (PR #68). It writes `torbit.env` from a wizard or `/CONFIG=`, generates the app key, applies the folder ACLs, checks the config, and registers the service. Upgrades keep the install and data folders, config, app key, service name and logon account, refuse downgrades without `/ALLOWDOWNGRADE`, and roll back to `orbit.exe.previous` if the config check or service start fails. Silent mode (`/S`) exits non-zero on any failure and writes messages to `%TEMP%\torbit-setup.log`. Uninstall keeps the data folder unless `/REMOVEDATA` is passed. Installs made with `install.ps1` or under the old `Worbit` folders are detected by their folder layout and upgraded in place; this path has not been run against a real older install yet, so try it on a staging server first. See [Upgrade and rollback](docs/guides/upgrade.md).
+
+**Outlook bridge.**
+
+- `torbit-bridge upgrade` now compares the `+N` build number, so bridge-only releases such as this one are offered; it no longer downgrades a newer local build (PR #67).
+- A non-revoked 401 (for example a skewed clock) stops the sweep instead of skipping every message for good; mail is retried on the next sweep (PR #67).
+- `torbit-bridge run` reconnects when `msoutlook-mcp` dies, and retries after a timeout use a fresh connection (PR #67).
+- `state.json` and `config.json` are written atomically and survive concurrent readers on Windows (PRs #67, #70); the sweep lock is now an OS file lock that is released when a process exits (PR #73).
+- Messages with undecodable attachments or unparseable received times are no longer dropped silently, one unreadable message no longer blocks the cursor, and CR/LF in MIME types, Content-IDs and sender addresses is rejected (PR #67).
+
+**Release and CI.** Actions are pinned to commit SHAs, the release publishes from a separate job that alone has write access, and releases run the same gates as pull requests (PR #66). `bootstrap.ps1` checks that the upstream tag still resolves to the commit in `upstream.lock`. Upstream server test packages that fail intermittently on the Windows runner are rerun once on their own (PR #69).
+
+**Docs.** CHANGELOG reordered and backfilled, `AGENTS.md` added, agent wiki refreshed (PR #65).
+
+**Patches.** 0006 and 0009 are re-exported under the maintainer's identity; their content is unchanged (PR #72).
+
 ## 0.6.0+6
 
 - Include single-occurrence words in poll tallies: lower the `words` threshold from count ≥ 2 to count ≥ 1 so small cohorts don't get an empty word cloud; raw answers stay excluded (patch 0009, issue #62, PR #63).

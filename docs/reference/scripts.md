@@ -13,7 +13,7 @@ Interactively, it walks through: directory selection (fresh installs only), a co
 ##### Silent installs (`/S`)
 
 ```powershell
-.\torbit-setup-windows-x86_64-0.6.0+6.exe /S [/D=<install dir>] [/CONFIG=<path>] [/ORIGIN=<url>] [/BIND=<address>] [/PORT=<port>] [/PROXIES=<cidr list>] [/GITHUBURL=<url>] [/BRIDGE] [/ACCOUNT=<account>] [/PASSWORD=<password>] [/SERVICENAME=<name>] [/NOSTART] [/ALLOWDOWNGRADE]
+.\torbit-setup-windows-x86_64-0.6.0+7.exe /S [/D=<install dir>] [/CONFIG=<path>] [/ORIGIN=<url>] [/BIND=<address>] [/PORT=<port>] [/PROXIES=<cidr list>] [/GITHUBURL=<url>] [/BRIDGE] [/ACCOUNT=<account>] [/PASSWORD=<password>] [/SERVICENAME=<name>] [/NOSTART] [/ALLOWDOWNGRADE]
 ```
 
 Exits non-zero on failure. `/D=<install dir>` must be the last argument, unquoted, with no trailing backslash (an NSIS requirement).

@@ -22,13 +22,13 @@ Keep a copy of the current `orbit.exe` and back up `C:\ProgramData\Torbit\config
 Download the new release's `torbit-setup-windows-x86_64-<version>.exe` and run it. The [Windows installer](../reference/scripts.md#windows-installer) detects the existing install from the registry (or, for a `worbit`-era install, from its default folders) and shows an "Upgrade" summary page instead of the configuration wizard. It keeps the install directory, data directory, config, app key, service name, and service account as-is, stops the service, saves the current `orbit.exe` as `orbit.exe.previous` next to it, installs the new binary, runs `orbit.exe config check`, reinstalls the service, and starts it again:
 
 ```powershell
-.\torbit-setup-windows-x86_64-0.6.0+6.exe
+.\torbit-setup-windows-x86_64-0.6.0+7.exe
 ```
 
 Run it silently from an elevated prompt instead (no switches are required; everything is read from the existing install):
 
 ```powershell
-.\torbit-setup-windows-x86_64-0.6.0+6.exe /S
+.\torbit-setup-windows-x86_64-0.6.0+7.exe /S
 ```
 
 It refuses to install an older version than what is currently installed, both interactively (a checkbox you must tick) and silently (exits non-zero unless `/ALLOWDOWNGRADE` is passed). If `orbit.exe config check` or starting the service fails after replacing the binary, the installer restores `orbit.exe.previous` automatically, restarts the service, and reports failure (see [Rollback](#5-rollback)).

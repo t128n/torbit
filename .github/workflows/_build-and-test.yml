@@ -274,20 +274,30 @@ jobs:
         run: |
           $install = "C:\TorbitTest"
           $uninstaller = Join-Path $install "uninstall.exe"
-          if (Test-Path $uninstaller) {
-            & $uninstaller /S /REMOVEDATA /_?=$install
-            Start-Sleep -Seconds 5
-          } else {
+          $data = Join-Path $env:ProgramData "Torbit"
+          if (-not (Test-Path $uninstaller)) {
             Write-Warning "$uninstaller not found; nothing to uninstall"
+            return
+          }
+          # The uninstaller is a GUI-subsystem exe, so `&` would not wait for it. _?= runs it
+          # in place (no copy to %TEMP%) so -Wait covers the whole uninstall; in that mode it
+          # cannot delete itself, so uninstall.exe is the one file allowed to remain.
+          $p = Start-Process -FilePath $uninstaller -ArgumentList @("/S", "/REMOVEDATA", "_?=$install") -PassThru -Wait
+          if ($p.ExitCode -ne 0) {
+            Get-Content (Join-Path $env:TEMP "torbit-setup.log") -ErrorAction SilentlyContinue
+            throw "silent uninstall exited $($p.ExitCode)"
           }
           if (Get-Service TorbitTest -ErrorAction SilentlyContinue) {
             throw "the TorbitTest service still exists after uninstall"
           }
-          if (Test-Path $install) {
-            throw "$install still exists after uninstall"
+          $left = @(Get-ChildItem -Recurse -Force $install -ErrorAction SilentlyContinue |
+            Where-Object { $_.FullName -ne $uninstaller })
+          if ($left.Count -gt 0) {
+            $left | ForEach-Object FullName
+            throw "$install still has files after uninstall"
           }
-          $data = Join-Path $env:ProgramData "Torbit"
           if (Test-Path $data) {
+            Get-ChildItem -Recurse -Force $data | ForEach-Object FullName
             throw "$data still exists after an uninstall with /REMOVEDATA"
           }
 

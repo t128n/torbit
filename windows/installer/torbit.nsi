@@ -559,7 +559,10 @@ Function HasFlag
     ${EndIf}
     StrCpy $6 $CmdLinePadded $2 $4
     ${If} $6 == $0
-      StrCpy $7 $CmdLinePadded 1 $4
+      ; The flag is a whole word when the characters just before and just
+      ; after it are spaces ($CmdLinePadded is padded with one on each side).
+      IntOp $7 $4 - 1
+      StrCpy $7 $CmdLinePadded 1 $7
       IntOp $8 $4 + $2
       StrCpy $9 $CmdLinePadded 1 $8
       ${If} $7 == " "
@@ -1330,7 +1333,9 @@ Function un.onInit
     ${EndIf}
     StrCpy $5 $0 $2 $4
     ${If} $5 == "/REMOVEDATA"
-      StrCpy $6 $0 1 $4
+      ; Whole word: the characters just before and just after must be spaces.
+      IntOp $6 $4 - 1
+      StrCpy $6 $0 1 $6
       IntOp $7 $4 + $2
       StrCpy $8 $0 1 $7
       ${If} $6 == " "

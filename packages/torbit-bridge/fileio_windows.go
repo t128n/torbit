@@ -114,14 +114,19 @@ func renamePosix(oldpath, newpath string) error {
 	}
 	defer syscall.CloseHandle(h)
 
-	// FILE_RENAME_INFO has no trailing NUL in FileName, so the buffer is
-	// exactly the header plus the UTF-16 name, not MAX_PATH-sized.
-	bufLen := int(unsafe.Offsetof(fileRenameInfo{}.FileName)) + nameLen*2
+	// FileNameLength excludes the NUL, but kernel32 converts FileName from a
+	// DOS to an NT path as a NUL-terminated string, so the buffer must carry
+	// the terminator; without it the conversion reads past the buffer and the
+	// rename fails intermittently with ERROR_INVALID_NAME.
+	bufLen := int(unsafe.Offsetof(fileRenameInfo{}.FileName)) + len(name16)*2
+	if min := int(unsafe.Sizeof(fileRenameInfo{})); bufLen < min {
+		bufLen = min
+	}
 	buf := make([]byte, bufLen)
 	info := (*fileRenameInfo)(unsafe.Pointer(&buf[0]))
 	info.Flags = windows.FILE_RENAME_REPLACE_IF_EXISTS | windows.FILE_RENAME_POSIX_SEMANTICS
 	info.FileNameLength = uint32(nameLen * 2)
-	copy(unsafe.Slice((*uint16)(unsafe.Pointer(&info.FileName[0])), nameLen), name16[:nameLen])
+	copy(unsafe.Slice((*uint16)(unsafe.Pointer(&info.FileName[0])), len(name16)), name16)
 
 	if err := windows.SetFileInformationByHandle(windows.Handle(h), windows.FileRenameInfoEx, &buf[0], uint32(bufLen)); err != nil {
 		return &os.LinkError{Op: "rename", Old: oldpath, New: newpath, Err: err}

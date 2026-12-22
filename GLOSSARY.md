@@ -12,6 +12,7 @@ Canonical terms for `torbit`. Use each term in this one sense and with this exac
 - **authoring fork**: The `t128n/orbit` fork where patches are authored and rebased before being exported to `patches/`.
 - **patch series**: The ordered set of `.patch` files in `patches/` listed in `patches/series`.
 - **unmanaged table**: A database table created in application code with a `torbit_*` prefix instead of an **Orbit** schema migration, keeping `schema_migrations` identical to **upstream**.
+- **release signing key**: The Ed25519 key pair that signs a release's `SHA256SUMS` as `SHA256SUMS.sig`. The private half is the `TORBIT_RELEASE_SIGNING_KEY` GitHub Actions secret; the public half is committed as `torbit-release.pub.pem` and embedded in the **Outlook bridge** as `trustedReleaseSigningKeys`.
 
 ## Server and Windows Service
 

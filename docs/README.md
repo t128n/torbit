@@ -27,3 +27,4 @@ See [GLOSSARY.md](../GLOSSARY.md) for canonical terms.
 - [PowerShell scripts](reference/scripts.md) — parameters for `windows/*.ps1` and `scripts/*.ps1`.
 - [Configuration](reference/config.md) — `torbit`-specific `ORBIT_*` settings and `upstream.lock`.
 - [Bridge wire format (`torbit-bridge-v1`)](reference/bridge-signing.md) — HTTP headers, signed string, verification order, and test vectors.
+- [Release checksum signing](reference/release-signing.md) — Ed25519 key, `SHA256SUMS.sig` format, CI signing, and the bridge's embedded trust list.

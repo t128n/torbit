@@ -88,13 +88,15 @@ Removes the auto-start registration made by [`install`](#install) and deletes th
 torbit-bridge upgrade [--check] [--version <version>] [--repo <owner/name>]
 ```
 
-Checks GitHub releases for a newer [Outlook bridge](../learn/index.md#outlook-bridge) and, on Windows, replaces the running binary and the installed copy after verifying `SHA256SUMS`. Restart the app afterwards. It never upgrades `msoutlook-mcp`.
+Checks GitHub releases for a newer [Outlook bridge](../learn/index.md#outlook-bridge) and, on Windows, replaces the running binary and the installed copy after verifying `SHA256SUMS.sig` against an [embedded release signing key](release-signing.md#the-bridges-embedded-trust-list), then `SHA256SUMS` itself. Restart the app afterwards. It never upgrades `msoutlook-mcp`.
 
 - `--check`: Report only; change nothing.
 - `--version <version>`: Install a specific release, such as `0.7.0+1` or `torbit-v0.7.0+1` (allows downgrades).
-- `--repo <owner/name>`: GitHub repository publishing releases (default `t128n/torbit`).
+- `--repo <owner/name>`: GitHub repository publishing releases (default `t128n/torbit`). Changes which repository's releases are checked, but verification always uses the signing key embedded in this binary, never anything fetched from that repository.
 
 Versions are compared without the overlay suffix. `0.6.0+2` therefore counts as the same version as an installed `0.6.0`, and `upgrade` doesn't install it: download that release's binary and run [`install`](#install) from it. Without `--check`, returns `1` on macOS and Linux.
+
+Refuses to install a release with no `SHA256SUMS.sig`, a signature that doesn't verify, or a binary whose hash doesn't match, with a specific error for each case. Releases before `0.6.0+7` have no `SHA256SUMS.sig` and must be installed manually; see [Release checksum signing](release-signing.md).
 
 ### `revoke`
 

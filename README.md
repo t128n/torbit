@@ -33,6 +33,7 @@ Each release contains:
 - `torbit-windows-x86_64-<version>.zip`
 - `torbit-bridge-windows-x86_64-<version>.exe`
 - `SHA256SUMS`
+- `SHA256SUMS.sig` — Ed25519 signature over `SHA256SUMS` from `torbit-v0.6.0+7` onward; verify with [`torbit-release.pub.pem`](torbit-release.pub.pem) (see [Release checksum signing](docs/reference/release-signing.md)).
 
 ## Layout
 

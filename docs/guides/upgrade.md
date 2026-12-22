@@ -33,6 +33,16 @@ Run it silently from an elevated prompt instead (no switches are required; every
 
 It refuses to install an older version than what is currently installed, both interactively (a checkbox you must tick) and silently (exits non-zero unless `/ALLOWDOWNGRADE` is passed). If `orbit.exe config check` or starting the service fails after replacing the binary, the installer restores `orbit.exe.previous` automatically, restarts the service, and reports failure (see [Rollback](#5-rollback)).
 
+### Verify the download
+
+Releases from `torbit-v0.6.0+7` publish `SHA256SUMS.sig`, an Ed25519 signature over `SHA256SUMS` from the key in [`torbit-release.pub.pem`](../../torbit-release.pub.pem) (see [Release checksum signing](../reference/release-signing.md)). [`torbit-bridge upgrade`](../reference/bridge-cli.md#upgrade) already checks this before replacing itself; verify the installer or zip by hand with OpenSSL 3:
+
+```powershell
+openssl pkeyutl -verify -pubin -inkey torbit-release.pub.pem -rawin -in SHA256SUMS -sigfile SHA256SUMS.sig
+```
+
+Releases before `torbit-v0.6.0+7` have no `SHA256SUMS.sig`; verify those by SHA-256 hash alone (`Get-FileHash <file> -Algorithm SHA256`, compared against the matching line in `SHA256SUMS`).
+
 ### Upgrading from Orbit `v0.5.1` (Rust) to `v0.6.0` (Go)
 
 `torbit` `0.6.0+1` is the first release built on the Go server. Upstream states that `v0.6.0` keeps the same environment variables, migrations and backups as `v0.5.1`, so no manual database step is expected. The server install layout, [env file](../learn/index.md#native-windows-service), [device registry](../learn/index.md#outlook-bridge) and [`torbit-bridge-v1`](../reference/bridge-signing.md) are unchanged. PCs that still run the TypeScript bridge need [their own upgrade](#upgrading-a-pc-from-the-typescript-bridge), including a new enrollment.

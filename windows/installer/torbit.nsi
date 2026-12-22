@@ -49,6 +49,20 @@ Target x86-unicode
 !include "StrFunc.nsh"
 !include "x64.nsh"
 
+;
+; Every message box also goes to $TEMP\torbit-setup.log, and /SD keeps a silent
+; (/S) run from blocking on a dialog nobody can click.
+!macro TorbitMessage FLAGS TEXT
+  Push $9
+  FileOpen $9 "$TEMP\torbit-setup.log" a
+  FileSeek $9 0 END
+  FileWrite $9 `${TEXT}$\r$\n`
+  FileClose $9
+  Pop $9
+  MessageBox ${FLAGS} `${TEXT}` /SD IDOK
+!macroend
+
+
 ${StrLoc}
 ${StrRep}
 ${StrTrimNewLines}
@@ -634,7 +648,7 @@ Function .onInit
   SetShellVarContext all
 
   ${IfNot} ${RunningX64}
-    MessageBox MB_ICONSTOP "Torbit requires 64-bit Windows."
+    !insertmacro TorbitMessage MB_ICONSTOP "Torbit requires 64-bit Windows."
     SetErrorLevel 1
     Quit
   ${EndIf}
@@ -757,7 +771,7 @@ Function PageUpgradeSummaryLeave
   ${If} $DowngradeAllowed == "0"
     ${NSD_GetState} $hDowngradeCheck $0
     ${If} $0 <> ${BST_CHECKED}
-      MessageBox MB_ICONEXCLAMATION "This would downgrade Torbit $OldVersion to ${VERSION}. Check the box to continue, or cancel and install a newer version."
+      !insertmacro TorbitMessage MB_ICONEXCLAMATION "This would downgrade Torbit $OldVersion to ${VERSION}. Check the box to continue, or cancel and install a newer version."
       Abort
     ${EndIf}
     StrCpy $DowngradeAllowed "1"
@@ -851,16 +865,16 @@ Function PageConfigLeave
 
   StrCpy $0 $Origin 8
   ${If} $0 != "https://"
-    MessageBox MB_ICONEXCLAMATION "ORBIT_PUBLIC_ORIGIN must start with https:// in production."
+    !insertmacro TorbitMessage MB_ICONEXCLAMATION "ORBIT_PUBLIC_ORIGIN must start with https:// in production."
     Abort
   ${EndIf}
   ${If} $Proxies == "0.0.0.0/0"
   ${OrIf} $Proxies == "::/0"
-    MessageBox MB_ICONEXCLAMATION "ORBIT_TRUSTED_PROXIES cannot be 0.0.0.0/0 or ::/0."
+    !insertmacro TorbitMessage MB_ICONEXCLAMATION "ORBIT_TRUSTED_PROXIES cannot be 0.0.0.0/0 or ::/0."
     Abort
   ${EndIf}
   ${If} $Port == ""
-    MessageBox MB_ICONEXCLAMATION "ORBIT_PORT is required."
+    !insertmacro TorbitMessage MB_ICONEXCLAMATION "ORBIT_PORT is required."
     Abort
   ${EndIf}
 FunctionEnd
@@ -1137,7 +1151,7 @@ Section "Install" SecInstall
 
   ${If} $ConfigExists == "0"
     DetailPrint "No configuration found at $ConfigPath"
-    MessageBox MB_ICONSTOP "No configuration was found or provided. Pass /CONFIG=<path to an existing torbit.env>, or rerun the installer interactively."
+    !insertmacro TorbitMessage MB_ICONSTOP "No configuration was found or provided. Pass /CONFIG=<path to an existing torbit.env>, or rerun the installer interactively."
     SetErrorLevel 1
     Abort
   ${EndIf}
@@ -1165,7 +1179,7 @@ Section "Install" SecInstall
       Call GenerateAppKeyBase64
       Pop $3
       ${If} $3 == ""
-        MessageBox MB_ICONSTOP "Could not generate an app key. Create ORBIT_APP_KEY_FILE by hand (see windows/torbit.env.example) and rerun."
+        !insertmacro TorbitMessage MB_ICONSTOP "Could not generate an app key. Create ORBIT_APP_KEY_FILE by hand (see windows/torbit.env.example) and rerun."
         Abort
       ${EndIf}
       Push $3
@@ -1188,7 +1202,7 @@ Section "Install" SecInstall
         Call ReadUtf8FileStrict
         Pop $5
         IfErrors 0 appkey_config_readable
-          MessageBox MB_ICONSTOP "$ConfigPath is not valid UTF-8; save it as UTF-8 and rerun."
+          !insertmacro TorbitMessage MB_ICONSTOP "$ConfigPath is not valid UTF-8; save it as UTF-8 and rerun."
           Abort
         appkey_config_readable:
         StrCpy $6 $5 1 -1
@@ -1246,7 +1260,7 @@ Section "Install" SecInstall
         Pop $1
       ${EndIf}
     ${EndIf}
-    MessageBox MB_ICONSTOP "Installing the $ServiceName service failed; see the log above. The previous binary was restored."
+    !insertmacro TorbitMessage MB_ICONSTOP "Installing the $ServiceName service failed; see the log above. The previous binary was restored."
     SetErrorLevel 1
     Abort
   ${EndIf}
@@ -1257,7 +1271,7 @@ Section "Install" SecInstall
     Call SetServiceAccount
     Pop $0
     ${If} $0 <> 0
-      MessageBox MB_ICONEXCLAMATION "Setting the service logon account for $ServiceName failed (code $0). The service is installed but may need its logon account set by hand in services.msc."
+      !insertmacro TorbitMessage MB_ICONEXCLAMATION "Setting the service logon account for $ServiceName failed (code $0). The service is installed but may need its logon account set by hand in services.msc."
     ${EndIf}
   ${EndIf}
 

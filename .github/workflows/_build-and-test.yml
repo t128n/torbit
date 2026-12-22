@@ -180,6 +180,7 @@ jobs:
       # uninstalls silently. The installer creates the app key too, which
       # exercises the first-run path.
       - name: Installer silent install, upgrade, and uninstall test
+        timeout-minutes: 15
         shell: powershell
         run: |
           $version = (Get-Content VERSION -Raw).Trim()
@@ -205,6 +206,23 @@ jobs:
           ORBIT_LOG_FILE=$data\logs\orbit.log
           "@ | Set-Content $envFile
 
+          function Show-TorbitSetupDiagnostics {
+            $setupLog = Join-Path $env:TEMP "torbit-setup.log"
+            Write-Host "--- $setupLog"
+            Get-Content $setupLog -ErrorAction SilentlyContinue
+            Write-Host "--- orbit.log"
+            Get-Content (Join-Path $data "logs/orbit.log") -Tail 200 -ErrorAction SilentlyContinue
+            Write-Host "--- sc.exe query TorbitTest"
+            & sc.exe query TorbitTest
+            $exe = Join-Path $install "orbit.exe"
+            $config = Join-Path $data "config\torbit.env"
+            if ((Test-Path $exe) -and (Test-Path $config)) {
+              Write-Host "--- orbit.exe config check"
+              $env:ORBIT_ENV_FILE = $config
+              & $exe config check
+            }
+          }
+
           function Wait-TorbitTestHealthy {
             $deadline = (Get-Date).AddSeconds(60)
             do {
@@ -214,7 +232,7 @@ jobs:
                 if ($response.StatusCode -eq 200) { return }
               } catch {
                 if ((Get-Date) -gt $deadline) {
-                  Get-Content (Join-Path $data "logs/orbit.log") -Tail 200 -ErrorAction SilentlyContinue
+                  Show-TorbitSetupDiagnostics
                   throw
                 }
               }
@@ -225,7 +243,10 @@ jobs:
           $p = Start-Process -FilePath $setup -ArgumentList @(
             "/S", "/CONFIG=$envFile", "/SERVICENAME=TorbitTest", "/D=$install"
           ) -PassThru -Wait
-          if ($p.ExitCode -ne 0) { throw "silent install exited $($p.ExitCode)" }
+          if ($p.ExitCode -ne 0) {
+            Show-TorbitSetupDiagnostics
+            throw "silent install exited $($p.ExitCode)"
+          }
 
           $appKey = Join-Path $data "config\app.key"
           if (-not (Test-Path -LiteralPath $appKey)) {
@@ -237,7 +258,10 @@ jobs:
           $p = Start-Process -FilePath $setup -ArgumentList @(
             "/S", "/SERVICENAME=TorbitTest", "/D=$install"
           ) -PassThru -Wait
-          if ($p.ExitCode -ne 0) { throw "silent upgrade exited $($p.ExitCode)" }
+          if ($p.ExitCode -ne 0) {
+            Show-TorbitSetupDiagnostics
+            throw "silent upgrade exited $($p.ExitCode)"
+          }
           if (-not (Test-Path (Join-Path $install "orbit.exe.previous"))) {
             throw "the upgrade did not keep orbit.exe.previous"
           }

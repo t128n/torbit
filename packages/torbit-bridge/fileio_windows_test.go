@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"syscall"
 	"testing"
 	"time"
@@ -124,5 +125,23 @@ func TestReadFileSharedReadsAndClosesPromptly(t *testing.T) {
 	}
 	if err := renameReplacing(tmp, path); err != nil {
 		t.Fatalf("rename right after a readFileShared call must succeed: %v", err)
+	}
+}
+
+// The rename buffer must NUL-terminate FileName: kernel32 reads it as a C
+// string, so a missing terminator fails intermittently with ERROR_INVALID_NAME
+// depending on the bytes after the buffer. Many renames across path lengths
+// make that flake show up reliably.
+func TestRenamePosixManyPathLengths(t *testing.T) {
+	dir := t.TempDir()
+	for i := 0; i < 400; i++ {
+		name := filepath.Join(dir, strings.Repeat("s", 1+i%60)+".json")
+		tmp := name + ".tmp"
+		if err := os.WriteFile(tmp, []byte("x"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		if err := renamePosix(tmp, name); err != nil && !isRenamePosixUnsupported(err) {
+			t.Fatalf("rename %d (%d chars): %v", i, len(name), err)
+		}
 	}
 }

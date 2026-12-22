@@ -198,8 +198,6 @@ jobs:
           ORBIT_ENV=development
           ORBIT_BIND=127.0.0.1
           ORBIT_PORT=18080
-          ORBIT_PUBLIC_ORIGIN=https://localhost:18080
-          ORBIT_TRUSTED_PROXIES=127.0.0.1/32
           ORBIT_DATABASE_PATH=$data\data\orbit.sqlite
           ORBIT_ATTACHMENTS_PATH=$data\data\attachments
           ORBIT_BACKUPS_PATH=$data\backups

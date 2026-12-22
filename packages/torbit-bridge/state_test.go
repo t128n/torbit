@@ -1,10 +1,13 @@
 package main
 
 import (
+	"bufio"
 	"encoding/json"
 	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -209,5 +212,92 @@ func TestComputeSinceUsesEnrolledAtAndOverlap(t *testing.T) {
 	got := computeSince(stringPtr("2026-12-04T11:30:00Z"), "2026-12-01T00:00:00Z", now)
 	if fmtTime(got) != "2026-12-04T11:20:00Z" {
 		t.Fatalf("overlap: %s", fmtTime(got))
+	}
+}
+
+func TestAcquireSweepLockIsExclusiveAndReleasable(t *testing.T) {
+	dir := t.TempDir()
+
+	lock, acquired, err := acquireSweepLock(dir)
+	if err != nil || !acquired {
+		t.Fatalf("first acquire: acquired=%v err=%v", acquired, err)
+	}
+
+	if _, acquired2, err2 := acquireSweepLock(dir); err2 != nil || acquired2 {
+		t.Fatalf("second acquire while held must fail: acquired=%v err=%v", acquired2, err2)
+	}
+
+	lock.release()
+
+	lock2, acquired3, err3 := acquireSweepLock(dir)
+	if err3 != nil || !acquired3 {
+		t.Fatalf("acquire after release must succeed: acquired=%v err=%v", acquired3, err3)
+	}
+	lock2.release()
+}
+
+// TestHelperSweepLockHold is a subprocess, not a real test: run directly it
+// no-ops, and TestSweepLockHeldByChildProcessReleasesWhenKilled re-execs the
+// test binary with lockHelperDirEnv set so it acquires sweep.lock, announces
+// that on stdout, and then blocks until this process kills it.
+func TestHelperSweepLockHold(t *testing.T) {
+	dir := os.Getenv(lockHelperDirEnv)
+	if dir == "" {
+		return
+	}
+	lock, acquired, err := acquireSweepLock(dir)
+	if err != nil || !acquired {
+		fmt.Fprintf(os.Stderr, "helper acquire: acquired=%v err=%v\n", acquired, err)
+		os.Exit(1)
+	}
+	defer lock.release()
+	fmt.Println("locked")
+	select {}
+}
+
+const lockHelperDirEnv = "TORBIT_TEST_SWEEP_LOCK_HELPER_DIR"
+
+func TestSweepLockHeldByChildProcessReleasesWhenKilled(t *testing.T) {
+	dir := t.TempDir()
+
+	cmd := exec.Command(os.Args[0], "-test.run=^TestHelperSweepLockHold$")
+	cmd.Env = append(os.Environ(), lockHelperDirEnv+"="+dir)
+	stdout, err := cmd.StdoutPipe()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := cmd.Start(); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = cmd.Process.Kill(); _ = cmd.Wait() })
+
+	line, err := bufio.NewReader(stdout).ReadString('\n')
+	if err != nil || strings.TrimSpace(line) != "locked" {
+		t.Fatalf("child did not report holding the lock: line=%q err=%v", line, err)
+	}
+
+	if _, acquired, err := acquireSweepLock(dir); err != nil || acquired {
+		t.Fatalf("a lock held by another process must block acquisition: acquired=%v err=%v", acquired, err)
+	}
+
+	if err := cmd.Process.Kill(); err != nil {
+		t.Fatal(err)
+	}
+	_ = cmd.Wait()
+
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		lock, acquired, err := acquireSweepLock(dir)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if acquired {
+			lock.release()
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("lock was not released after the holding process was killed")
+		}
+		time.Sleep(10 * time.Millisecond)
 	}
 }

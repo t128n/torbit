@@ -334,80 +334,45 @@ func readRecentLogs(limit int) []string {
 	return out
 }
 
-// sweepLockMaxAge is how old sweep.lock can get before a new sweep treats it
-// as left behind by a crashed process rather than a live one. A held lock
-// refreshes its own mtime well inside this window (see keepFresh), so it
-// only governs how quickly a crashed holder's lock is reclaimed. Tests
-// shrink it (and sweepLockRefreshInterval) to run quickly.
-var sweepLockMaxAge = 10 * time.Minute
-
-// sweepLockRefreshInterval is how often a held lock touches its own mtime.
-var sweepLockRefreshInterval = sweepLockMaxAge / 4
-
 // sweepLock is an acquired sweep.lock; release it to let another sweep run.
+// The lock is an OS advisory file lock (flock on Unix, LockFileEx on
+// Windows), so the kernel releases it the moment the holding process dies or
+// closes the handle, with no age-based reclaim needed.
 type sweepLock struct {
-	path string
-	stop chan struct{}
-	done chan struct{}
-}
-
-// keepFresh touches sweep.lock's mtime periodically so a sweep running
-// longer than sweepLockMaxAge is not reclaimed by another process while this
-// one is still alive and working.
-func (l *sweepLock) keepFresh() {
-	defer close(l.done)
-	ticker := time.NewTicker(sweepLockRefreshInterval)
-	defer ticker.Stop()
-	for {
-		select {
-		case <-l.stop:
-			return
-		case <-ticker.C:
-			now := time.Now()
-			_ = os.Chtimes(l.path, now, now)
-		}
-	}
+	f *os.File
 }
 
 func (l *sweepLock) release() {
 	if l == nil {
 		return
 	}
-	close(l.stop)
-	<-l.done
-	_ = os.Remove(l.path)
+	_ = unlockExclusive(l.f)
+	_ = l.f.Close()
 }
 
 // acquireSweepLock makes the tray, `run`, and any second tray or run take
 // turns sweeping the same data directory: it never blocks, returning
-// acquired=false when another live process already holds the lock so the
-// caller can skip this sweep instead of waiting for it. A lock older than
-// sweepLockMaxAge is reclaimed as left behind by a process that crashed
-// mid-sweep.
+// acquired=false when another process (or another open of this lock in this
+// process) already holds it so the caller can skip this sweep instead of
+// waiting for it. The lock file itself is never removed, since deleting a
+// path another process still has locked would race with its opener; an
+// empty sweep.lock left on disk is expected.
 func acquireSweepLock(dir string) (lock *sweepLock, acquired bool, err error) {
 	path := filepath.Join(dir, "sweep.lock")
-	for attempt := 0; attempt < 2; attempt++ {
-		f, openErr := os.OpenFile(path, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o644)
-		if openErr == nil {
-			_, _ = fmt.Fprintf(f, "%d\n", os.Getpid())
-			_ = f.Close()
-			l := &sweepLock{path: path, stop: make(chan struct{}), done: make(chan struct{})}
-			go l.keepFresh()
-			return l, true, nil
-		}
-		if !os.IsExist(openErr) {
-			return nil, false, fmt.Errorf("create %s: %w", path, openErr)
-		}
-		info, statErr := os.Stat(path)
-		if statErr != nil {
-			continue // the lock disappeared between OpenFile and Stat; retry once.
-		}
-		if time.Since(info.ModTime()) < sweepLockMaxAge {
-			return nil, false, nil
-		}
-		_ = os.Remove(path)
+	f, err := os.OpenFile(path, os.O_CREATE|os.O_RDWR, 0o644)
+	if err != nil {
+		return nil, false, fmt.Errorf("open %s: %w", path, err)
 	}
-	return nil, false, nil
+	locked, err := tryLockExclusive(f)
+	if err != nil {
+		_ = f.Close()
+		return nil, false, fmt.Errorf("lock %s: %w", path, err)
+	}
+	if !locked {
+		_ = f.Close()
+		return nil, false, nil
+	}
+	return &sweepLock{f: f}, true, nil
 }
 
 func stringPtr(s string) *string { return &s }
